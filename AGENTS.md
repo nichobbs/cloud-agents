@@ -163,6 +163,26 @@ missing database fail instead of skip) — see `docs/BUILD.md` "Running tests". 
 construction) are catalogued in `docs/lyric/gotchas.md` — read it before
 writing runtime-executed code.
 
+## Lyric 0.7.16 and .NET 11
+
+The repo builds, tests and packages on Lyric 0.7.16 with .NET 11 (CI, the
+Dockerfiles and `dist/CloudAgents.Native` all target .NET 11). 0.7.16 turned on
+a strict internal check (`I0002`, "the builder has no case for a call the
+checker did not resolve") that rejects valid code earlier releases accepted.
+Two patterns to avoid:
+
+- **Constructing a record through a type alias.** `CloudAgents.Pg` re-exports
+  `TenantScope`/`UserScope` as aliases; `CloudAgents.Pg.TenantScope(...)` (or a
+  bare `TenantScope(...)` resolved through that alias) fails. Construct with the
+  declaring package: `CloudAgents.Scope.TenantScope(...)`, importing it
+  selectively (`import CloudAgents.Scope.{TenantScope}`) so the bare name stays
+  unambiguous with `CloudAgents.Pg`'s alias (T0123).
+  [lyric-lang#9602](https://github.com/nichobbs/lyric-lang/issues/9602)
+- **A multi-`+` expression with an unannotated extern-property operand.**
+  `Env.MachineName + "-" + toString(Env.ProcessId)` fails; bind the operands
+  first (`val machine: String = Env.MachineName`).
+  [lyric-lang#9603](https://github.com/nichobbs/lyric-lang/issues/9603)
+
 ## Store (Postgres)
 
 Since phase 11 (`docs/phase11-postgres-tenancy.md`) the store is Postgres;
