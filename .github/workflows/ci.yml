@@ -513,10 +513,10 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Set up .NET 10
+      - name: Set up .NET 11
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       # Resolve latest release, check MIN_LYRIC_VERSION, install the prebuilt
       # compiler (.github/actions/setup-lyric). Nothing here builds Lyric.
@@ -671,10 +671,10 @@ jobs:
         with:
           fetch-depth: 1
 
-      - name: Set up .NET 10
+      - name: Set up .NET 11
         uses: actions/setup-dotnet@v5
         with:
-          dotnet-version: '10.0.x'
+          dotnet-version: '11.0.x'
 
       # Resolve latest release, check MIN_LYRIC_VERSION, install the prebuilt
       # compiler (.github/actions/setup-lyric). Nothing here builds Lyric.

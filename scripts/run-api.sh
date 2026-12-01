@@ -15,7 +15,7 @@
 # scripts/repro-crosspkg-long-crash.sh.
 #
 # Requirements: lyric 0.4.19+ (see docs/BUILD.md for the full bug history —
-# this script itself only needed 0.4.17+), dotnet 10.x, Docker (for runner
+# this script itself only needed 0.4.17+), dotnet 11.x, Docker (for runner
 # containers)
 # Env:
 #   LYRIC_CONFIG_DB_CONNECTION_URL  (required) Postgres DSN of the cloudagents_app

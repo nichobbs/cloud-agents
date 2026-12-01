@@ -15,7 +15,7 @@
 # shares it across all five runner images. Requires the repo-root build
 # context (it COPYs both docker/ and shim/), the same #601 change the
 # claude image already made.
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS shim-builder
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS shim-builder
 
 ARG LYRIC_VERSION=""
 COPY MIN_LYRIC_VERSION /tmp/min-lyric-version.txt
@@ -184,7 +184,7 @@ RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/reconcile-repos.sh /usr
 # string work. Registration into this harness's native MCP config happens
 # per message in the entrypoint via register-callbacks-mcp.sh.
 COPY --from=shim-builder /src/shim/bin/. /opt/cloud-agents-shim/
-COPY --from=mcr.microsoft.com/dotnet/runtime:10.0 /usr/share/dotnet /usr/share/dotnet
+COPY --from=mcr.microsoft.com/dotnet/runtime:11.0 /usr/share/dotnet /usr/share/dotnet
 COPY docker/cloud-agents-shim /usr/local/bin/cloud-agents-shim
 COPY docker/register-callbacks-mcp.sh /usr/local/bin/register-callbacks-mcp.sh
 # No image-wide DOTNET_* ENV here (#806): the wrapper script exports

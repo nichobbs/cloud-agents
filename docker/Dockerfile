@@ -1,7 +1,7 @@
 # claude-code:base — Phase 1 runner image.
 #
 # Provides everything a Claude Code session needs inside an ephemeral
-# container: the Claude Code CLI (via Node), the .NET 10 SDK, and the Lyric
+# container: the Claude Code CLI (via Node), the .NET 11 SDK, and the Lyric
 # compiler so the agent can build/format/test Lyric code in the sandbox.
 #
 # Build:  docker build -t claude-code:base -f docker/Dockerfile .
@@ -31,7 +31,7 @@
 # existed and `COPY shim-dist/ ...` failed with "not found" (confirmed
 # 2026-07-20). Building the shim in its own stage here makes the image
 # buildable standalone by any orchestrator, with no external pre-build step.
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS shim-builder
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS shim-builder
 
 # Resolution uses `curl -sI .../releases/latest` (a plain web redirect) and
 # extracts the version from the redirect's `Location: .../tag/vX.Y.Z`
@@ -141,7 +141,7 @@ COPY shim/ ./
 RUN lyric restore && lyric build
 
 # ─── Stage 2: the runner image itself ────────────────────────────────────────
-FROM mcr.microsoft.com/dotnet/sdk:10.0
+FROM mcr.microsoft.com/dotnet/sdk:11.0
 
 ENV DEBIAN_FRONTEND=noninteractive
 

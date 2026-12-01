@@ -13,7 +13,7 @@
 # is picked up with no change here. NuGet assets resolve from the manifest's
 # directory, so a prior `lyric restore` of lyric.toml serves the shard too.
 #
-# Requirements on PATH: lyric, dotnet (10.x).
+# Requirements on PATH: lyric, dotnet (11.x).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

@@ -32,7 +32,7 @@
 # actually fix anything, though it was harmless) — removed once the real
 # scope became clear.
 #
-# Requirements on PATH: lyric, dotnet (10.x).
+# Requirements on PATH: lyric, dotnet (11.x).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

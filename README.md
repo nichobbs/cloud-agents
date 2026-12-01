@@ -35,7 +35,7 @@ traffic.
 ## Architecture
 
 - **`src/`** — the API server, written in [Lyric](https://nichobbs.github.io/lyric-lang/)
-  (a safety-oriented language targeting .NET 10). Handles session lifecycle,
+  (a safety-oriented language targeting .NET 11). Handles session lifecycle,
   Docker container orchestration, and a Postgres-backed (per-user tenants, row-level security)
   transcript/comments/todos store. See [`CLAUDE.md`](CLAUDE.md) for the Lyric-specific build/coding
   conventions, and `docs/lyric/` for language reference material.
@@ -58,7 +58,7 @@ built against.
 
 ## Build and run
 
-The backend requires the Lyric compiler (v0.4.19+) and .NET 10 SDK. **A
+The backend requires the Lyric compiler (v0.4.19+) and .NET 11 SDK. **A
 full `lyric build` succeeds, `lyric run` actually starts the server, and
 `lyric test` passes every case** — all for the first time in this
 project's history, after seven sequential upstream compiler bugs, all now

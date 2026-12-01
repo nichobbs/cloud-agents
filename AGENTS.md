@@ -11,7 +11,7 @@ got edited.
 
 ## What this repo is
 
-A Lyric application. Lyric is a safety-oriented language targeting .NET 10 (primary) and JVM (Java 21). Syntax is Kotlin/C#/TypeScript-adjacent. It is not TypeScript or Kotlin — read the docs before writing code.
+A Lyric application. Lyric is a safety-oriented language targeting .NET 11 (primary) and JVM (Java 21). Syntax is Kotlin/C#/TypeScript-adjacent. It is not TypeScript or Kotlin — read the docs before writing code.
 
 ## Installing the Lyric compiler (if `lyric` isn't on PATH)
 

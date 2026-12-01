@@ -8,10 +8,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin"
 printf '#!/bin/sh\necho "lyric 9.8.7"\n' > "$tmp/bin/lyric"
-printf '#!/bin/sh\necho "10.0.1"\n' > "$tmp/bin/dotnet"
+printf '#!/bin/sh\necho "11.0.0"\n' > "$tmp/bin/dotnet"
 chmod +x "$tmp/bin/lyric" "$tmp/bin/dotnet"
 cat > "$tmp/assets.json" <<'JSON'
-{ "targets": { "net10.0": {
+{ "targets": { "net11.0": {
     "Lyric.Db/1.2.3": { "type": "package" },
     "Npgsql/8.0.3": { "type": "package" },
     "Lyric.Web/0.9.0-beta.1": { "type": "package" }
@@ -27,7 +27,7 @@ check() { if grep -qxF -- "$2" "$tmp/out/build-info.txt"; then echo "ok   $1"; e
 
 PATH="$tmp/bin:$PATH" BUILD_INFO_ASSETS="$tmp/assets.json" "$HERE/write-build-info.sh" "$tmp/out" >/dev/null
 check "lyric version"        "lyric: 9.8.7"
-check "dotnet version"       "dotnet: 10.0.1"
+check "dotnet version"       "dotnet: 11.0.0"
 check "floor recorded"       "min_lyric_version: $(tr -d '[:space:]' < "$HERE/../MIN_LYRIC_VERSION")"
 check "nuget header"         "nuget:"
 check "package listed"       "  Lyric.Db 1.2.3"
