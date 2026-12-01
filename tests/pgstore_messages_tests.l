@@ -12,6 +12,7 @@ import Std.Environment
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore
 import CloudAgents.PgStore.Messages as Store
@@ -359,7 +360,7 @@ test "search covers only the caller's own sessions in the tenant" {
   val sc = fresh()
   val mine = newSession(sc)
   msg(Store.addMessage(mine, sc, "user", "needle mine"))
-  val other = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-pgm-other-" + uid())
+  val other = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-pgm-other-" + uid())
   val theirs = newSession(other)
   msg(Store.addMessage(theirs, other, "user", "needle theirs"))
   assertEqual(found(sc, "needle"), "needle mine", "another user's session in the same tenant is not searched")

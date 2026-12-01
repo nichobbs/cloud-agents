@@ -14,6 +14,7 @@ import Std.Uuid
 import Db
 import CloudAgents.Auth
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore.Sessions as Store
 import CloudAgents.SessionStore
@@ -322,7 +323,7 @@ test "callback tokens: only the hash is stored, and only the owner can mint" {
     authorizeCallback("Bearer " + token, optStr(Store.callbackTokenHashForSession(id))),
     "the token authorises"
   )
-  val intruder = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-intruder-" + uid())
+  val intruder = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-intruder-" + uid())
   match Store.mintCallbackToken(id, intruder) {
     case Ok(_) -> ()
     case Err(e) -> panic(dbErrorMessage(e))
@@ -342,8 +343,8 @@ test "sessions are private to their user and tenant" {
   val sc = fresh()
   val id = "s-" + uid()
   add(sc, id)
-  val otherUser = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-other-" + uid())
-  val otherTenant = CloudAgents.Pg.TenantScope(tenantId = "org:pgs-" + uid(), userId = sc.userId)
+  val otherUser = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-other-" + uid())
+  val otherTenant = CloudAgents.Scope.TenantScope(tenantId = "org:pgs-" + uid(), userId = sc.userId)
   assertTrue(absent(Store.getSession(id, otherUser)), "another user in the tenant cannot read it")
   assertTrue(absent(Store.getSession(id, otherTenant)), "the same user in another tenant cannot read it")
   assertFalse(claim(Store.tryBeginRun(id, otherUser)), "nor claim it")
@@ -352,7 +353,7 @@ test "sessions are private to their user and tenant" {
   assertEqual(ids(otherUser), "", "another user's list is empty")
   assertTrue(not absent(Store.getSession(id, sc)), "still there for its owner")
   assertEqual(optStr(Store.sessionOwnerUserId(id)), sc.userId, "route untouched by the foreign delete")
-  match Store.getSession(id, CloudAgents.Pg.TenantScope(tenantId = "", userId = sc.userId)) {
+  match Store.getSession(id, CloudAgents.Scope.TenantScope(tenantId = "", userId = sc.userId)) {
     case Ok(_) -> assertTrue(false, "an empty tenant must be rejected")
     case Err(e) -> assertTrue(
       dbErrorMessage(e).contains("invalid scope"),

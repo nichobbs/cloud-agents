@@ -12,6 +12,7 @@ import Std.Environment
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore
 import CloudAgents.PgStore.Ledger as Store
@@ -723,7 +724,7 @@ test "the policy cache and the inbox" {
     }
     case Err(e) -> panic(dbErrorMessage(e))
   }
-  val other = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "someone-else")
+  val other = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "someone-else")
   match Store.inboxForUser(other) {
     case Ok(xs) -> assertEqualInt(xs.length.toInt(), 0, "another user's sessions are not in the inbox")
     case Err(e) -> panic(dbErrorMessage(e))

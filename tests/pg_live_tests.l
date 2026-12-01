@@ -20,6 +20,7 @@ import Std.Testing
 import Std.Uuid
 import Db
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope, UserScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.Pg.SelfCheck
 
@@ -73,14 +74,14 @@ func ensureMigrated(): Unit {
 }
 
 func tenantUnit(conn: in DbConnection, tenantId: in String, userId: in String): DbTransaction {
-  return match CloudAgents.Pg.beginTenantUnit(conn, TenantScope(tenantId = tenantId, userId = userId)) {
+  return match CloudAgents.Pg.beginTenantUnit(conn, CloudAgents.Scope.TenantScope(tenantId = tenantId, userId = userId)) {
     case Ok(tx) -> tx
     case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
   }
 }
 
 func userUnit(conn: in DbConnection, userId: in String): DbTransaction {
-  return match CloudAgents.Pg.beginUserUnit(conn, UserScope(userId = userId)) {
+  return match CloudAgents.Pg.beginUserUnit(conn, CloudAgents.Scope.UserScope(userId = userId)) {
     case Ok(tx) -> tx
     case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
   }
@@ -343,14 +344,14 @@ test "an empty scope is rejected before any SQL is sent" {
   defer {
     conn.close()
   }
-  match CloudAgents.Pg.beginTenantUnit(conn, TenantScope(tenantId = "", userId = "u")) {
+  match CloudAgents.Pg.beginTenantUnit(conn, CloudAgents.Scope.TenantScope(tenantId = "", userId = "u")) {
     case Ok(tx) -> {
       CloudAgents.Pg.rollbackUnit(tx)
       assertTrue(false, "empty tenant must be rejected")
     }
     case Err(e) -> assertEqual(CloudAgents.Pg.pgErrorMessage(e), "invalid scope: empty tenant id", "rejected")
   }
-  match CloudAgents.Pg.beginUserUnit(conn, UserScope(userId = "")) {
+  match CloudAgents.Pg.beginUserUnit(conn, CloudAgents.Scope.UserScope(userId = "")) {
     case Ok(tx) -> {
       CloudAgents.Pg.rollbackUnit(tx)
       assertTrue(false, "empty user must be rejected")

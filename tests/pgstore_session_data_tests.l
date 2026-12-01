@@ -13,6 +13,7 @@ import Std.File
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore.SessionData as Store
 import CloudAgents.PgStore.Sessions as Sessions
@@ -142,7 +143,7 @@ test "a run is recorded with a bounded preview and ends only once" {
   val all = runs(Store.listRuns(sid, sc))
   assertEqualInt(all.length.toInt(), 2, "two runs")
   assertEqual(all[0].status, "cancelled", "newest first, and finishSessionRuns closed it")
-  val other = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-pgd-other-" + uid())
+  val other = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-pgd-other-" + uid())
   assertEqualInt(runs(Store.listRuns(sid, other)).length.toInt(), 0, "another user sees no runs")
 }
 
@@ -216,7 +217,7 @@ test "groups sort by byte order and deleting one reparents children and sessions
     case Err(e) -> panic(dbErrorMessage(e))
   }
   assertEqualInt(int(Store.updateSessionGroup(grandchild.id, sc, "Gamma", "")), 1, "update")
-  val other = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-pgd-other-" + uid())
+  val other = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-pgd-other-" + uid())
   assertEqualInt(int(Store.updateSessionGroup(grandchild.id, other, "Hijack", "")), 0, "another user cannot update it")
   match Store.getSessionGroup(grandchild.id, other) {
     case Ok(Some(_)) -> assertTrue(false, "another user must not see the group")
@@ -402,7 +403,7 @@ test "branching copies the transcript prefix and what hangs off it, with its own
     case Ok(_) -> assertTrue(false, "an unknown fork point must fail")
     case Err(e) -> assertTrue(dbErrorMessage(e).contains("forked message not found"), dbErrorMessage(e))
   }
-  val other = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-pgd-other-" + uid())
+  val other = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-pgd-other-" + uid())
   match Store.branchSession(parent, "", "c-" + uid(), other, "") {
     case Ok(_) -> assertTrue(false, "another user must not branch the session")
     case Err(e) -> assertTrue(dbErrorMessage(e).contains("parent session not found"), dbErrorMessage(e))

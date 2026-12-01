@@ -12,6 +12,7 @@ import Std.Environment
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore.Prompts
 import CloudAgents.Repository
@@ -178,7 +179,7 @@ test "update replaces name, body and tags; another user's prompt is untouched" {
     case None -> assertTrue(false, "prompt must exist")
   }
   // A different user in the same tenant cannot see or change it.
-  val intruder = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = freshUser())
+  val intruder = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = freshUser())
   val hijack: slice[String] = ["hijack"]
   assertEqualInt(
     mustInt(CloudAgents.PgStore.Prompts.updatePromptWithTags(p.id, intruder, "x", "y", hijack)),
@@ -221,7 +222,7 @@ test "the same user in another tenant sees none of these prompts" {
   val user = freshUser()
   val sc = personalScope(user)
   mustPrompt(CloudAgents.PgStore.Prompts.addPrompt(sc, "mine", "m"))
-  val otherTenant = CloudAgents.Pg.TenantScope(tenantId = "org-" + user, userId = user)
+  val otherTenant = CloudAgents.Scope.TenantScope(tenantId = "org-" + user, userId = user)
   assertEqualInt(
     mustPrompts(CloudAgents.PgStore.Prompts.listPrompts(otherTenant)).length.toInt(),
     0,
@@ -234,7 +235,7 @@ test "an empty scope is rejected without touching the database" {
     assertTrue(true, "skipped")
     return
   }
-  match CloudAgents.PgStore.Prompts.listPrompts(CloudAgents.Pg.TenantScope(tenantId = "", userId = "u")) {
+  match CloudAgents.PgStore.Prompts.listPrompts(CloudAgents.Scope.TenantScope(tenantId = "", userId = "u")) {
     case Ok(_) -> assertTrue(false, "must be rejected")
     case Err(e) -> assertEqual(dbErrorMessage(e), "invalid scope: empty tenant id", "rejected with a clear message")
   }
