@@ -90,7 +90,7 @@ test "add returns the stored record and list reads it back exactly, with tags" {
     return
   }
   migrate()
-  val sc = personalScope(freshUser())
+  val sc = CloudAgents.Pg.personalScope(freshUser())
   val tags: slice[String] = ["ops", "daily"]
   val created = mustPrompt(CloudAgents.PgStore.Prompts.addPromptWithTags(sc, "greeting", "Say hello", tags))
   val listed = mustPrompts(CloudAgents.PgStore.Prompts.listPrompts(sc))
@@ -109,7 +109,7 @@ test "names sort in byte order, as SQLite's BINARY collation did" {
     return
   }
   migrate()
-  val sc = personalScope(freshUser())
+  val sc = CloudAgents.Pg.personalScope(freshUser())
   mustPrompt(CloudAgents.PgStore.Prompts.addPrompt(sc, "beta", "b"))
   mustPrompt(CloudAgents.PgStore.Prompts.addPrompt(sc, "Zeta", "z"))
   mustPrompt(CloudAgents.PgStore.Prompts.addPrompt(sc, "alpha", "a"))
@@ -126,7 +126,7 @@ test "usage ordering follows markPromptUsed, ties by name" {
     return
   }
   migrate()
-  val sc = personalScope(freshUser())
+  val sc = CloudAgents.Pg.personalScope(freshUser())
   val a = mustPrompt(CloudAgents.PgStore.Prompts.addPrompt(sc, "alpha", "a"))
   val b = mustPrompt(CloudAgents.PgStore.Prompts.addPrompt(sc, "beta", "b"))
   mustPrompt(CloudAgents.PgStore.Prompts.addPrompt(sc, "gamma", "g"))
@@ -144,7 +144,7 @@ test "tag filter returns matching prompts with their full tag sets" {
     return
   }
   migrate()
-  val sc = personalScope(freshUser())
+  val sc = CloudAgents.Pg.personalScope(freshUser())
   val t1: slice[String] = ["ops", "daily"]
   val t2: slice[String] = ["dev"]
   mustPrompt(CloudAgents.PgStore.Prompts.addPromptWithTags(sc, "one", "1", t1))
@@ -161,7 +161,7 @@ test "update replaces name, body and tags; another user's prompt is untouched" {
   }
   migrate()
   val owner = freshUser()
-  val sc = personalScope(owner)
+  val sc = CloudAgents.Pg.personalScope(owner)
   val tags: slice[String] = ["old"]
   val p = mustPrompt(CloudAgents.PgStore.Prompts.addPromptWithTags(sc, "name", "body", tags))
   val newTags: slice[String] = ["new", "fresh"]
@@ -200,7 +200,7 @@ test "delete removes the prompt and its tags" {
     return
   }
   migrate()
-  val sc = personalScope(freshUser())
+  val sc = CloudAgents.Pg.personalScope(freshUser())
   val tags: slice[String] = ["ops"]
   val p = mustPrompt(CloudAgents.PgStore.Prompts.addPromptWithTags(sc, "gone", "soon", tags))
   assertEqualInt(mustInt(CloudAgents.PgStore.Prompts.deletePrompt(p.id, sc)), 1, "deleted")
@@ -220,7 +220,7 @@ test "the same user in another tenant sees none of these prompts" {
   }
   migrate()
   val user = freshUser()
-  val sc = personalScope(user)
+  val sc = CloudAgents.Pg.personalScope(user)
   mustPrompt(CloudAgents.PgStore.Prompts.addPrompt(sc, "mine", "m"))
   val otherTenant = CloudAgents.Scope.TenantScope(tenantId = "org-" + user, userId = user)
   assertEqualInt(

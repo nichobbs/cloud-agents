@@ -40,6 +40,6 @@ test "an empty user scope is rejected" {
 }
 
 test "the personal tenant id is derived from the user id" {
-  assertEqual(personalTenantId("gh-42"), "personal:gh-42", "personal tenant of a GitHub user")
-  assertEqual(personalTenantId("default"), "personal:default", "personal tenant of the operator user")
+  assertEqual(CloudAgents.Pg.personalTenantId("gh-42"), "personal:gh-42", "personal tenant of a GitHub user")
+  assertEqual(CloudAgents.Pg.personalTenantId("default"), "personal:default", "personal tenant of the operator user")
 }

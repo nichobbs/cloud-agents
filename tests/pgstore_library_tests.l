@@ -46,7 +46,7 @@ func migrate(): Unit {
 }
 
 func fresh(): CloudAgents.Pg.TenantScope {
-  return personalScope("gh-pgl-" + Std.Uuid.uuidToString(Std.Uuid.newUuid()))
+  return CloudAgents.Pg.personalScope("gh-pgl-" + Std.Uuid.uuidToString(Std.Uuid.newUuid()))
 }
 
 func joined(xs: in slice[String]): String {
