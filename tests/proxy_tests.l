@@ -343,3 +343,169 @@ test "validateKeyHandler rejects unknown providers with 400" {
   }
 }
 
+
+// ── The GitHub proxy's allowlist ──────────────────────────────────────────────
+// The proxy may fetch exactly four GitHub reads on api.github.com (see the module's
+// "whole outbound surface" comment). These tests attack that surface: the builders
+// refuse hostile parts, and `isAllowedGitHubUrl` refuses every URL that is not one of
+// the four shapes, however it was assembled.
+func urlOf(r: in Result[String, String]): String {
+  return match r {
+    case Ok(u) -> u
+    case Err(m) -> "ERR:" + m
+  }
+}
+
+func refusedBy(r: in Result[String, String]): Bool {
+  return match r {
+    case Ok(_) -> false
+    case Err(_) -> true
+  }
+}
+
+test "the four builders produce exactly the four allowlisted URLs" {
+  assertEqual(urlOf(reposPageUrl("3")), "https://api.github.com/user/repos?per_page=100&sort=pushed&direction=desc&page=3", "repos page")
+  assertEqual(urlOf(repoUrl("acme", "web.app")), "https://api.github.com/repos/acme/web.app", "one repo")
+  assertEqual(urlOf(pullsUrl("acme", "web", "feature/x-1")), "https://api.github.com/repos/acme/web/pulls?state=open&per_page=20&head=acme:feature/x-1", "pulls, a slashed branch")
+  assertEqual(urlOf(checksUrl("acme", "web", "feature/x-1")), "https://api.github.com/repos/acme/web/commits/feature/x-1/check-runs?per_page=50", "checks, a slashed branch")
+  assertTrue(isAllowedGitHubUrl(urlOf(reposPageUrl("10"))), "page 10 is allowed")
+  assertTrue(isAllowedGitHubUrl(urlOf(repoUrl("a", "b"))), "allowed")
+  assertTrue(isAllowedGitHubUrl(urlOf(pullsUrl("a", "b", "main"))), "allowed")
+  assertTrue(isAllowedGitHubUrl(urlOf(checksUrl("a", "b", "main"))), "allowed")
+}
+
+test "hostile owners and repos never reach a URL" {
+  val bad: slice[String] = [
+    "", "..", ".", ".hidden", "-lead", "a/b", "a\\b", "a b", "a%2fb", "a#b", "a?b", "a&b", "a=b", "a@evil.example",
+    "evil.example/x", "a\nb", "a\rb", "a\tb", "a\u{0000}b", "caf\u{00e9}", "a:b", "a;b", "a'b", "a\"b", "a<b", "%2e%2e",
+    "https://evil.example", "api.github.com@evil.example"
+  ]
+  for o in bad {
+    assertTrue(refusedBy(repoUrl(o, "repo")), "owner refused: " + o)
+    assertTrue(refusedBy(repoUrl("owner", o)), "repo refused: " + o)
+    assertTrue(refusedBy(pullsUrl(o, "repo", "main")), "pulls owner refused: " + o)
+    assertTrue(refusedBy(checksUrl("owner", o, "main")), "checks repo refused: " + o)
+  }
+  var long = ""
+  var i = 0
+  while i < 101 {
+    long = long + "a"
+    i = i + 1
+  }
+  assertTrue(refusedBy(repoUrl(long, "r")), "101 characters")
+}
+
+test "hostile branches never reach a URL" {
+  val bad: slice[String] = [
+    "", "-x", ".x", "a..b", "../x", "x/../y", "a b", "a#b", "a?b", "a&b", "a=b", "a%2e%2e", "a%00", "a\\b", "a@b", "a\nb", "a\rb",
+    "a:b", "a;b", "a'b", "a\"b", "a//b", "//evil.example", "/x", "x/", "https://evil.example", "x/check-runs?per_page=50&a=b"
+  ]
+  for b in bad {
+    val p = pullsUrl("acme", "web", b)
+    val c = checksUrl("acme", "web", b)
+    // A branch that passes the charset but would make an unsafe URL ("a//b", "/x") is
+    // still refused, by the second layer.
+    assertTrue(refusedBy(p) or isAllowedGitHubUrl(urlOf(p)), "pulls: refused or provably allowlisted: " + b)
+    assertTrue(refusedBy(c) or isAllowedGitHubUrl(urlOf(c)), "checks: refused or provably allowlisted: " + b)
+  }
+  assertTrue(refusedBy(pullsUrl("acme", "web", "a//b")), "a double slash")
+  assertTrue(refusedBy(checksUrl("acme", "web", "a//b")), "a double slash")
+  assertTrue(refusedBy(pullsUrl("acme", "web", "a..b")), "dot dot")
+  assertTrue(refusedBy(checksUrl("acme", "web", "x#y")), "a fragment")
+  assertTrue(refusedBy(checksUrl("acme", "web", "x/check-runs?per_page=50&a=b")), "an injected query")
+  var long = ""
+  var i = 0
+  while i < 256 {
+    long = long + "b"
+    i = i + 1
+  }
+  assertTrue(refusedBy(pullsUrl("acme", "web", long)), "256 characters")
+}
+
+test "only pages 1 to 10 reach the repos listing" {
+  for p in ["0", "11", "-1", "1.5", "", "01 ", "1;2", "1&x=2", "abc", "100", "1%0a"] {
+    assertTrue(refusedBy(reposPageUrl(p)), "page refused: " + p)
+  }
+  for p in ["1", "9", "10"] {
+    assertFalse(refusedBy(reposPageUrl(p)), "page accepted: " + p)
+  }
+}
+
+test "isAllowedGitHubUrl refuses every URL that is not one of the four shapes" {
+  val refused: slice[String] = [
+    "", "https://api.github.com", "https://api.github.com/",
+    "http://api.github.com/repos/a/b",
+    "https://api.github.com.evil.example/repos/a/b",
+    "https://api.github.com@evil.example/repos/a/b",
+    "https://evil.example/repos/a/b",
+    "https://api.github.com:8443/repos/a/b",
+    "//api.github.com/repos/a/b",
+    "https://api.github.com/user",
+    "https://api.github.com/user/repos",
+    "https://api.github.com/user/repos?per_page=100&sort=pushed&direction=desc&page=11",
+    "https://api.github.com/user/repos?per_page=100&sort=pushed&direction=desc&page=1&x=y",
+    "https://api.github.com/user/emails",
+    "https://api.github.com/graphql",
+    "https://api.github.com/orgs/a/repos",
+    "https://api.github.com/search/code?q=secret",
+    "https://api.github.com/repos/a/b/contents/.env",
+    "https://api.github.com/repos/a/b/actions/secrets",
+    "https://api.github.com/repos/a/b/git/refs",
+    "https://api.github.com/repos/a/b/issues",
+    "https://api.github.com/repos/a/b/pulls?state=all&per_page=20&head=a:x",
+    "https://api.github.com/repos/a/b/pulls?state=open&per_page=20&head=other:x",
+    "https://api.github.com/repos/a/b/pulls?state=open&per_page=20&head=a:x&sort=updated",
+    "https://api.github.com/repos/a/b/pulls?state=open&per_page=20&head=a:",
+    "https://api.github.com/repos/a/b/commits/main/status",
+    "https://api.github.com/repos/a/b/commits//check-runs?per_page=50",
+    "https://api.github.com/repos/a/b/commits/main/check-runs?per_page=50&x=1",
+    "https://api.github.com/repos/a/b/commits/main/check-runs?per_page=100",
+    "https://api.github.com/repos/a/b/",
+    "https://api.github.com/repos/a",
+    "https://api.github.com/repos//b",
+    "https://api.github.com/repos/a/b/../../user",
+    "https://api.github.com/repos/a/b%2f..%2f",
+    "https://api.github.com/repos/a/b#frag",
+    "https://api.github.com/repos/a/b?x=1",
+    "https://api.github.com/repos/a/b c",
+    "https://api.github.com/repos/a/b\r\nX-Evil: 1",
+    "https://api.github.com/repos/a/b\\x",
+    "https://api.github.com/repos/-a/b",
+    "https://api.github.com/repos/a/.b",
+    "HTTPS://API.GITHUB.COM/repos/a/b",
+    "https://api.github.com/repos/a/b/pulls/1/merge"
+  ]
+  for u in refused {
+    assertFalse(isAllowedGitHubUrl(u), "must be refused: " + u)
+  }
+  val allowed: slice[String] = [
+    "https://api.github.com/user/repos?per_page=100&sort=pushed&direction=desc&page=1",
+    "https://api.github.com/repos/a/b",
+    "https://api.github.com/repos/a/b/pulls?state=open&per_page=20&head=a:main",
+    "https://api.github.com/repos/a/b/pulls?state=open&per_page=20&head=a:feat/x.y-z",
+    "https://api.github.com/repos/a/b/commits/main/check-runs?per_page=50",
+    "https://api.github.com/repos/a/b/commits/feat/x/check-runs?per_page=50"
+  ]
+  for u in allowed {
+    assertTrue(isAllowedGitHubUrl(u), "must be allowed: " + u)
+  }
+}
+
+test "the handlers refuse hostile parts with 400 before any credential is read" {
+  match githubRepoHandler("a/b", "c") {
+    case Ok(_) -> assertTrue(false, "must refuse")
+    case Err(e) -> assertEqualInt(e.status, 400, "owner with a slash")
+  }
+  match githubPullsHandler("acme", "web", "../x") {
+    case Ok(_) -> assertTrue(false, "must refuse")
+    case Err(e) -> assertEqualInt(e.status, 400, "dot-dot branch")
+  }
+  match githubChecksHandler("acme", "web", "a//b") {
+    case Ok(_) -> assertTrue(false, "must refuse")
+    case Err(e) -> assertEqualInt(e.status, 400, "double slash")
+  }
+  match githubReposHandler("99") {
+    case Ok(_) -> assertTrue(false, "must refuse")
+    case Err(e) -> assertEqualInt(e.status, 400, "page out of range")
+  }
+}

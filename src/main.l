@@ -2506,6 +2506,31 @@ impl Web.Handler for RouteProxyGithubPulls {
   }
 }
 
+// The query forms carry a branch with a '/' (feature/x), which the path-segment
+// forms above cannot: `?branch=` for pulls, `?ref=` for checks. Same handlers, same
+// validation, same allowlist.
+record RouteProxyGithubPullsQuery {
+}
+
+impl Web.Handler for RouteProxyGithubPullsQuery {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(
+      CloudAgents.Proxy.githubPullsHandler(pparam(req, "owner"), pparam(req, "repo"), qparam(req, "branch"))
+    )
+  }
+}
+
+record RouteProxyGithubChecksQuery {
+}
+
+impl Web.Handler for RouteProxyGithubChecksQuery {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(
+      CloudAgents.Proxy.githubChecksHandler(pparam(req, "owner"), pparam(req, "repo"), qparam(req, "ref"))
+    )
+  }
+}
+
 record RouteProxyGithubChecks {
 }
 
@@ -3013,7 +3038,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/github/repos/{page}", RouteProxyGithubRepos())
   router = Web.addGet(router, "/api/github/repos/{owner}/{repo}", RouteProxyGithubRepo())
   router = Web.addGet(router, "/api/github/pulls/{owner}/{repo}/{branch}", RouteProxyGithubPulls())
+  router = Web.addGet(router, "/api/github/pulls/{owner}/{repo}", RouteProxyGithubPullsQuery())
   router = Web.addGet(router, "/api/github/checks/{owner}/{repo}/{branch}", RouteProxyGithubChecks())
+  router = Web.addGet(router, "/api/github/checks/{owner}/{repo}", RouteProxyGithubChecksQuery())
   router = Web.addGet(router, "/api/models/{harness}", RouteProxyModels())
   router = Web.addPost(router, "/api/models/validate", RouteProxyValidateKey())
   router = Web.addGet(router, "/api/harnesses", RouteHarnesses())
