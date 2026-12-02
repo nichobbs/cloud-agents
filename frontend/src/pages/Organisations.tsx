@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useOrgs } from '../context/OrgContext';
 import { getLogin } from '../lib/auth';
 import { SUSPENDED_REASON, inviteLink, orgsApi } from '../lib/orgs';
-import type { Org, OrgInvitation, OrgMember, OrgRole } from '../lib/orgs';
+import type { FreezeStatus, Org, OrgInvitation, OrgMember, OrgRole } from '../lib/orgs';
 
 
 const msg = (err: unknown, fallback: string) => (err instanceof Error ? err.message : fallback);
@@ -208,6 +208,57 @@ function OrgDetail({
     }
   };
 
+  const [freeze, setFreeze] = useState<FreezeStatus | null>(null);
+  const [freezeReason, setFreezeReason] = useState('');
+  const [freezeNote, setFreezeNote] = useState('');
+
+  const loadFreeze = useCallback(async () => {
+    // The kill switch always acts on the ACTIVE organisation, so it is only shown there.
+    if (isPersonal || !isActive) return;
+    try {
+      setFreeze(await orgsApi.freezeStatus());
+    } catch {
+      setFreeze(null);
+    }
+  }, [isPersonal, isActive]);
+
+  useEffect(() => {
+    void loadFreeze();
+  }, [loadFreeze]);
+
+  const doFreeze = async () => {
+    if (!confirm(`Freeze "${org.name}"? Every running agent is stopped and no new run or secret delivery succeeds until you unfreeze.`)) return;
+    onError('');
+    setFreezeNote('');
+    try {
+      const res = await orgsApi.freeze(freezeReason.trim());
+      const s = res.sweep;
+      setFreezeNote(
+        `Frozen. Stopped ${s.stopped} running agent(s)` +
+          (s.failed > 0 ? `; ${s.failed} could not be stopped, freeze again to retry` : '') +
+          (s.skipped > 0 ? `; ${s.skipped} left for another call` : '') +
+          '.',
+      );
+      setFreezeReason('');
+      await loadFreeze();
+    } catch (err) {
+      onError(msg(err, 'Failed to freeze'));
+    }
+  };
+
+  const doUnfreeze = async () => {
+    onError('');
+    setFreezeNote('');
+    try {
+      await orgsApi.unfreeze();
+      await loadFreeze();
+    } catch (err) {
+      onError(msg(err, 'Failed to unfreeze'));
+    }
+  };
+
+  const operatorPlaced = !!freeze?.freezes.some(f => f.scope === 'tenant' && f.tenantId === org.id && f.byOperator);
+
   const leave = async (m: OrgMember) => {
     if (!confirm(`Leave "${org.name}"?`)) return;
     onError('');
@@ -237,6 +288,48 @@ function OrgDetail({
         <div style={mutedStyle}>Your personal organisation has no members to manage.</div>
       ) : (
         <>
+          {freeze?.frozen && (
+            <div style={frozenStyle} role="status">
+              <strong>Frozen.</strong>{' '}
+              {freeze.effectiveScope === 'global'
+                ? 'The whole deployment is frozen by the operator.'
+                : freeze.effectiveScope === 'user'
+                  ? 'You are frozen in this organisation.'
+                  : 'This organisation is frozen.'}{' '}
+              No new runs or secret deliveries until it is lifted.
+            </div>
+          )}
+          {freeze?.canManage && (
+            <>
+              <h4 style={subheadStyle}>Kill switch</h4>
+              {freeze.frozen && freeze.effectiveScope === 'tenant' ? (
+                <div style={formStyle}>
+                  <button style={primaryBtnStyle} disabled={operatorPlaced} onClick={() => { void doUnfreeze(); }}>
+                    Unfreeze organisation
+                  </button>
+                  {operatorPlaced && (
+                    <div style={{ ...metaStyle, flexBasis: '100%' }}>Placed by the operator; only the operator can lift it.</div>
+                  )}
+                </div>
+              ) : !freeze.frozen ? (
+                <div style={formStyle}>
+                  <input
+                    style={inputStyle}
+                    placeholder="Reason (optional)"
+                    aria-label="Freeze reason"
+                    value={freezeReason}
+                    maxLength={500}
+                    onChange={e => setFreezeReason(e.target.value)}
+                  />
+                  <button style={dangerBtnStyle} onClick={() => { void doFreeze(); }}>Freeze organisation</button>
+                  <div style={{ ...metaStyle, flexBasis: '100%' }}>
+                    Stops every running agent in this organisation and refuses new runs and secret deliveries until you unfreeze.
+                  </div>
+                </div>
+              ) : null}
+              {freezeNote && <div style={metaStyle} role="status">{freezeNote}</div>}
+            </>
+          )}
           <h4 style={subheadStyle}>Members</h4>
           {members.map(m => {
             const self = !!me && m.githubLogin.toLowerCase() === me.toLowerCase();
@@ -360,5 +453,6 @@ const ghostBtnStyle: React.CSSProperties = { padding: '5px 12px', background: '#
 const dangerBtnStyle: React.CSSProperties = { padding: '3px 10px', background: 'transparent', color: '#f85149', border: '1px solid #f85149', borderRadius: '6px', fontSize: '12px', cursor: 'pointer' };
 const rowStyle: React.CSSProperties = { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', background: '#0d1117', border: '1px solid #21262d', borderRadius: '8px', padding: '10px 14px' };
 const metaStyle: React.CSSProperties = { fontSize: '11px', color: '#6e7681' };
+const frozenStyle: React.CSSProperties = { fontSize: '13px', color: '#f0883e', background: '#0d1117', border: '1px solid #f0883e', borderRadius: '8px', padding: '10px 14px' };
 const errStyle: React.CSSProperties = { fontSize: '13px', color: '#f85149' };
 const mutedStyle: React.CSSProperties = { fontSize: '13px', color: '#6e7681', textAlign: 'center', padding: '8px' };

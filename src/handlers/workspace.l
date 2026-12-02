@@ -12,6 +12,7 @@ import Std.Core
 import Web
 import CloudAgents.Auth
 import CloudAgents.Docker
+import CloudAgents.PgStore.Freezes
 import CloudAgents.Repository
 import CloudAgents.SessionStore
 import CloudAgents.Db
@@ -27,6 +28,15 @@ func dbError(e: in CloudAgents.Db.DbError): Web.ApiError {
 /// CloudAgents.Auth.currentUserId(), the same non-leaking shape as
 /// CloudAgents.Callbacks/Highlights' requireOwnedSession.
 func requireOwnedSessionHarness(sessionId: in String): Result[String, Web.ApiError] {
+  // The kill switch (docs/kill-switch.md): the workspace holds what a frozen account's
+  // runs fetched, so reading it is refused while a freeze applies (and when the
+  // state cannot be read).
+  val frozenGate = CloudAgents.PgStore.Freezes.gate(
+    CloudAgents.Auth.requestScope().tenantId, CloudAgents.Auth.requestScope().userId
+  )
+  if not frozenGate.allowed {
+    return Err(Web.forbidden(frozenGate.message))
+  }
   match CloudAgents.SessionStore.getSession(sessionId, CloudAgents.Auth.requestScope()) {
     case Ok(Some(s)) -> return Ok(value = s.harness)
     case Ok(None) -> return Err(Web.notFound("Session not found"))

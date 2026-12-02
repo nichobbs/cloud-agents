@@ -745,6 +745,33 @@ pub func endRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result
   return CloudAgents.PgStore.Sessions.endRun(sessionId, sc)
 }
 
+/// Clear a session's callback-token hash (the run ended, was cancelled or was
+/// frozen): callbacks with the old token are refused from then on.
+pub func invalidateCallbackToken(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Unit, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Sessions.invalidateCallbackToken(sessionId, sc)
+}
+
+/// Mark the run in progress on a session cancelled-by-request, so a run that has
+/// not created its container yet never starts it. False when nothing is running.
+pub func requestCancel(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Sessions.requestCancel(sessionId, sc)
+}
+
+/// The number of the run now in progress (None when nothing runs).
+pub func currentRunSeq(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Option[Int], CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Sessions.currentRunSeq(sessionId, sc)
+}
+
+/// Cancel run number `runSeq` only (false when it is no longer the run in progress).
+pub func requestCancelRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope, runSeq: in Int): Result[Bool, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Sessions.requestCancelRun(sessionId, sc, runSeq)
+}
+
+/// Whether a cancel was requested for the run in progress.
+pub func cancelRequested(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Sessions.cancelRequested(sessionId, sc)
+}
+
 /// A stranded run the sweep has taken over. `containerId` is the container
 /// the run was using ("" if it had none yet), and `previousInstance` the
 /// instance that stopped heartbeating.

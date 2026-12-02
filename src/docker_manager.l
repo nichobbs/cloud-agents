@@ -10,6 +10,7 @@ import CloudAgents.Db
 import CloudAgents.Harnesses
 import CloudAgents.DockerPolicy
 import CloudAgents.NetworkPolicy
+import CloudAgents.PgStore.Freezes
 import CloudAgents.Repository
 import CloudAgents.RunnerEnv
 import CloudAgents.SessionStore
@@ -164,6 +165,12 @@ pub async func createRunnerContainer(
     case Ok(None) -> return Err(error = "Failed to resolve the session's tenant: no route for session " + sessionId)
     case Err(e) -> return Err(error = "Failed to resolve the session's tenant: " + CloudAgents.Db.dbErrorMessage(e))
   }
+  // The kill switch and the cancel marker come before anything is read: a frozen
+  // scope gets no credential decrypted and no container.
+  val refusedAtStart = CloudAgents.PgStore.Freezes.startRefusal(sessionId, routeScope)
+  if refusedAtStart.length > 0 {
+    return Err(error = refusedAtStart)
+  }
   val observer = match CloudAgents.Ledger.Store.observerRunInfo(sessionId, routeScope) {
     case Ok(o) -> o
     case Err(e) -> return Err(error = "Failed to resolve the observer settings: " + CloudAgents.Db.dbErrorMessage(e))
@@ -238,7 +245,7 @@ pub async func createRunnerContainer(
   // tolerance as the credential/network resolution failures logged elsewhere
   // in this function.
   if CloudAgents.NetworkPolicy.callbacksFeatureEnabled() {
-    match CloudAgents.SessionStore.mintCallbackToken(sessionId, CloudAgents.Pg.personalScope(userId)) {
+    match CloudAgents.SessionStore.mintCallbackToken(sessionId, runScope(sessionId, userId)) {
       case Ok(token) -> {
         envs = envs.append("CLOUD_AGENTS_API_URL=" + CloudAgents.NetworkPolicy.callbackApiUrl())
         envs = envs.append("CLOUD_AGENTS_CALLBACK_TOKEN=" + token)
@@ -433,6 +440,12 @@ pub async func createRunnerContainer(
   val dnsServers = CloudAgents.NetworkPolicy.runnerDnsServers(policy)
 
   val image = CloudAgents.Harnesses.imageForHarness(harness)
+  // Credentials are in `envs` by now: check again, as late as possible, so a freeze
+  // that landed while they were being gathered stops the container being created.
+  val refusedBeforeCreate = CloudAgents.PgStore.Freezes.startRefusal(sessionId, routeScope)
+  if refusedBeforeCreate.length > 0 {
+    return Err(error = refusedBeforeCreate)
+  }
   val createRes = await createContainerWithNetworkAndDns(client, image, envs, binds, networkMode, dnsServers)
   match createRes {
     case Ok(id) -> Ok(value = id.toString())
@@ -506,8 +519,15 @@ pub async func startRunnerContainer(client: in DockerClient, containerId: in Str
 
 /// Stop the running container.
 pub async func stopRunnerContainer(client: in DockerClient, containerId: in String): Result[Unit, String] {
+  return await stopRunnerContainerWithGrace(client, containerId, stopGraceSec)
+}
+
+/// Stop the running container, giving it `graceSec` seconds between SIGTERM and SIGKILL.
+pub async func stopRunnerContainerWithGrace(
+  client: in DockerClient, containerId: in String, graceSec: in Int
+): Result[Unit, String] {
   val cid = dockerContainerId(containerId)?
-  val stopRes = await stopContainer(client, cid, stopGraceSec)
+  val stopRes = await stopContainer(client, cid, graceSec)
   match stopRes {
     case Ok(_) -> Ok(value = ())
     case Err(e) -> {
@@ -661,7 +681,7 @@ async func cleanupRunnerContainer(
   }
   val _ = CloudAgents.SessionStore.clearSessionContainerIfMatchesFor(
     sessionId,
-    CloudAgents.Pg.personalScope(userId),
+    runScope(sessionId, userId),
     containerId
   )
 }
@@ -717,13 +737,50 @@ async func partialContainerLogsAsync(containerId: in String, cell: in ResultCell
   }
 }
 
+/// The scope a session's run acts in: the tenant and owner recorded on its route
+/// (an organisation session lives in the organisation's tenant, where a personal
+/// scope matches no row). Everything on the run path that reads or writes the
+/// session's own state (container id, heartbeat, callback token, event cursors) uses
+/// this; a lookup failure falls back to the owner's personal scope, which is only
+/// right for a personal session, so the failure is logged. The profile and credential
+/// reads in `createRunnerContainer` still use the personal scope (a pre-existing
+/// limitation, docs/kill-switch.md).
+pub func runScope(sessionId: in String, userId: in String): CloudAgents.Pg.TenantScope {
+  return match CloudAgents.SessionStore.sessionRouteScope(sessionId) {
+    case Ok(Some(sc)) -> sc
+    case Ok(None) -> CloudAgents.Pg.personalScope(userId)
+    case Err(e) -> {
+      println("WARNING: could not resolve the scope of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      CloudAgents.Pg.personalScope(userId)
+    }
+  }
+}
+
+/// Write the session's container id and read it back: true only when the stored id
+/// is `containerId`. The scope is the session's own (`runScope`), so an organisation
+/// session's row is found.
+func containerIdRecorded(sessionId: in String, userId: in String, containerId: in String): Bool {
+  val sc = runScope(sessionId, userId)
+  match CloudAgents.SessionStore.updateSessionContainerFor(sessionId, sc, containerId) {
+    case Ok(_) -> ()
+    case Err(e) -> {
+      println("WARNING: could not store the container id of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      return false
+    }
+  }
+  return match CloudAgents.SessionStore.getSession(sessionId, sc) {
+    case Ok(Some(found)) -> found.containerId == containerId
+    case _ -> false
+  }
+}
+
 /// Renew the heartbeat of a run this instance drives
 /// (docs/phase11-postgres-tenancy.md §5.3a). Best-effort: a failed write is
 /// logged; a run that misses heartbeats for
 /// `CloudAgents.SessionStore.strandedRunAfterMs` is freed by the maintenance
 /// sweep.
 func renewRunHeartbeat(sessionId: in String, userId: in String): Unit {
-  match CloudAgents.SessionStore.heartbeatRun(sessionId, CloudAgents.Pg.personalScope(userId)) {
+  match CloudAgents.SessionStore.heartbeatRun(sessionId, runScope(sessionId, userId)) {
     case Ok(_) -> ()
     case Err(e) -> println(
       "WARNING: run heartbeat failed for session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e)
@@ -918,7 +975,7 @@ func emitRunnerCheckpoint(
         case Ok(body) -> CloudAgents.GraphIngestDrain.enqueueAndAttemptDelivery(
           sessionId,
           body,
-          CloudAgents.Pg.personalScope(userId)
+          runScope(sessionId, userId)
         )
       }
     }
@@ -944,6 +1001,8 @@ pub func streamSessionMessage(
   w: in Web.ResponseWriter,
 ): Result[String, String] {
   val cell = ResultCell(isSuccess = false, output = "", error = "")
+  // Resolved once: the poll loop below reads this session's state every second.
+  val pollScope = runScope(sessionId, userId)
   // The work since the run was claimed (attachments, run record) happened
   // outside any poll loop; start this one with a fresh heartbeat (#1194).
   renewRunHeartbeat(sessionId, userId)
@@ -1007,7 +1066,7 @@ pub func streamSessionMessage(
   // capture provenance silently save for a WARNING.
   var nextSeq = 0.toLong()
   var lastHash = ""
-  match CloudAgents.Repository.latestSessionEventCursor(sessionId, CloudAgents.Pg.personalScope(userId)) {
+  match CloudAgents.Repository.latestSessionEventCursor(sessionId, pollScope) {
     case Ok(cursor) -> {
       nextSeq = cursor.nextSeq
       lastHash = cursor.lastHash
@@ -1094,7 +1153,7 @@ pub func streamSessionMessage(
       // on a write-failure retry). Best-effort: a persistence failure must never
       // break the live stream, the same posture as the callback events below.
       if rd.events.length.toInt() > 0 {
-        match CloudAgents.Repository.appendSessionEvents(sessionId, CloudAgents.Pg.personalScope(userId), rd.events) {
+        match CloudAgents.Repository.appendSessionEvents(sessionId, pollScope, rd.events) {
           case Ok(_) -> ()
           // Best-effort: a persistence failure must never break the live stream.
           // But log it (#976) — a silent failure here is an unretried GAP in the
@@ -1172,7 +1231,7 @@ pub func streamSessionMessage(
     // output-stream disconnect counter above, since these are supplementary
     // events on top of the primary output stream.
     if callbacksOn {
-      match CloudAgents.Repository.permissionRequestsCreatedAfter(sessionId, CloudAgents.Pg.personalScope(userId), permissionCursor) {
+      match CloudAgents.Repository.permissionRequestsCreatedAfter(sessionId, pollScope, permissionCursor) {
         case Ok(reqs) -> {
           var ri = 0
           while ri < reqs.length {
@@ -1187,7 +1246,7 @@ pub func streamSessionMessage(
         }
         case Err(_) -> ()
       }
-      match CloudAgents.Repository.userQuestionsCreatedAfter(sessionId, CloudAgents.Pg.personalScope(userId), questionCursor) {
+      match CloudAgents.Repository.userQuestionsCreatedAfter(sessionId, pollScope, questionCursor) {
         case Ok(qs) -> {
           var qi = 0
           while qi < qs.length {
@@ -1202,7 +1261,7 @@ pub func streamSessionMessage(
         }
         case Err(_) -> ()
       }
-      match CloudAgents.Repository.sessionProgress(sessionId, CloudAgents.Pg.personalScope(userId)) {
+      match CloudAgents.Repository.sessionProgress(sessionId, pollScope) {
         case Ok(p) -> {
           if p.summary.length > 0 and (p.summary != lastProgressSummary or p.percent != lastProgressPercent) {
             lastProgressSummary = p.summary
@@ -1217,7 +1276,7 @@ pub func streamSessionMessage(
       }
       // Phase 6 §7: v2 tools' secret_request / artifact_reported events,
       // same best-effort forwarding as permission/question/progress above.
-      match CloudAgents.Repository.secretRequestsCreatedAfter(sessionId, CloudAgents.Pg.personalScope(userId), secretCursor) {
+      match CloudAgents.Repository.secretRequestsCreatedAfter(sessionId, pollScope, secretCursor) {
         case Ok(reqs) -> {
           var si = 0
           while si < reqs.length {
@@ -1232,7 +1291,7 @@ pub func streamSessionMessage(
         }
         case Err(_) -> ()
       }
-      match CloudAgents.Repository.artifactsCreatedAfter(sessionId, CloudAgents.Pg.personalScope(userId), artifactCursor) {
+      match CloudAgents.Repository.artifactsCreatedAfter(sessionId, pollScope, artifactCursor) {
         case Ok(arts) -> {
           var ai = 0
           while ai < arts.length {
@@ -1249,7 +1308,7 @@ pub func streamSessionMessage(
       }
       // Phase 7 §5: notify tool's notification events, same best-effort
       // forwarding as the others above.
-      match CloudAgents.Repository.notificationsCreatedAfter(sessionId, CloudAgents.Pg.personalScope(userId), notificationCursor) {
+      match CloudAgents.Repository.notificationsCreatedAfter(sessionId, pollScope, notificationCursor) {
         case Ok(notes) -> {
           var ni = 0
           while ni < notes.length {
@@ -1272,7 +1331,7 @@ pub func streamSessionMessage(
       // benign here by design: the frame only triggers a panel reload, and
       // the panel's own polling (its reattach/other-tab fallback) picks up
       // anything a dropped frame missed within one poll interval.
-      match CloudAgents.Repository.todosUpdatedAfter(sessionId, CloudAgents.Pg.personalScope(userId), todoCursor) {
+      match CloudAgents.Repository.todosUpdatedAfter(sessionId, pollScope, todoCursor) {
         case Ok(tds) -> {
           var ti = 0
           while ti < tds.length {
@@ -1354,7 +1413,7 @@ pub func streamSessionMessage(
     // not dropped — there is no later tick to re-read it (#973).
     val rd = CloudAgents.Capture.Render.renderLogDelta(finalLogs, offset, nextSeq, lastHash, true)
     if rd.events.length.toInt() > 0 {
-      match CloudAgents.Repository.appendSessionEvents(sessionId, CloudAgents.Pg.personalScope(userId), rd.events) {
+      match CloudAgents.Repository.appendSessionEvents(sessionId, runScope(sessionId, userId), rd.events) {
         case Ok(_) -> ()
         // Best-effort, but logged (#976): a silent failure to persist the tail
         // events is an unretried gap in the audit hash chain.
@@ -1441,13 +1500,30 @@ async func runSessionMessageAsync(
     }
   }
 
-  // Persist container ID to the session store (best-effort: the run matters
-  // more than the bookkeeping).
-  val _ = CloudAgents.SessionStore.updateSessionContainerFor(
-    sessionId,
-    CloudAgents.Pg.personalScope(userId),
-    cell.containerId
-  )
+  // Persist the container id to the session store, and VERIFY it was stored: the
+  // kill switch and the cancel path find a run's container only through this id, so
+  // a container whose id was not recorded (a failed write, a write that matched no
+  // row) is removed and the run fails, rather than running where nothing can stop it.
+  val storedOk = containerIdRecorded(sessionId, userId, cell.containerId)
+  if not storedOk {
+    cell.isSuccess = false
+    cell.error = "could not record the container for session " + sessionId + "; it was removed, so the run did not start"
+    await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+    return ()
+  }
+
+  // The container exists and its id is stored; a freeze or a cancel recorded since
+  // the checks above (or while the container was being created) is honoured here,
+  // before it runs anything. The cancel path sets its marker BEFORE reading the
+  // container id and this reads the marker AFTER storing it, so one of the two
+  // always sees the other.
+  val refusedBeforeStart = CloudAgents.PgStore.Freezes.startRefusalFor(sessionId)
+  if refusedBeforeStart.length > 0 {
+    cell.isSuccess = false
+    cell.error = refusedBeforeStart
+    await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+    return ()
+  }
 
   val startResult = await startRunnerContainer(dockerClient(), cell.containerId)
   match startResult {
@@ -1586,8 +1662,21 @@ pub func runSessionMessageBlocking(
 
 /// Terminate and delete a session container synchronously.
 pub func terminateSessionContainer(containerId: in String): Result[Unit, String] {
+  return terminateSessionContainerWithGrace(containerId, stopGraceSec)
+}
+
+/// The kill switch's stop (docs/kill-switch.md): a short grace (SIGKILL after
+/// `killSwitchGraceSec`), so stopping many containers that trap SIGTERM takes
+/// seconds each, not ten.
+pub func terminateSessionContainerFast(containerId: in String): Result[Unit, String] {
+  return terminateSessionContainerWithGrace(containerId, killSwitchGraceSec)
+}
+
+val killSwitchGraceSec: Int = 1
+
+func terminateSessionContainerWithGrace(containerId: in String, graceSec: in Int): Result[Unit, String] {
   val cell = ResultCell(isSuccess = false, output = "", error = "")
-  val t = taskRun({ -> terminateSessionContainerAsync(containerId, cell) })
+  val t = taskRun({ -> terminateSessionContainerAsync(containerId, graceSec, cell) })
   val completed = taskWaitMs(t, 60000) // 60-second cap for stop+delete
   if not completed {
     return Err(error = "Container terminate timed out after 60 seconds")
@@ -1599,7 +1688,7 @@ pub func terminateSessionContainer(containerId: in String): Result[Unit, String]
   }
 }
 
-async func terminateSessionContainerAsync(containerId: in String, cell: in ResultCell): Unit {
+async func terminateSessionContainerAsync(containerId: in String, graceSec: in Int, cell: in ResultCell): Unit {
   // A fresh dockerClient() per call, not one `client` local shared across
   // both awaits below (was #372's optimization) — see runSessionMessageAsync's
   // doc comment (lyric-lang#6249): a local surviving two different-callee
@@ -1607,7 +1696,7 @@ async func terminateSessionContainerAsync(containerId: in String, cell: in Resul
   //
   // Stop is best-effort: the container may already have exited (Docker returns
   // 304/404 in that case). We always attempt remove regardless.
-  val _ = await stopRunnerContainer(dockerClient(), containerId)
+  val _ = await stopRunnerContainerWithGrace(dockerClient(), containerId, graceSec)
   val deleteResult = await deleteRunnerContainer(dockerClient(), containerId)
   match deleteResult {
     case Ok(_) -> {

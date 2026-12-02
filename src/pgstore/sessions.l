@@ -323,7 +323,7 @@ pub func deleteSessionRecord(
 /// progress (or the session is not the caller's). The claim records this
 /// instance and the run's first heartbeat (spec §5.3a).
 pub func tryBeginRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
-  val n = updateOwnedWhen(sc, "status = 'RUNNING', last_message_at = " + CloudAgents.Pg.msIn(2) + ", run_instance = @p3, run_heartbeat_at = now()", " AND status <> 'RUNNING'", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
+  val n = updateOwnedWhen(sc, "status = 'RUNNING', cancel_requested = false, run_seq = run_seq + 1, last_message_at = " + CloudAgents.Pg.msIn(2) + ", run_instance = @p3, run_heartbeat_at = now()", " AND status <> 'RUNNING'", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
   return Ok(value = n > 0)
 }
 
@@ -341,9 +341,86 @@ pub func heartbeatRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): 
 /// RUNNING session is only ended by the instance driving it: once a sweep
 /// has taken the run over (and perhaps another run has started), the
 /// original instance's late endRun changes nothing (#1199).
+///
+/// The run's callback token dies with it: once this instance has ended the run
+/// the session's token hash is cleared, so the last token no longer stays valid
+/// until the next run mints another (docs/kill-switch.md). Not when a sweep has
+/// taken the run over (nothing changed) or another run holds the session.
 pub func endRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Unit, CloudAgents.Db.DbError] {
-  updateOwnedWhen(sc, "status = 'IDLE', last_message_at = " + CloudAgents.Pg.msIn(2), " AND (status <> 'RUNNING' OR run_instance = @p3)", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
+  val n = updateOwnedWhen(sc, "status = 'IDLE', last_message_at = " + CloudAgents.Pg.msIn(2), " AND (status <> 'RUNNING' OR run_instance = @p3)", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
+  if n > 0 {
+    invalidateCallbackToken(sessionId, sc)?
+  }
   return Ok(value = ())
+}
+
+/// Clear a session's callback-token hash: every callback with the old token is
+/// then refused (`CloudAgents.Auth.authorizeCallback` rejects an empty hash). A
+/// no-op for a session that is not the caller's.
+pub func invalidateCallbackToken(
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Unit, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  CloudAgents.PgStore.ex(u, "UPDATE session_routes SET callback_token_hash = '' WHERE session_id = @p0 AND tenant_id = @p1 AND user_id = @p2 AND callback_token_hash <> ''", [sessionId, sc.tenantId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = ())
+}
+
+/// Ask whatever run is in progress on one of the caller's sessions to stop: sets
+/// the cancel marker the run's start path checks. False when no run is in progress.
+/// For a sweep that means to stop every run (a freeze); a cancel aimed at ONE run
+/// uses `requestCancelRun`.
+pub func requestCancel(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
+  val n = updateOwnedWhen(sc, "cancel_requested = true", " AND status = 'RUNNING'", [sessionId, sc.userId])?
+  return Ok(value = n > 0)
+}
+
+/// The number of the run now in progress on one of the caller's sessions (bumped by
+/// every `tryBeginRun`), or None when it is not running or not the caller's.
+pub func currentRunSeq(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Option[Int], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT run_seq::text AS v FROM sessions" + ownedWhere() + " AND status = 'RUNNING'", [sessionId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  val t = CloudAgents.PgStore.col(rows[0], "v")
+  var n = 0
+  var i = 0
+  while i < t.length.toInt() and i < 9 {
+    val c = t.codeUnitAt(i)
+    if c >= 48 and c <= 57 {
+      n = n * 10 + (c - 48)
+    }
+    i = i + 1
+  }
+  return Ok(value = Some(value = n))
+}
+
+/// Cancel run number `runSeq` only: a cancel that observed run A and lands after run
+/// B began matches nothing (B's number differs), so it cannot cancel B. False when
+/// that run is no longer the one in progress.
+pub func requestCancelRun(
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope, runSeq: in Int
+): Result[Bool, CloudAgents.Db.DbError] {
+  val n = updateOwnedWhen(sc, "cancel_requested = true", " AND status = 'RUNNING' AND run_seq = @p2::integer", [sessionId, sc.userId, toString(runSeq)])?
+  return Ok(value = n > 0)
+}
+
+/// Whether a cancel was requested for the run now in progress (cleared by the
+/// next `tryBeginRun`). False for an unknown session.
+pub func cancelRequested(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
+  val v = ownedColumn(sessionId, sc, "cancel_requested::text")?
+  return match v {
+    case Some(t) -> Ok(value = t == "true")
+    case None -> Ok(value = false)
+  }
 }
 
 /// Take over up to `limit` stranded runs in every tenant through
@@ -388,6 +465,10 @@ pub func claimStrandedRuns(limit: in Int): Result[slice[CloudAgents.SessionStore
 /// the sweep no longer holds it.
 pub func releaseStrandedRun(r: in CloudAgents.SessionStore.StrandedRun): Result[Bool, CloudAgents.Db.DbError] {
   val n = updateOwnedWhen(r.tenantScope, "status = 'IDLE', container_id = '', last_message_at = " + CloudAgents.Pg.msIn(2), " AND status = 'RUNNING' AND run_instance = @p3", [r.sessionId, r.tenantScope.userId, CloudAgents.Repository.nowMillis(), r.sweeper])?
+  if n > 0 {
+    // The run is over (its container is gone): so is its callback token.
+    invalidateCallbackToken(r.sessionId, r.tenantScope)?
+  }
   return Ok(value = n > 0)
 }
 

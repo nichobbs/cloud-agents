@@ -128,6 +128,19 @@ pub func insertEvent(
   return Ok(value = rows.length.toInt() > 0)
 }
 
+/// Failed `freeze`/`unfreeze` rows `actor` wrote in the last minute: the per-actor
+/// cap on refusal rows (docs/kill-switch.md), so one account looping on refused
+/// calls cannot use up the table's global failure budget.
+pub func recentRefusalsByActor(actor: in String): Result[Int, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT count(*)::text AS n FROM security_events WHERE actor = @p0 AND outcome = 'failure' " + "AND action IN ('freeze', 'unfreeze') AND occurred_at > now() - interval '1 minute'", [actor])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = parseCount(col(rows[0], "n")))
+}
+
 /// Failure rows written in the last minute (what the cap counts).
 pub func recentFailureCount(): Result[Int, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?

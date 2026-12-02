@@ -5,8 +5,9 @@ import type { Org } from '../lib/orgs';
 const reload = vi.fn(async () => undefined);
 const setActiveOrg = vi.fn();
 let orgs: Org[] = [];
+let activeId = 'personal:gh-1';
 vi.mock('../context/OrgContext', () => ({
-  useOrgs: () => ({ orgs, personalId: 'personal:gh-1', activeOrgId: 'personal:gh-1', activeOrg: orgs[0], setActiveOrg, reload }),
+  useOrgs: () => ({ orgs, personalId: 'personal:gh-1', activeOrgId: activeId, activeOrg: orgs[0], setActiveOrg, reload }),
 }));
 
 const api = vi.hoisted(() => ({
@@ -18,6 +19,9 @@ const api = vi.hoisted(() => ({
   invitations: vi.fn(),
   invite: vi.fn(),
   revokeInvitation: vi.fn(),
+  freezeStatus: vi.fn(),
+  freeze: vi.fn(),
+  unfreeze: vi.fn(),
 }));
 vi.mock('../lib/orgs', async importOriginal => ({
   ...(await importOriginal<typeof import('../lib/orgs')>()),
@@ -34,11 +38,13 @@ beforeEach(() => {
   localStorage.setItem('cloud_agents_login', 'octocat');
   vi.clearAllMocks();
   orgs = [personal, team];
+  activeId = 'personal:gh-1';
   api.members.mockResolvedValue([
     { userId: 'gh-1', githubLogin: 'octocat', role: 'owner', source: 'native', suspended: false },
     { userId: 'gh-2', githubLogin: 'hubot', role: 'member', source: 'native', suspended: false },
   ]);
   api.invitations.mockResolvedValue([]);
+  api.freezeStatus.mockResolvedValue({ frozen: false, effectiveScope: '', canManage: true, tenantId: 'org-1', globalActive: false, freezes: [] });
 });
 
 describe('Organisations page', () => {
@@ -106,5 +112,85 @@ describe('Organisations page', () => {
     fireEvent.change(screen.getByLabelText('GitHub organisation login'), { target: { value: 'acme' } });
     fireEvent.click(screen.getByRole('button', { name: 'Connect GitHub organisation' }));
     await waitFor(() => expect(api.connectGithub).toHaveBeenCalledWith('acme'));
+  });
+
+  describe('kill switch', () => {
+    const status = (over: Record<string, unknown> = {}) => ({
+      frozen: false,
+      effectiveScope: '',
+      canManage: true,
+      tenantId: 'org-1',
+      globalActive: false,
+      freezes: [],
+      ...over,
+    });
+    const openTeam = async () => {
+      activeId = 'org-1';
+      render(<Organisations />);
+      fireEvent.click(screen.getByRole('button', { name: /Team/ }));
+      await screen.findByText('hubot');
+    };
+
+    it('is not offered for an organisation that is not the active one', async () => {
+      render(<Organisations />);
+      fireEvent.click(screen.getByRole('button', { name: /Team/ }));
+      await screen.findByText('hubot');
+      expect(api.freezeStatus).not.toHaveBeenCalled();
+      expect(screen.queryByRole('button', { name: 'Freeze organisation' })).not.toBeInTheDocument();
+    });
+
+    it('freezes the active organisation after a confirmation and reports what was stopped', async () => {
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true);
+      api.freeze.mockResolvedValue({ frozen: true, sweep: { stopped: 2, failed: 1, noContainer: 0, skipped: 0 } });
+      await openTeam();
+      fireEvent.change(await screen.findByLabelText('Freeze reason'), { target: { value: ' leaked key ' } });
+      api.freezeStatus.mockResolvedValue(status({ frozen: true, effectiveScope: 'tenant' }));
+      fireEvent.click(screen.getByRole('button', { name: 'Freeze organisation' }));
+      await waitFor(() => expect(api.freeze).toHaveBeenCalledWith('leaked key'));
+      expect(confirmSpy).toHaveBeenCalled();
+      expect(await screen.findByText(/Stopped 2 running agent/)).toHaveTextContent('1 could not be stopped');
+      expect(await screen.findByRole('button', { name: 'Unfreeze organisation' })).toBeInTheDocument();
+      expect(screen.getByText(/This organisation is frozen/)).toBeInTheDocument();
+      confirmSpy.mockRestore();
+    });
+
+    it('does not freeze when the confirmation is declined', async () => {
+      const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false);
+      await openTeam();
+      fireEvent.click(await screen.findByRole('button', { name: 'Freeze organisation' }));
+      expect(api.freeze).not.toHaveBeenCalled();
+      confirmSpy.mockRestore();
+    });
+
+    it('unfreezes, and disables that when the operator placed the freeze', async () => {
+      api.freezeStatus.mockResolvedValue(
+        status({
+          frozen: true,
+          effectiveScope: 'tenant',
+          freezes: [{ scope: 'tenant', tenantId: 'org-1', userId: '', reason: '', frozenBy: 'operator', frozenAt: 't', byOperator: true }],
+        }),
+      );
+      await openTeam();
+      expect(await screen.findByRole('button', { name: 'Unfreeze organisation' })).toBeDisabled();
+      expect(screen.getByText(/only the operator can lift it/)).toBeInTheDocument();
+    });
+
+    it('lifts an organisation freeze', async () => {
+      api.freezeStatus.mockResolvedValue(status({ frozen: true, effectiveScope: 'tenant' }));
+      api.unfreeze.mockResolvedValue({ unfrozen: true });
+      await openTeam();
+      api.freezeStatus.mockResolvedValue(status());
+      fireEvent.click(await screen.findByRole('button', { name: 'Unfreeze organisation' }));
+      await waitFor(() => expect(api.unfreeze).toHaveBeenCalled());
+      expect(await screen.findByRole('button', { name: 'Freeze organisation' })).toBeInTheDocument();
+    });
+
+    it('shows a plain member the banner but no controls', async () => {
+      api.freezeStatus.mockResolvedValue(status({ frozen: true, effectiveScope: 'global', canManage: false }));
+      await openTeam();
+      expect(await screen.findByRole('status')).toHaveTextContent('frozen by the operator');
+      expect(screen.queryByRole('button', { name: 'Freeze organisation' })).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Unfreeze organisation' })).not.toBeInTheDocument();
+    });
   });
 });
