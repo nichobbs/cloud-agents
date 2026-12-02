@@ -428,6 +428,10 @@ pub func claimStrandedRuns(limit: in Int): Result[slice[CloudAgents.SessionStore
 /// the sweep no longer holds it.
 pub func releaseStrandedRun(r: in CloudAgents.SessionStore.StrandedRun): Result[Bool, CloudAgents.Db.DbError] {
   val n = updateOwnedWhen(r.tenantScope, "status = 'IDLE', container_id = '', last_message_at = " + CloudAgents.Pg.msIn(2), " AND status = 'RUNNING' AND run_instance = @p3", [r.sessionId, r.tenantScope.userId, CloudAgents.Repository.nowMillis(), r.sweeper])?
+  if n > 0 {
+    // The run is over (its container is gone): so is its callback token.
+    invalidateCallbackToken(r.sessionId, r.tenantScope)?
+  }
   return Ok(value = n > 0)
 }
 

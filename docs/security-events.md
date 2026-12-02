@@ -99,7 +99,8 @@ turn text into one). A write names an action by constant, never by string.
 | `org_membership_sync` | `syncAtSignIn`, `syncUser`, `suspend` (`src/handlers/org_sync.l`) | only when a sync changed or suspended something; no tenant (one sync can touch several organisations) |
 | `org_invitation_create`, `org_invitation_revoke`, `org_invitation_accept` | `createInvitationHandler`, `revokeInvitationHandler`, `acceptInvitationHandler` | target carries ids and roles, never the invitation token |
 | `graph_ingest_token_set`, `graph_ingest_token_clear` | `setGraphIngestTokenHandler`, `clearGraphIngestTokenHandler` | the token value is never recorded; a refused attempt is a failure row |
-| `freeze`, `unfreeze` | **reserved**, nothing writes them | for the tenant kill switch (nichobbs/cloud-agents#361). Its code records through `CloudAgents.SecurityEvents.recordOrgOk(orgId, ActFreeze, target)` or `recordRequestOk` |
+| `freeze`, `unfreeze` | `freezeHandler`, `unfreezeHandler` (`src/handlers/freeze.l`) | every freeze, every lift that changed something, and every refused attempt as a failure (`not_allowed`, or `invalid` for a caller with no membership, filed under no tenant). Target `global`, `tenant:<id>` or `user:<id>[@<tenant>]`, never the reason text. See `docs/kill-switch.md` |
+| `secret_delivery` (failure, reason `frozen`) | `createSecretRequestHandler`, `getSecretRequestHandler` | a secret request or delivery refused because the kill switch applies; target names the credential and session, never a value |
 
 Recording never changes a response. The write uses its own unit
 (`PgStore.SecurityEvents.insertEvent`, committed at once), so a request that
@@ -114,7 +115,7 @@ except:
 - `org_github_connect`, and the `exchangeCode` events: the handlers call GitHub.
   Covered by the writer API only (`org_github_connect`); the sign-in events are
   one-line calls in `exchangeCode`, not exercised offline.
-- `freeze`, `unfreeze`: reserved. Covered by the writer API.
+- `freeze`, `unfreeze`: covered from the real handlers (`tests/freeze_handlers_tests.l`).
 - `org_membership_sync`: covered through `syncUser`'s suspend path, not the
   reconcile path (which needs a GitHub token).
 

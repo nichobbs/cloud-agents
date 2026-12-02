@@ -148,6 +148,27 @@ their personal tenant, created on their first authenticated request.
   `docker compose up -d`.
 - A `psql` shell: `docker compose exec postgres psql -U postgres -d cloudagents`.
 
+## Incident: freeze everything
+
+To stop every running agent and refuse new runs and secret deliveries (a leaked key,
+a compromised account), freeze the deployment, an organisation or a user with the
+operator token (full semantics, scopes and the Postgres fallback if the API is down
+are in `docs/kill-switch.md`):
+
+```sh
+export CLOUD_AGENTS_API_URL=https://<your host> CLOUD_AGENTS_API_TOKEN=<operator token>
+scripts/kill-switch.sh freeze global "reason"        # or: freeze tenant <org id> "reason"
+scripts/kill-switch.sh status
+docker ps                                            # runner containers in scope should be gone
+scripts/kill-switch.sh freeze global "reason"        # again, if the summary shows failed/skipped
+# ... investigate (GET /api/security-events?action=freeze), rotate credentials ...
+scripts/kill-switch.sh unfreeze global
+```
+
+The freeze survives restarts. The maintenance poller keeps running; due jobs are
+skipped while frozen and run once after the unfreeze. The API, reads and sign-in are
+not frozen. The credentials are not rotated by a freeze: rotate them yourself.
+
 ## Maintenance poller
 
 The `maintenance` container POSTs the API's operator-only maintenance

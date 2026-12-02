@@ -251,10 +251,23 @@ store `full` stay `full` (`docs/egress-policy.md` has the query to list them);
 is the live check (needs Docker; CI job `egress-proxy`). Sessions that used to reach
 arbitrary hosts are now restricted unless their profile says `full`.
 
+**Kill switch** (`docs/kill-switch.md`): `POST /api/admin/freeze` / `unfreeze` (scope `global`,
+`tenant` or `user`; the operator token for any scope, an org owner or admin for their own
+organisation and its members, never a plain member; an operator-placed freeze only the operator
+lifts) records the state in Postgres first (`freezes`, append-only `freeze_history`), then
+invalidates callback tokens and stops running containers best-effort (`CloudAgents.FreezeHandlers.sweep`,
+idempotent). Every path that starts a run or delivers a credential asks the one choke point
+`CloudAgents.PgStore.Freezes.gate`, which fails closed: the send handler, scheduled jobs, observer
+passes, `request_secret` and its delivery, and the container start path
+(`Freezes.startRefusal`, three times, in `docker_manager.l`). A new run or credential path must call
+`gate`. Cancel works before the container exists through `sessions.cancel_requested`; callback
+tokens are cleared at run end, cancel and freeze. The Docker stop is only verifiable on a Docker
+host (drill in the doc); `scripts/kill-switch.sh` is the operator helper.
+
 **Security events** (`docs/security-events.md`) are an append-only audit trail:
 `security_events` (migration `0007`) records successful and failed authentication
 for every mechanism, import-token, credential, secret, organisation and
-graph-ingest-token changes, and the reserved `freeze`/`unfreeze` actions, with a
+graph-ingest-token changes, and the kill switch's `freeze`/`unfreeze`, with a
 one-line `AUDIT security_event ...` stdout copy. The service role holds `INSERT`
 and `SELECT` only (the startup self-check enforces it), writes go through
 `CloudAgents.SecurityEvents` (best-effort, own unit, never changes a response;
