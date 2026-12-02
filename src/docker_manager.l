@@ -10,6 +10,7 @@ import CloudAgents.Db
 import CloudAgents.Harnesses
 import CloudAgents.DockerPolicy
 import CloudAgents.NetworkPolicy
+import CloudAgents.PgStore.Freezes
 import CloudAgents.Repository
 import CloudAgents.RunnerEnv
 import CloudAgents.SessionStore
@@ -163,6 +164,12 @@ pub async func createRunnerContainer(
     case Ok(Some(v)) -> v
     case Ok(None) -> return Err(error = "Failed to resolve the session's tenant: no route for session " + sessionId)
     case Err(e) -> return Err(error = "Failed to resolve the session's tenant: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  // The kill switch and the cancel marker come before anything is read: a frozen
+  // scope gets no credential decrypted and no container.
+  val refusedAtStart = CloudAgents.PgStore.Freezes.startRefusal(sessionId, routeScope)
+  if refusedAtStart.length > 0 {
+    return Err(error = refusedAtStart)
   }
   val observer = match CloudAgents.Ledger.Store.observerRunInfo(sessionId, routeScope) {
     case Ok(o) -> o
@@ -433,6 +440,12 @@ pub async func createRunnerContainer(
   val dnsServers = CloudAgents.NetworkPolicy.runnerDnsServers(policy)
 
   val image = CloudAgents.Harnesses.imageForHarness(harness)
+  // Credentials are in `envs` by now: check again, as late as possible, so a freeze
+  // that landed while they were being gathered stops the container being created.
+  val refusedBeforeCreate = CloudAgents.PgStore.Freezes.startRefusal(sessionId, routeScope)
+  if refusedBeforeCreate.length > 0 {
+    return Err(error = refusedBeforeCreate)
+  }
   val createRes = await createContainerWithNetworkAndDns(client, image, envs, binds, networkMode, dnsServers)
   match createRes {
     case Ok(id) -> Ok(value = id.toString())
@@ -1448,6 +1461,19 @@ async func runSessionMessageAsync(
     CloudAgents.Pg.personalScope(userId),
     cell.containerId
   )
+
+  // The container exists and its id is stored; a freeze or a cancel recorded since
+  // the checks above (or while the container was being created) is honoured here,
+  // before it runs anything. The cancel path sets its marker BEFORE reading the
+  // container id and this reads the marker AFTER storing it, so one of the two
+  // always sees the other.
+  val refusedBeforeStart = CloudAgents.PgStore.Freezes.startRefusalFor(sessionId)
+  if refusedBeforeStart.length > 0 {
+    cell.isSuccess = false
+    cell.error = refusedBeforeStart
+    await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+    return ()
+  }
 
   val startResult = await startRunnerContainer(dockerClient(), cell.containerId)
   match startResult {

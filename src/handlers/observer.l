@@ -25,6 +25,7 @@ import Web
 import CloudAgents.Auth
 import CloudAgents.Db
 import CloudAgents.Repository
+import CloudAgents.PgStore.Freezes
 import CloudAgents.SessionStore
 import CloudAgents.Handlers
 import CloudAgents.Ledger.Model
@@ -397,6 +398,14 @@ pub func runPass(observedId: in String, sc: in CloudAgents.Pg.TenantScope, runne
     CloudAgents.Auth.setCurrentUserId(callerUserId)
   }
   CloudAgents.Auth.setCurrentUserId(facts.userId)
+
+  // The kill switch (docs/kill-switch.md): no observer pass runs in a frozen scope.
+  // The pass stays pending and runs after the unfreeze.
+  val observerGate = CloudAgents.PgStore.Freezes.gate(sc.tenantId, facts.userId)
+  if not observerGate.allowed {
+    val _ = markObserverPending(observedId, sc)
+    return "skipped: " + observerGate.message
+  }
 
   val observerId = match ensureObserverSession(facts, sc, settings, st) {
     case Ok(id) -> id

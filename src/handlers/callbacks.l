@@ -31,6 +31,7 @@ import CloudAgents.Pg
 import CloudAgents.Repository
 import CloudAgents.Scope
 import CloudAgents.RepoKey
+import CloudAgents.PgStore.Freezes
 import CloudAgents.SessionStore
 import CloudAgents.Db
 import CloudAgents.Text
@@ -541,6 +542,7 @@ pub func createSecretRequestHandler(
     return Err(Web.badRequest("id is required"))
   }
   val sc = authorizeCallbackToken(id, authHeaderValue)?
+  refuseSecretWhileFrozen(sc, id, req.name)?
   if req.name.length == 0 {
     return Err(Web.badRequest("name is required"))
   }
@@ -568,6 +570,24 @@ pub func createSecretRequestHandler(
   }
 }
 
+/// Refuse a secret request or delivery while the kill switch applies to the session's
+/// tenant and owner (docs/kill-switch.md). Recorded as a failed `secret_delivery`
+/// with the credential NAME as the target, never a value. Fails closed when the
+/// kill-switch state cannot be read.
+func refuseSecretWhileFrozen(
+  sc: in CloudAgents.Pg.TenantScope, sessionId: in String, name: in String
+): Result[Unit, Web.ApiError] {
+  val g = CloudAgents.PgStore.Freezes.gate(sc.tenantId, sc.userId)
+  if g.allowed {
+    return Ok(())
+  }
+  CloudAgents.SecurityEvents.recordWithMechanism(
+    sc.tenantId, sc.userId, CloudAgents.Audit.ActSecretDelivery, "credential:" + name + " session:" + sessionId,
+    CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsFrozen, CloudAgents.Audit.MechCallbackToken
+  )
+  return Err(error = Web.forbidden(g.message))
+}
+
 /// GET /api/sessions/{id}/callbacks/secret/{rid} — container-originated
 /// long-poll. On the FIRST poll to observe an 'approved' decision, decrypts
 /// and returns the value; every later poll of the same request sees
@@ -583,6 +603,18 @@ pub func getSecretRequestHandler(
     return Err(Web.badRequest("request id is required"))
   }
   val sc = authorizeCallbackToken(id, authHeaderValue)?
+  // The kill switch (docs/kill-switch.md): checked BEFORE the one-time delivery slot
+  // is consumed, so a request approved before a freeze is not lost, and is
+  // deliverable after the unfreeze if the run is still alive (it will not be: a
+  // freeze stops it).
+  match CloudAgents.Repository.getSecretRequest(rid, sc) {
+    case Ok(Some(pending)) -> {
+      if pending.sessionId == id {
+        refuseSecretWhileFrozen(sc, id, pending.name)?
+      }
+    }
+    case _ -> ()
+  }
   match CloudAgents.Repository.timeoutPendingSecretRequest(rid, sc, callbackTimeoutMillis()) {
     case Ok(_) -> ()
     case Err(_) -> ()

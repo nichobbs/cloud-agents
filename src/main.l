@@ -41,6 +41,8 @@ import CloudAgents.Webhooks
 import CloudAgents.WorkspaceHandlers
 import CloudAgents.ObserverHandlers
 import CloudAgents.ObserverDocker
+import CloudAgents.FreezeHandlers
+import CloudAgents.FreezeDocker
 import CloudAgents.Ledger.ObserverPolicy
 import CloudAgents.Ledger.Model
 import CloudAgents.Ledger.Service
@@ -1190,6 +1192,44 @@ impl Web.Handler for RouteSecurityEventDetections {
       horizonHours = qparam(req, "horizonHours")
     )
     return jsonStringResp(CloudAgents.SecurityEvents.detectionsHandler(q))
+  }
+}
+
+// ─── The kill switch (docs/kill-switch.md) ──────────────────────────────────
+// Authorisation is inside the handlers: the operator token for any scope; an
+// owner or admin of the active organisation for that organisation and its members.
+record RouteFreeze {
+}
+
+impl Web.Handler for RouteFreeze {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.FreezeHandlers.parseFreezeRequest(req.body) {
+      case Ok(d) -> d
+      case Err(m) -> return Web.errorResponse(Web.badRequest(m))
+    }
+    return jsonStringResp(CloudAgents.FreezeHandlers.freezeHandler(decoded, CloudAgents.FreezeDocker.dockerStopper()))
+  }
+}
+
+record RouteUnfreeze {
+}
+
+impl Web.Handler for RouteUnfreeze {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.FreezeHandlers.parseFreezeRequest(req.body) {
+      case Ok(d) -> d
+      case Err(m) -> return Web.errorResponse(Web.badRequest(m))
+    }
+    return jsonStringResp(CloudAgents.FreezeHandlers.unfreezeHandler(decoded))
+  }
+}
+
+record RouteFreezeStatus {
+}
+
+impl Web.Handler for RouteFreezeStatus {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.FreezeHandlers.statusHandler())
   }
 }
 
@@ -2662,6 +2702,9 @@ pub func main(): Unit {
   router = Web.addDelete(router, "/api/imports/tombstones/{ccr}", RouteClearImportTombstone())
   router = Web.addGet(router, "/api/security-events", RouteListSecurityEvents())
   router = Web.addGet(router, "/api/security-events/detections", RouteSecurityEventDetections())
+  router = Web.addGet(router, "/api/admin/freeze", RouteFreezeStatus())
+  router = Web.addPost(router, "/api/admin/freeze", RouteFreeze())
+  router = Web.addPost(router, "/api/admin/unfreeze", RouteUnfreeze())
   router = Web.addGet(router, "/api/orgs", RouteListOrgs())
   router = Web.addPost(router, "/api/orgs", RouteCreateOrg())
   router = Web.addPost(router, "/api/orgs/github", RouteConnectGitHubOrg())

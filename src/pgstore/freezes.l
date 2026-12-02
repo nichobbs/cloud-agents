@@ -22,6 +22,8 @@ import Db
 import CloudAgents.Db
 import CloudAgents.Freeze
 import CloudAgents.PgStore
+import CloudAgents.PgStore.Sessions
+import CloudAgents.Pg
 
 /// The answer to "may this tenant and user start a run or take a credential?".
 /// `allowed` is false when a freeze applies (`frozen` true) or when the state could
@@ -121,6 +123,33 @@ pub func gate(tenantId: in String, userId: in String): Gate {
       println("ERROR: kill switch state unreadable, refusing: " + CloudAgents.Db.dbErrorMessage(e))
       Gate(allowed = false, frozen = false, message = CloudAgents.Freeze.unknownStateMessage())
     }
+  }
+}
+
+/// Why a run must not start (or must not go on to start its container): "" when it
+/// may. Checked three times on the start path (`CloudAgents.Docker`): before any
+/// credential is read, just before the container is created, and after it exists
+/// and before it is started, so a freeze or a cancel that lands at any point in
+/// between still wins (docs/kill-switch.md). Both reads fail closed: an unreadable
+/// kill-switch state or cancel marker refuses the run.
+pub func startRefusal(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): String {
+  val g = gate(sc.tenantId, sc.userId)
+  if not g.allowed {
+    return g.message
+  }
+  return match CloudAgents.PgStore.Sessions.cancelRequested(sessionId, sc) {
+    case Ok(true) -> "the run was cancelled before it started"
+    case Ok(false) -> ""
+    case Err(e) -> "could not read the cancel marker, refusing to start: " + CloudAgents.Db.dbErrorMessage(e)
+  }
+}
+
+/// `startRefusal` for a session known only by id: its tenant and owner come from its route.
+pub func startRefusalFor(sessionId: in String): String {
+  return match CloudAgents.PgStore.Sessions.sessionRouteScope(sessionId) {
+    case Ok(Some(sc)) -> startRefusal(sessionId, sc)
+    case Ok(None) -> "no route for session " + sessionId + ", refusing to start"
+    case Err(e) -> "could not resolve the session's tenant, refusing to start: " + CloudAgents.Db.dbErrorMessage(e)
   }
 }
 

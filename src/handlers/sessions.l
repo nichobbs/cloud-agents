@@ -15,6 +15,7 @@ import CloudAgents.Docker
 import CloudAgents.Interactions
 import CloudAgents.NetworkPolicy
 import CloudAgents.Proxy
+import CloudAgents.PgStore.Freezes
 import CloudAgents.Repository
 import CloudAgents.Ledger.Service
 import CloudAgents.SessionStore
@@ -1277,6 +1278,15 @@ pub func streamSendMessage(
       // race (#994; the two-pass validation inside storeAttachments already
       // rules out the equivalent orphan risk *within* one call — see #992 —
       // this closes the same class of risk one level up).
+      // The kill switch (docs/kill-switch.md): refused before a run is claimed, so a
+      // frozen scope leaves no RUNNING session behind. The container path checks
+      // again (CloudAgents.Docker.startRefusal), which is the guarantee; this gives
+      // the client a clear 403 first. Fails closed when the state cannot be read.
+      val runGate = CloudAgents.PgStore.Freezes.gate(CloudAgents.Auth.requestScope().tenantId, userId)
+      if not runGate.allowed {
+        writeStreamError(w, 403, runGate.message)
+        return ()
+      }
       val began = match CloudAgents.SessionStore.tryBeginRun(id, CloudAgents.Auth.requestScope()) {
         case Ok(b) -> b
         case Err(e) -> {
@@ -1445,13 +1455,17 @@ pub func streamSendMessage(
   }
 }
 
-/// Cancel an in-progress run by terminating its container. The blocking send
-/// then fails and its `defer` releases the session; the run's history row is
-/// marked 'cancelled' first (write-once, so the send's own 'failed' won't
-/// overwrite it). 409 when nothing is running. Note: if the container has not
-/// been created yet (the claim is set synchronously, just before creation),
-/// there is nothing to terminate and the send proceeds — cancellation takes
-/// effect once the container exists.
+/// Cancel an in-progress run. The cancel is recorded FIRST, as a marker on the
+/// session the run's start path checks (CloudAgents.Docker.startRefusal), so it
+/// works at every point of a run's life:
+/// - before the container exists: the marker is set, the run's history row is
+///   marked 'cancelled', and the start path refuses to create or start a container
+///   (it checks before creating, before starting, and the container id is stored
+///   before the last check, so a container created in the same instant is found
+///   here or refused there, never left running);
+/// - once the container exists: it is terminated, and only then is the history row
+///   marked 'cancelled', so history never claims a cancel that did not take effect.
+/// The run's callback token is invalidated either way. 409 when nothing is running.
 pub func cancelRun(id: in String): Result[Unit, Web.ApiError] {
   if id.length == 0 {
     return Err(Web.badRequest("id is required"))
@@ -1463,23 +1477,31 @@ pub func cancelRun(id: in String): Result[Unit, Web.ApiError] {
   }
   match maybeSession {
     case None -> return Err(Web.notFound("Session not found"))
-    case Some(session) -> {
+    case Some(_) -> {
       val status = match CloudAgents.SessionStore.sessionStatus(id, CloudAgents.Auth.requestScope()) {
         case Ok(s) -> s
         case Err(e) -> return Err(Web.internalError("status lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
       }
-      val isRunning = match status { case Some(s) -> s == "RUNNING"; case None -> false }
+      val isRunning = match status {
+        case Some(s) -> s == "RUNNING"
+        case None -> false
+      }
       if not isRunning {
         return Err(Web.conflict("no run is in progress for this session"))
       }
-      // The status flips to RUNNING synchronously, before the container is
-      // created. If we get here in that window (no container id yet), there is
-      // nothing to terminate and the run would keep executing — so DON'T mark
-      // history 'cancelled' (write-once would then block the real terminal
-      // status forever, #243). Report that the run is still starting instead.
-      if session.containerId.length == 0 {
-        return Err(Web.conflict("run is still starting (container not created yet) — retry shortly"))
+      // Marker first, container id second (see the doc comment above).
+      match CloudAgents.SessionStore.requestCancel(id, CloudAgents.Auth.requestScope()) {
+        case Ok(_) -> ()
+        case Err(e) -> return Err(Web.internalError("failed to record the cancel: " + CloudAgents.Db.dbErrorMessage(e)))
       }
+      val containerId = match getSession(id, CloudAgents.Auth.requestScope()) {
+        case Ok(Some(fresh)) -> fresh.containerId
+        case Ok(None) -> ""
+        case Err(e) -> return Err(Web.internalError("session lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
+      }
+      // The callback token dies with the cancel: a run that is being stopped gets no
+      // more API access in the meantime (best-effort; the run's end clears it too).
+      val _ = CloudAgents.SessionStore.invalidateCallbackToken(id, CloudAgents.Auth.requestScope())
       // Capture the active run's id BEFORE finishSessionRuns marks it
       // 'cancelled', so the completion webhook can carry the real run id rather
       // than an empty one (#258). Best-effort: on a lookup miss/error we skip
@@ -1498,23 +1520,23 @@ pub func cancelRun(id: in String): Result[Unit, Web.ApiError] {
         }
         case Err(_) -> ()
       }
-      // Terminate first; only record 'cancelled' once the container is actually
-      // gone, so history never claims a cancel that didn't take effect.
-      match CloudAgents.Docker.terminateSessionContainer(session.containerId) {
-        case Ok(_) -> {
-          val _ = CloudAgents.Repository.finishSessionRuns(id, CloudAgents.Pg.personalScope(userId), "cancelled")
-          // A cancel is a run completion too — notify like succeeded/failed
-          // (#252), but only with a real run id (#258).
-          if runId.length > 0 {
-            val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Pg.personalScope(userId), id, runId, "cancelled")
-            // Session ledger observer (docs/session-ledger.md §10): queue an
-            // end-of-run pass if this session is observed. Best-effort.
-            CloudAgents.Ledger.Observer.onRunFinished(id)
-          }
-          return Ok(())
+      if containerId.length > 0 {
+        match CloudAgents.Docker.terminateSessionContainer(containerId) {
+          case Ok(_) -> ()
+          case Err(e) -> return Err(Web.internalError("failed to terminate container: " + e))
         }
-        case Err(e) -> return Err(Web.internalError("failed to terminate container: " + e))
       }
+      // No container to wait for (or it is gone): record the cancel.
+      val _ = CloudAgents.Repository.finishSessionRuns(id, CloudAgents.Pg.personalScope(userId), "cancelled")
+      // A cancel is a run completion too — notify like succeeded/failed
+      // (#252), but only with a real run id (#258).
+      if runId.length > 0 {
+        val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Pg.personalScope(userId), id, runId, "cancelled")
+        // Session ledger observer (docs/session-ledger.md §10): queue an
+        // end-of-run pass if this session is observed. Best-effort.
+        CloudAgents.Ledger.Observer.onRunFinished(id)
+      }
+      return Ok(())
     }
   }
 }

@@ -34,6 +34,7 @@ import CloudAgents.Handlers
 import CloudAgents.Proxy
 import CloudAgents.Repository
 import CloudAgents.Ledger.Service
+import CloudAgents.PgStore.Freezes
 import CloudAgents.SessionStore
 import CloudAgents.Db
 import CloudAgents.Text
@@ -516,7 +517,7 @@ func ensureJobSession(
 /// CloudAgents.Handlers.streamSendMessage's claim/persist/resolve/record
 /// lifecycle but via CloudAgents.Docker.runSessionMessageBlocking (no
 /// ResponseWriter — there is no live viewer for a scheduler-triggered run).
-func runOneJob(claim: in CloudAgents.Repository.ClaimedJob): JobRunOutcome {
+pub func runOneJob(claim: in CloudAgents.Repository.ClaimedJob): JobRunOutcome {
   val job = claim.job
   val sc = claim.tenantScope
   // Restore the maintenance request's own identity before returning, rather
@@ -529,6 +530,13 @@ func runOneJob(claim: in CloudAgents.Repository.ClaimedJob): JobRunOutcome {
     CloudAgents.Auth.setCurrentUserId(callerUserId)
   }
   CloudAgents.Auth.setCurrentUserId(job.userId)
+  // The kill switch (docs/kill-switch.md): a frozen scope runs no scheduled job. The
+  // claim is released (JobSkipped), so the job stays due and is retried on the next
+  // poll after the unfreeze; a freeze queues no extra runs, however many slots pass.
+  val jobGate = CloudAgents.PgStore.Freezes.gate(sc.tenantId, job.userId)
+  if not jobGate.allowed {
+    return JobSkipped(reason = jobGate.message)
+  }
   val sessionId = match ensureJobSession(job, sc) {
     case Ok(sid) -> sid
     case Err(msg) -> return JobFailed(message = msg)

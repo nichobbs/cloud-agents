@@ -223,26 +223,39 @@ pub func authorize(
 /// What a freeze's stop sweep did. `listed` is how many sessions it found with a
 /// run or a container in scope; `stopped` how many containers it stopped,
 /// `failed` how many it could not, `noContainer` how many were mid-start with no
-/// container yet (they are cancelled, and the start path refuses them).
+/// container yet (they are cancelled, and the start path refuses them) and
+/// `skipped` how many it left for another call because the sweep's time budget
+/// ran out (calling freeze again continues; the scope is already frozen).
 pub record StopSummary {
   pub listed: Int
   pub stopped: Int
   pub failed: Int
   pub noContainer: Int
+  pub skipped: Int
 }
 
 pub func emptySummary(): StopSummary {
-  return StopSummary(listed = 0, stopped = 0, failed = 0, noContainer = 0)
+  return StopSummary(listed = 0, stopped = 0, failed = 0, noContainer = 0, skipped = 0)
 }
 
 pub func addStopped(s: in StopSummary): StopSummary {
-  return StopSummary(listed = s.listed + 1, stopped = s.stopped + 1, failed = s.failed, noContainer = s.noContainer)
+  return StopSummary(listed = s.listed + 1, stopped = s.stopped + 1, failed = s.failed, noContainer = s.noContainer, skipped = s.skipped)
 }
 
 pub func addFailed(s: in StopSummary): StopSummary {
-  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed + 1, noContainer = s.noContainer)
+  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed + 1, noContainer = s.noContainer, skipped = s.skipped)
 }
 
 pub func addNoContainer(s: in StopSummary): StopSummary {
-  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed, noContainer = s.noContainer + 1)
+  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed, noContainer = s.noContainer + 1, skipped = s.skipped)
 }
+
+pub func addSkipped(s: in StopSummary): StopSummary {
+  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed, noContainer = s.noContainer, skipped = s.skipped + 1)
+}
+
+/// The sweep's time budget, in milliseconds: past it the rest are skipped.
+pub val stopBudgetMs: Long = 240000.toLong()
+
+/// How many sessions one sweep lists at most.
+pub val maxSweep: Int = 5000
