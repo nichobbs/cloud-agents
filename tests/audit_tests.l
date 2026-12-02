@@ -26,7 +26,7 @@ func hostileEvent(): SecurityEvent {
 // ─── The action set ──────────────────────────────────────────────────────────
 test "the action set is closed, named uniquely and round-trips through parseAction" {
   val all = allActions()
-  assertEqualInt(all.length.toInt(), 23, "every action is listed (update this count with the set)")
+  assertEqualInt(all.length.toInt(), 26, "every action is listed (update this count with the set)")
   var i = 0
   while i < all.length.toInt() {
     val name = actionName(all[i])

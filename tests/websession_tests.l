@@ -72,17 +72,18 @@ test "the stored hash differs from the id, is deterministic, and is domain separ
   assertEqual(hashId(id), hashId(id), "deterministic")
   assertFalse(hashId(id) == id, "not the id")
   assertFalse(id.contains(hashId(id)), "the hash does not contain the id")
-  assertFalse(hashId(id) == hashCsrf(id), "the session hash and the csrf hash of one string differ")
+  assertFalse(hashId(id) == csrfTokenOf(id), "the session hash and the csrf token of one id differ")
+  assertEqual(csrfTokenOf(id), csrfTokenOf(id), "the csrf token is derived, so deterministic")
+  assertFalse(csrfTokenOf(id) == csrfTokenOf(freshId()), "and per session")
+  assertFalse(id.contains(csrfTokenOf(id)) or csrfTokenOf(id).contains(id), "it does not contain the id")
   assertFalse(hashId(id) == hashId(freshId()), "different ids, different hashes")
 }
 
-test "csrf tokens and public ids have their shapes" {
-  val t = csrfFromUuids(uuid(), uuid())
-  assertEqualInt(t.length.toInt(), 64, "64 hex digits")
+test "public ids have their shape" {
   val p = publicIdFromUuid(uuid())
   assertTrue(p.startsWith("wsp_"), "public prefix")
   assertEqualInt(p.length.toInt(), 4 + 24, "public length")
-  assertFalse(csrfFromUuids(uuid(), uuid()) == csrfFromUuids(uuid(), uuid()), "csrf tokens differ")
+  assertFalse(publicIdFromUuid(uuid()) == publicIdFromUuid(uuid()), "public ids differ")
 }
 
 // ─── Lifetimes ───────────────────────────────────────────────────────────────

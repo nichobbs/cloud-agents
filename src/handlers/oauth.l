@@ -604,6 +604,28 @@ pub func ensureFreshGitHubToken(userId: in String): Result[String, Web.ApiError]
   }
 }
 
+/// For a browser session whose GitHub token GitHub just rejected: when this user has
+/// expiring-token metadata whose refresh token is still valid, exchange it for a new
+/// access token (which `doRefresh` also vaults) and return it; otherwise Err, and the
+/// session ends (docs/browser-sessions.md). Never returns a token for a user with no
+/// refresh metadata, so a hand-configured vault PAT can never keep a session alive.
+pub func refreshForSession(userId: in String): Result[String, Web.ApiError] {
+  if not oauthConfigured() {
+    return Err(Web.badRequest("GitHub OAuth is not configured on this server"))
+  }
+  val vault = CloudAgents.Scope.userScope(userId)
+  match CloudAgents.Repository.githubOAuthRefreshStatus(vault) {
+    case Ok(Some(status)) -> {
+      if status.refreshTokenExpired {
+        return Err(Web.unauthorized(reconnectGitHubMessage()))
+      }
+      return doRefresh(userId, status.refreshToken)
+    }
+    case Ok(None) -> return Err(Web.unauthorized(reconnectGitHubMessage()))
+    case Err(_) -> return Err(Web.unauthorized(reconnectGitHubMessage()))
+  }
+}
+
 /// POST /api/auth/github/refresh: proactively refresh or return the active GitHub
 /// OAuth token for the authenticated user.
 pub func refreshOAuthToken(authHeaderValue: in String): Result[TokenGrant, Web.ApiError] {

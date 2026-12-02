@@ -11,6 +11,7 @@ import CloudAgents.Harnesses
 import CloudAgents.DockerPolicy
 import CloudAgents.NetworkPolicy
 import CloudAgents.PgStore.Freezes
+import CloudAgents.PgStore.WebSessions
 import CloudAgents.Repository
 import CloudAgents.RunnerEnv
 import CloudAgents.SessionStore
@@ -542,6 +543,10 @@ pub async func stopRunnerContainerWithGrace(
 // deadline and the run-timeout checks of streamSessionMessage and
 // runSessionMessageBlocking.
 val runWallClockCapMs: Long = 1800000.toLong()
+
+/// How often an open stream re-checks that the browser session it was opened under is
+/// still live (ms): the longest a stream outlives a revocation or an expiry.
+val sessionCheckIntervalMs = 15000
 
 /// How often a running session checks whether a mid-run observer pass is due.
 val observerCheckIntervalMs = 60000
@@ -1084,6 +1089,14 @@ pub func streamSessionMessage(
   var finished = false
   var clientGone = false
   var timedOut = false
+  // The browser session this stream was opened under (docs/browser-sessions.md), "" when
+  // the request was authenticated some other way. It is re-checked while the stream is
+  // open: a session revoked (logout, the operator, GitHub rejecting its token) or past
+  // its absolute lifetime ends the stream, and the run is terminated exactly as for a
+  // client that went away, within `sessionCheckIntervalMs` of the change.
+  val streamSessionHash = CloudAgents.Auth.currentWebSessionHash()
+  var sessionCheckMs = 0
+  var sessionEnded = false
   // The container id is stored by the async task via updateSessionContainerFor
   // shortly after creation. Resolve it once and cache it — re-querying the DB
   // every ~400ms tick for the whole run is needless load (#483). getSession is
@@ -1361,6 +1374,16 @@ pub func streamSessionMessage(
       heartbeatMs = 0
       renewRunHeartbeat(sessionId, userId)
     }
+    if streamSessionHash.length > 0 {
+      sessionCheckMs = sessionCheckMs + ticked
+      if sessionCheckMs >= sessionCheckIntervalMs {
+        sessionCheckMs = 0
+        if not CloudAgents.PgStore.WebSessions.isLiveForStream(streamSessionHash) {
+          sessionEnded = true
+          clientGone = true
+        }
+      }
+    }
     observerCheckMs = observerCheckMs + ticked
     if observerCheckMs >= observerCheckIntervalMs {
       observerCheckMs = 0
@@ -1394,6 +1417,9 @@ pub func streamSessionMessage(
     }
     if timedOut {
       return Err(error = "Container run timed out after 30 minutes")
+    }
+    if sessionEnded {
+      return Err(error = "session ended")
     }
     return Err(error = "client disconnected")
   }

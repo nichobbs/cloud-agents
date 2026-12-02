@@ -105,13 +105,14 @@ pub func hashId(id: in String): String {
   return CloudAgents.Crypto.sha256Base64("browser-session:" + id)
 }
 
-/// The CSRF token (64 hex digits) from two random UUIDs.
-pub func csrfFromUuids(a: in String, b: in String): String {
-  return hexOf(a) + hexOf(b)
-}
-
-pub func hashCsrf(token: in String): String {
-  return CloudAgents.Crypto.sha256Base64("browser-session-csrf:" + token)
+/// The session's CSRF token: a SHA-256 of the session id under its own domain, so it
+/// is derived (nothing about it is stored) and the page can learn it again from
+/// `GET /api/auth/session` with the cookie, while knowing it reveals nothing of the
+/// id. Only a holder of the cookie can compute it, and a cross-site page can neither
+/// read it (no CORS) nor send it (a custom header needs a preflight the server
+/// never grants).
+pub func csrfTokenOf(id: in String): String {
+  return CloudAgents.Crypto.sha256Base64("browser-session-csrf:" + id)
 }
 
 /// The public handle of a session (for listing and revoking; not a credential).
@@ -172,7 +173,7 @@ pub func lifetimesFrom(ttlRaw: in String, idleRaw: in String): Lifetimes {
   return Lifetimes(absoluteMs = ttl.toLong() * 3600000.toLong(), idleMs = idle.toLong() * 3600000.toLong())
 }
 
-pub enum Verdict {
+pub enum SessionVerdict {
   case VerdictValid
   // Valid, but GitHub has not confirmed the token for `revalidateMs`.
   case VerdictRevalidate
@@ -190,7 +191,7 @@ pub func judge(
   validatedAtMs: in Long,
   revoked: in Bool,
   idleMs: in Long
-): Verdict {
+): SessionVerdict {
   if revoked {
     return VerdictRevoked
   }
@@ -206,7 +207,7 @@ pub func judge(
   return VerdictValid
 }
 
-pub func verdictName(v: in Verdict): String {
+pub func verdictName(v: in SessionVerdict): String {
   return match v {
     case VerdictValid -> "valid"
     case VerdictRevalidate -> "revalidate"
