@@ -4,23 +4,18 @@ import { MemoryRouter, Route, Routes } from 'react-router-dom';
 
 // signOut fires a best-effort server-side logout through lib/api; mock it so
 // these tests never touch the network.
+const mockGetSession = vi.fn();
 vi.mock('../lib/api', () => ({
-  api: { logout: vi.fn().mockResolvedValue(undefined) },
+  api: {
+    logout: vi.fn().mockResolvedValue(undefined),
+    getSession: () => mockGetSession(),
+  },
 }));
 
 const mockUseAuthConfig = vi.fn();
 vi.mock('../context/AuthConfigContext', () => ({
   useAuthConfig: () => mockUseAuthConfig(),
 }));
-
-const mockRefreshSessionToken = vi.fn().mockResolvedValue(true);
-vi.mock('../lib/auth', async () => {
-  const actual = await vi.importActual<typeof import('../lib/auth')>('../lib/auth');
-  return {
-    ...actual,
-    refreshSessionToken: () => mockRefreshSessionToken(),
-  };
-});
 
 import { completeLogin, signOut } from '../lib/auth';
 import { RequireAuth } from './RequireAuth';
@@ -47,7 +42,8 @@ beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   mockUseAuthConfig.mockReset();
-  mockRefreshSessionToken.mockClear();
+  mockGetSession.mockReset();
+  mockGetSession.mockResolvedValue({ login: 'octocat', userId: 'gh-1', csrfToken: 'csrf-after-reload' });
 });
 
 describe('RequireAuth', () => {
@@ -72,45 +68,39 @@ describe('RequireAuth', () => {
     expect(screen.queryByTestId('protected-page')).not.toBeInTheDocument();
   });
 
-  it('renders children when configured and signed in', () => {
-    completeLogin('gho_tok', 'octocat');
+  it('checks the session with the server, then renders children when configured and signed in', async () => {
+    completeLogin('octocat', 'csrf-1');
     mockUseAuthConfig.mockReturnValue({ configured: true, clientId: 'cid' });
     renderGuarded();
-    expect(screen.getByTestId('protected-page')).toBeInTheDocument();
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+    expect(await screen.findByTestId('protected-page')).toBeInTheDocument();
+    expect(mockGetSession).toHaveBeenCalledTimes(1);
   });
 
-  it('renders children immediately when already signed in, even before auth config resolves', () => {
-    completeLogin('gho_tok', 'octocat');
-    // Simulates the auth-config fetch still being in flight — sign-in state
-    // is a synchronous localStorage read and shouldn't wait on it.
+  it('does not wait on the auth config when already signed in', async () => {
+    completeLogin('octocat', 'csrf-1');
     mockUseAuthConfig.mockReturnValue({ configured: null, clientId: '' });
     renderGuarded();
-    expect(screen.getByTestId('protected-page')).toBeInTheDocument();
-    expect(screen.queryByText('Loading…')).not.toBeInTheDocument();
+    expect(await screen.findByTestId('protected-page')).toBeInTheDocument();
+  });
+
+  it('redirects to /login when the server says the session is gone', async () => {
+    completeLogin('octocat', 'csrf-1');
+    mockGetSession.mockRejectedValue(new Error('401 not signed in'));
+    mockUseAuthConfig.mockReturnValue({ configured: true, clientId: 'cid' });
+    renderGuarded();
+    await waitFor(() => expect(screen.getByTestId('login-page')).toBeInTheDocument());
+    expect(screen.queryByTestId('protected-page')).not.toBeInTheDocument();
   });
 
   it('redirects immediately on sign-out, without waiting for a route change', async () => {
-    completeLogin('gho_tok', 'octocat');
+    completeLogin('octocat', 'csrf-1');
     mockUseAuthConfig.mockReturnValue({ configured: true, clientId: 'cid' });
     renderGuarded();
-    expect(screen.getByTestId('protected-page')).toBeInTheDocument();
+    expect(await screen.findByTestId('protected-page')).toBeInTheDocument();
 
     signOut();
 
     await waitFor(() => expect(screen.getByTestId('login-page')).toBeInTheDocument());
-  });
-
-  it('periodically triggers refreshSessionToken while signed in', () => {
-    vi.useFakeTimers();
-    completeLogin('gho_tok', 'octocat');
-    mockUseAuthConfig.mockReturnValue({ configured: true, clientId: 'cid' });
-    renderGuarded();
-
-    expect(mockRefreshSessionToken).not.toHaveBeenCalled();
-
-    vi.advanceTimersByTime(10 * 60 * 1000);
-    expect(mockRefreshSessionToken).toHaveBeenCalledTimes(1);
-
-    vi.useRealTimers();
   });
 });

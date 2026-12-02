@@ -2,7 +2,7 @@
 
 import type { Attachment, AttachmentInput, Comment, Credential, Highlight, McpServer, Message, OpenPrResult, PendingCallbacksResponse, Profile, Prompt, RefreshHighlightsResult, Run, SearchMessagesResult, SessionGroup, Skill, Subagent, Todo, Webhook, WorkspaceDiff, WorkspaceFileContent, WorkspaceFileEntry } from '../types';
 import { getStoredOrgId, storeOrgId } from './activeOrg';
-import { completeLogin, isSignedIn, setReturnPath, signOut } from './auth';
+import { getCsrfToken, isSignedIn, sessionEnded, setReturnPath } from './auth';
 import type { EntryDetail, InboxEntry, LedgerFeedback, LedgerSnapshot, LedgerSyncReport, ObserverSettings, ObserverStatus, WorkItem } from './ledger';
 
 const BASE = (import.meta.env['VITE_API_URL'] as string | undefined) ?? '';
@@ -36,12 +36,14 @@ export interface ServerSession {
   attention?: string;
 }
 
+/** The one header every request carries. The session itself is an HttpOnly cookie the
+ *  browser attaches (same origin); this is the per-session CSRF token the server
+ *  requires on unsafe methods (docs/browser-sessions.md). There is no Authorization
+ *  header: the page holds no bearer. */
 export function authHeaders(): HeadersInit {
-  const token = localStorage.getItem('cloud_agents_token');
-  return token ? { Authorization: `Bearer ${token}` } : {};
+  const csrf = getCsrfToken();
+  return csrf ? { 'X-CloudAgents-CSRF': csrf } : {};
 }
-
-let refreshPromise: Promise<string | null> | null = null;
 
 /** Mirrors CloudAgents.OAuth.reconnectGitHubMessage() on the server. */
 const GITHUB_RECONNECT_TEXT = 'GitHub connection has expired';
@@ -76,61 +78,25 @@ export async function apiFetch(input: RequestInfo | URL, rawInit?: RequestInit):
 
   if (res.status === 401 && isSignedIn()) {
     const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    if (
-      urlStr.includes('/api/auth/github/config') ||
-      urlStr.includes('/api/auth/github/exchange') ||
-      urlStr.includes('/api/auth/github/logout') ||
-      urlStr.includes('/api/auth/github/refresh')
-    ) {
+    if (urlStr.includes('/api/auth/')) {
       return res;
     }
 
     // The PR/checks/GitHub-proxy handlers answer 401 when the *vaulted GitHub
-    // token* is dead, not when this bearer is. The session is still valid, so
-    // hand the caller the error to display instead of refreshing and signing
-    // out (which looped: login, open a session, PR panel 401s, logged out).
+    // token* is dead, not when this session is. The session is still valid, so
+    // hand the caller the error to display instead of signing out (which looped:
+    // login, open a session, PR panel 401s, logged out).
     if (await isGitHubReconnectResponse(res)) {
       return res;
     }
 
-    if (!refreshPromise) {
-      refreshPromise = (async () => {
-        try {
-          const grant = await api.refreshToken();
-          if (grant && grant.token) {
-            completeLogin(grant.token, grant.login || localStorage.getItem('cloud_agents_login') || '');
-            return grant.token;
-          }
-        } catch {
-          /* refresh failed */
-        }
-        return null;
-      })();
-    }
-
-    const freshToken = await refreshPromise;
-    refreshPromise = null;
-
-    if (freshToken) {
-      const newInit: RequestInit = { ...init };
-      const headers = new Headers(init?.headers);
-      headers.set('Authorization', `Bearer ${freshToken}`);
-      newInit.headers = headers;
-
-      const retryRes = await fetch(input, newInit);
-      // A still-401 after a successful refresh means the fresh token was
-      // itself rejected (e.g. a whitelist revocation racing the refresh) —
-      // treat it the same as "refresh failed" rather than handing the
-      // caller a raw 401 to throw on.
-      if (retryRes.status !== 401 || (await isGitHubReconnectResponse(retryRes))) {
-        return retryRes;
-      }
-    }
-
+    // The session ended (expired, revoked, signed out elsewhere, or GitHub refused
+    // its token). The server refreshes an expiring GitHub token itself, so there is
+    // nothing to retry here: go back to sign-in.
     if (typeof window !== 'undefined' && window.location) {
       setReturnPath(window.location.pathname + window.location.search);
     }
-    signOut();
+    sessionEnded();
   }
 
   return res;
@@ -184,32 +150,31 @@ export const api = {
     return { configured: body.configured === 'true', clientId: body.clientId ?? '' };
   },
 
-  /** Swap the OAuth callback code for the user's token (+ identity). */
-  exchangeCode: async (code: string): Promise<{ token: string; login: string; userId: string }> => {
+  /** Swap the OAuth callback code for a browser session. The server sets the HttpOnly
+   *  cookie and answers with who you are and the session's CSRF token: never the
+   *  GitHub token. */
+  exchangeCode: async (code: string): Promise<{ login: string; userId: string; csrfToken: string }> => {
     const res = await fetch(`${BASE}/api/auth/github/exchange`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code }),
     });
     if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-    return res.json() as Promise<{ token: string; login: string; userId: string }>;
+    return res.json() as Promise<{ login: string; userId: string; csrfToken: string }>;
   },
 
-  /** Proactively or reactively refresh the user's GitHub OAuth token. */
-  refreshToken: async (): Promise<{ token: string; login: string; userId: string }> => {
-    const res = await fetch(`${BASE}/api/auth/github/refresh`, {
-      method: 'POST',
-      headers: authHeaders(),
-    });
+  /** Who the session cookie says this is, and its CSRF token (to recover it after a
+   *  reload). Rejects with a message starting with the HTTP status. */
+  getSession: async (): Promise<{ login: string; userId: string; csrfToken: string }> => {
+    const res = await fetch(`${BASE}/api/auth/session`);
     if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
-    return res.json() as Promise<{ token: string; login: string; userId: string }>;
+    return res.json() as Promise<{ login: string; userId: string; csrfToken: string }>;
   },
 
-  /** Server-side sign-out: invalidate the presented bearer's validation-cache
-   *  row so its next presentation must revalidate live. Throws on failure —
+  /** Server-side sign-out: end the session and clear the cookie. Throws on failure —
    *  the caller (lib/auth signOut) treats it as best-effort. */
   logout: async (): Promise<void> => {
-    const res = await fetch(`${BASE}/api/auth/github/logout`, {
+    const res = await fetch(`${BASE}/api/auth/session/logout`, {
       method: 'POST',
       headers: authHeaders(),
     });
@@ -1300,18 +1265,24 @@ export function proxyGithubRepo<T = unknown>(owner: string, repo: string): Promi
   return proxyGet<T>(`/api/github/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`);
 }
 
-/** Open PRs whose head is owner:branch — GitHub's raw JSON. Branches with '/'
- *  don't fit the single path segment; callers fall back to the direct path. */
+/** A branch name as a query value: percent-encoded except '/', which is legal in a query
+ *  and which the server's branch validator expects (feature/x). */
+function branchQuery(branch: string): string {
+  return encodeURIComponent(branch).replace(/%2F/gi, '/');
+}
+
+/** Open PRs whose head is owner:branch — GitHub's raw JSON. The branch is a query
+ *  parameter so names containing '/' work. */
 export function proxyGithubPulls<T = unknown>(owner: string, repo: string, branch: string): Promise<T> {
   return proxyGet<T>(
-    `/api/github/pulls/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}`,
+    `/api/github/pulls/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?branch=${branchQuery(branch)}`,
   );
 }
 
 /** Check runs for the tip of a branch — GitHub's raw check-runs payload. */
 export function proxyGithubChecks<T = unknown>(owner: string, repo: string, branch: string): Promise<T> {
   return proxyGet<T>(
-    `/api/github/checks/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${encodeURIComponent(branch)}`,
+    `/api/github/checks/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}?ref=${branchQuery(branch)}`,
   );
 }
 

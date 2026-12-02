@@ -40,14 +40,14 @@ beforeEach(() => {
 describe('AuthCallback', () => {
   it('exchanges the code, persists the grant, and lands on the repo browser', async () => {
     vi.mocked(api.exchangeCode).mockResolvedValue({
-      token: 'gho_tok',
       login: 'octocat',
       userId: 'gh-42',
+      csrfToken: 'csrf-xyz',
     });
     renderCallback('?code=abc123&state=state123');
     await waitFor(() => expect(screen.getByTestId('repos-page')).toBeInTheDocument());
     expect(api.exchangeCode).toHaveBeenCalledWith('abc123');
-    expect(completeLogin).toHaveBeenCalledWith('gho_tok', 'octocat');
+    expect(completeLogin).toHaveBeenCalledWith('octocat', 'csrf-xyz');
   });
 
   it('rejects a state mismatch without calling the server', async () => {

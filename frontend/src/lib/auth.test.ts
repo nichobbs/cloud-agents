@@ -5,7 +5,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 vi.mock('./api', () => ({
   api: {
     logout: vi.fn().mockResolvedValue(undefined),
-    refreshToken: vi.fn().mockResolvedValue({ token: 'gho_new', login: 'octocat', userId: 'gh-1' }),
+    getSession: vi.fn(),
   },
 }));
 
@@ -14,11 +14,13 @@ import {
   AUTH_CHANGED_EVENT,
   authorizeUrl,
   completeLogin,
-  getApiToken,
+  bootstrapSession,
+  getCsrfToken,
+  purgeLegacyToken,
+  sessionEnded,
   getLogin,
   isSignedIn,
   newOAuthState,
-  refreshSessionToken,
   setReturnPath,
   signOut,
   takeReturnPath,
@@ -31,8 +33,7 @@ beforeEach(() => {
   sessionStorage.clear();
   vi.mocked(api.logout).mockClear();
   vi.mocked(api.logout).mockResolvedValue(undefined);
-  vi.mocked(api.refreshToken).mockClear();
-  vi.mocked(api.refreshToken).mockResolvedValue({ token: 'gho_new', login: 'octocat', userId: 'gh-1' });
+  vi.mocked(api.getSession).mockReset();
 });
 
 describe('newOAuthState', () => {
@@ -77,36 +78,35 @@ describe('setReturnPath / takeReturnPath', () => {
 });
 
 describe('completeLogin / signOut', () => {
-  it('completeLogin stores the bearer, the login, and the GitHub connection', () => {
-    completeLogin('gho_tok', 'octocat');
-    expect(getApiToken()).toBe('gho_tok');
+  it('completeLogin stores the login and the CSRF token, and no GitHub token anywhere', () => {
+    completeLogin('octocat', 'csrf-1');
     expect(getLogin()).toBe('octocat');
+    expect(getCsrfToken()).toBe('csrf-1');
     expect(isSignedIn()).toBe(true);
-    // The OAuth token doubles as the UI's GitHub connection (repo browser,
-    // PR/CI panels light up on sign-in).
-    expect(getConnection('github')).toBe('gho_tok');
+    expect(getConnection('github')).toBe('');
+    expect(localStorage.getItem('cloud_agents_token')).toBeNull();
+    expect(JSON.stringify({ ...localStorage })).not.toMatch(/gho_|ghp_/);
   });
 
   it('completeLogin fires AUTH_CHANGED_EVENT so RequireAuth notices without a route change', () => {
     const handler = vi.fn();
     window.addEventListener(AUTH_CHANGED_EVENT, handler);
-    completeLogin('gho_tok', 'octocat');
+    completeLogin('octocat', 'csrf-1');
     window.removeEventListener(AUTH_CHANGED_EVENT, handler);
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
-  it('signOut forgets token, login, and connection, and calls the server-side logout', () => {
-    completeLogin('gho_tok', 'octocat');
+  it('signOut forgets the login and the CSRF token, and calls the server-side logout', () => {
+    completeLogin('octocat', 'csrf-1');
     signOut();
     expect(api.logout).toHaveBeenCalledTimes(1);
-    expect(getApiToken()).toBe('');
     expect(getLogin()).toBe('');
+    expect(getCsrfToken()).toBe('');
     expect(isSignedIn()).toBe(false);
-    expect(getConnection('github')).toBe('');
   });
 
   it('signOut fires AUTH_CHANGED_EVENT so RequireAuth notices without a route change', () => {
-    completeLogin('gho_tok', 'octocat');
+    completeLogin('octocat', 'csrf-1');
     const handler = vi.fn();
     window.addEventListener(AUTH_CHANGED_EVENT, handler);
     signOut();
@@ -114,44 +114,74 @@ describe('completeLogin / signOut', () => {
     expect(handler).toHaveBeenCalledTimes(1);
   });
 
-  it('signOut still clears storage when the server-side logout rejects', async () => {
-    completeLogin('gho_tok', 'octocat');
+  it('signOut still clears local state when the server-side logout rejects', async () => {
+    completeLogin('octocat', 'csrf-1');
     vi.mocked(api.logout).mockRejectedValueOnce(new Error('server unreachable'));
     signOut();
     expect(api.logout).toHaveBeenCalledTimes(1);
-    expect(getApiToken()).toBe('');
     expect(getLogin()).toBe('');
     expect(isSignedIn()).toBe(false);
-    expect(getConnection('github')).toBe('');
-    // Let the swallowed rejection settle so it can't surface as unhandled.
     await Promise.resolve();
   });
 
-  it('is not signed in with only one half present', () => {
-    localStorage.setItem('cloud_agents_token', 'static-api-token-only');
+  it('sessionEnded forgets locally without calling the server', () => {
+    completeLogin('octocat', 'csrf-1');
+    sessionEnded();
+    expect(api.logout).not.toHaveBeenCalled();
     expect(isSignedIn()).toBe(false);
   });
 });
 
-describe('refreshSessionToken', () => {
-  it('calls api.refreshToken and updates stored token when signed in', async () => {
-    completeLogin('gho_old', 'octocat');
-    const ok = await refreshSessionToken();
-    expect(ok).toBe(true);
-    expect(api.refreshToken).toHaveBeenCalledTimes(1);
-    expect(getApiToken()).toBe('gho_new');
+describe('purgeLegacyToken', () => {
+  it('deletes the old bearer and the GitHub connection that is that same token', () => {
+    localStorage.setItem('cloud_agents_token', 'gho_legacy');
+    localStorage.setItem('cloud_agents_login', 'octocat');
+    localStorage.setItem('cloud_agents_connections', JSON.stringify({ github: 'gho_legacy', anthropic: 'sk-ant-keep' }));
+    purgeLegacyToken();
+    expect(localStorage.getItem('cloud_agents_token')).toBeNull();
+    expect(getConnection('github')).toBe('');
+    expect(getConnection('anthropic')).toBe('sk-ant-keep');
   });
 
-  it('returns false when not signed in without calling api.refreshToken', async () => {
-    const ok = await refreshSessionToken();
-    expect(ok).toBe(false);
-    expect(api.refreshToken).not.toHaveBeenCalled();
+  it('keeps a personal access token the user pasted themselves', () => {
+    localStorage.setItem('cloud_agents_token', 'gho_legacy');
+    localStorage.setItem('cloud_agents_connections', JSON.stringify({ github: 'github_pat_mine' }));
+    purgeLegacyToken();
+    expect(localStorage.getItem('cloud_agents_token')).toBeNull();
+    expect(getConnection('github')).toBe('github_pat_mine');
   });
 
-  it('returns false when api.refreshToken throws', async () => {
-    completeLogin('gho_old', 'octocat');
-    vi.mocked(api.refreshToken).mockRejectedValueOnce(new Error('401 unauthorized'));
-    const ok = await refreshSessionToken();
-    expect(ok).toBe(false);
+  it('is a no-op on a clean browser, and safe to repeat', () => {
+    purgeLegacyToken();
+    purgeLegacyToken();
+    expect(localStorage.length).toBe(0);
+  });
+});
+
+describe('bootstrapSession', () => {
+  it('learns the CSRF token from the server for a device that thinks it is signed in', async () => {
+    localStorage.setItem('cloud_agents_login', 'octocat');
+    vi.mocked(api.getSession).mockResolvedValueOnce({ login: 'octocat', userId: 'gh-1', csrfToken: 'csrf-fresh' });
+    expect(await bootstrapSession()).toBe(true);
+    expect(getCsrfToken()).toBe('csrf-fresh');
+  });
+
+  it('does not call the server when not signed in', async () => {
+    expect(await bootstrapSession()).toBe(false);
+    expect(api.getSession).not.toHaveBeenCalled();
+  });
+
+  it('forgets the login when the server answers 401', async () => {
+    localStorage.setItem('cloud_agents_login', 'octocat');
+    vi.mocked(api.getSession).mockRejectedValueOnce(new Error('401 not signed in'));
+    expect(await bootstrapSession()).toBe(false);
+    expect(isSignedIn()).toBe(false);
+  });
+
+  it('keeps the login when the server cannot be reached', async () => {
+    localStorage.setItem('cloud_agents_login', 'octocat');
+    vi.mocked(api.getSession).mockRejectedValueOnce(new Error('network down'));
+    expect(await bootstrapSession()).toBe(false);
+    expect(isSignedIn()).toBe(true);
   });
 });
