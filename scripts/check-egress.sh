@@ -6,8 +6,9 @@
 #
 #   scripts/check-egress.sh
 #       Standalone. Builds a throwaway INTERNAL network, runs the repo's squid
-#       config + allowlist (deploy/egress/) as the proxy on it, and runs a client
-#       container on that network. This is what CI runs.
+#       config + allowlist (deploy/egress/) as the proxy on it, the repo's callback
+#       gateway Caddyfile in front of a stub API, and a client container on the
+#       internal network. This is what CI runs.
 #
 #   scripts/check-egress.sh --live
 #       Against a RUNNING compose stack: runs the client on the stack's restricted
@@ -15,30 +16,36 @@
 #       the stack's proxy (CLOUD_AGENTS_EGRESS_PROXY, default http://egress-proxy:3128).
 #       Run it on the Docker host after `docker compose up`.
 #
-# It asserts, from a container with exactly the network a restricted agent gets:
+# From a container with exactly the network a restricted agent gets it asserts:
 #   1. an allowlisted host is reachable THROUGH the proxy;
-#   2. an arbitrary host through the proxy is refused (403 on CONNECT);
-#   3. the same arbitrary host and a bare IP with NO proxy cannot be reached at all
-#      (the network is internal, so the proxy env vars are not what protects it);
-#   4. a peer on the internal network (stands in for the callback API) is reachable
-#      directly, as NO_PROXY makes it;
-#   5. (standalone only) the proxy's access log recorded one allow and one deny line
-#      for the destinations above, with the client address.
+#   2. an arbitrary host, a bare IP (even one whose reverse DNS is allowlisted) and a
+#      non-443 port on an allowed host are each refused by the proxy (403 on CONNECT);
+#   3. with NO proxy the same destinations are unreachable (curl exit 6/7/28, never a
+#      harness failure), and a random name does not resolve (DNS exfiltration);
+#   4. every "unreachable" above has a positive control: a peer on the same network
+#      answers directly, so a broken client or network cannot pass as "blocked";
+#   5. (standalone) the callback gateway forwards a callback path, 404s the rest and
+#      replaces a client-supplied X-Forwarded-For;
+#   6. (standalone) the proxy's stdout log has the right allow/deny lines.
 #
 # Environment:
 #   ALLOWED_URL    an allowlisted URL      (default https://api.github.com/)
 #   DENIED_URL     a host NOT on the list  (default https://example.com/)
 #   OFFLINE=1      skip assertion 1 (no internet access from this machine)
-#   SQUID_IMAGE    the proxy image         (default: the tag in the compose files)
+#   SQUID_IMAGE    the proxy image         (default: the tag in deploy/docker-compose.yml)
 #   CURL_IMAGE     the client image        (default curlimages/curl:8.10.1)
+#   CADDY_IMAGE    the gateway image       (default caddy:2)
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ALLOWED_URL="${ALLOWED_URL:-https://api.github.com/}"
 DENIED_URL="${DENIED_URL:-https://example.com/}"
-SQUID_IMAGE="${SQUID_IMAGE:-ubuntu/squid:6.6-24.04_beta}"
+# One source for the proxy image: the compose default (check-compose-paths.sh keeps the two compose files equal).
+DEFAULT_SQUID_IMAGE="$(sed -n 's/.*CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-\([^}]*\)}.*/\1/p' "$REPO_ROOT/deploy/docker-compose.yml" | head -n1)"
+SQUID_IMAGE="${SQUID_IMAGE:-$DEFAULT_SQUID_IMAGE}"
 CURL_IMAGE="${CURL_IMAGE:-curlimages/curl:8.10.1}"
 STUB_IMAGE="${STUB_IMAGE:-busybox:1.36}"
+CADDY_IMAGE="${CADDY_IMAGE:-caddy:2}"
 MODE=standalone
 [ "${1:-}" = "--live" ] && MODE=live
 
@@ -46,6 +53,10 @@ FAILS=0
 pass() { echo "ok   - $1"; }
 fail() { echo "FAIL - $1"; FAILS=$((FAILS + 1)); }
 
+if [ -z "$SQUID_IMAGE" ]; then
+  echo "could not read the proxy image default from deploy/docker-compose.yml" >&2
+  exit 2
+fi
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   echo "no reachable Docker daemon: this check needs one (see the header)" >&2
   exit 2
@@ -54,15 +65,23 @@ fi
 SUFFIX="$$"
 NET_INTERNAL=""
 NET_OUT=""
+NET_BACK=""
 PROXY_CTR=""
 STUB_CTR=""
+API_CTR=""
+GW_CTR=""
+ERR="$(mktemp)"
 cleanup() {
-  [ -n "$STUB_CTR" ] && docker rm -f "$STUB_CTR" >/dev/null 2>&1
+  for c in "$STUB_CTR" "$API_CTR" "$GW_CTR"; do
+    [ -n "$c" ] && docker rm -f "$c" >/dev/null 2>&1
+  done
   if [ "$MODE" = standalone ]; then
     [ -n "$PROXY_CTR" ] && docker rm -f "$PROXY_CTR" >/dev/null 2>&1
-    [ -n "$NET_INTERNAL" ] && docker network rm "$NET_INTERNAL" >/dev/null 2>&1
-    [ -n "$NET_OUT" ] && docker network rm "$NET_OUT" >/dev/null 2>&1
+    for n in "$NET_INTERNAL" "$NET_OUT" "$NET_BACK"; do
+      [ -n "$n" ] && docker network rm "$n" >/dev/null 2>&1
+    done
   fi
+  rm -f "$ERR"
   return 0
 }
 trap cleanup EXIT
@@ -76,88 +95,142 @@ if [ "$MODE" = live ]; then
 else
   NET_INTERNAL="egress-check-internal-$SUFFIX"
   NET_OUT="egress-check-out-$SUFFIX"
+  NET_BACK="egress-check-back-$SUFFIX"
   PROXY_CTR="egress-check-proxy-$SUFFIX"
   PROXY_URL="http://egress-proxy:3128"
   docker network create --internal "$NET_INTERNAL" >/dev/null || exit 2
   docker network create "$NET_OUT" >/dev/null || exit 2
+  docker network create --internal "$NET_BACK" >/dev/null || exit 2
+  # Same entrypoint as deploy/docker-compose.yml: squid runs as an unprivileged user and
+  # must be handed /dev/stdout, where its access log goes.
   docker run -d --name "$PROXY_CTR" --network "$NET_INTERNAL" --network-alias egress-proxy \
     -v "$REPO_ROOT/deploy/egress/squid.conf:/etc/squid/squid.conf:ro" \
     -v "$REPO_ROOT/deploy/egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro" \
     --entrypoint sh "$SQUID_IMAGE" -c \
-    'touch /var/log/squid/egress.log && chown proxy:proxy /var/log/squid/egress.log && { tail -F /var/log/squid/egress.log & } && exec squid -N -f /etc/squid/squid.conf' >/dev/null || exit 2
+    'chown proxy /dev/stdout && exec squid -N -f /etc/squid/squid.conf' >/dev/null || exit 2
   docker network connect "$NET_OUT" "$PROXY_CTR" || exit 2
-  # Wait for squid to accept connections.
+  # Wait for the same healthcheck the compose file uses; a proxy that never becomes ready is a failure.
+  READY=0
   for _ in $(seq 1 30); do
-    docker exec "$PROXY_CTR" squid -k check -f /etc/squid/squid.conf >/dev/null 2>&1 && break
+    if docker exec "$PROXY_CTR" squid -k check -f /etc/squid/squid.conf >/dev/null 2>&1; then READY=1; break; fi
     sleep 1
   done
+  if [ "$READY" != 1 ]; then
+    echo "FAIL - the proxy never became ready (squid -k check kept failing); its output:" >&2
+    docker logs "$PROXY_CTR" 2>&1 | tail -n 30 >&2
+    exit 1
+  fi
 fi
 
-# A stand-in for the callback API: a peer on the internal network reached directly.
-STUB_CTR="egress-check-api-$SUFFIX"
-docker run -d --name "$STUB_CTR" --network "$NET_INTERNAL" --network-alias egress-check-api \
-  "$STUB_IMAGE" sh -c 'mkdir -p /www && echo callback-ok > /www/index.html && exec httpd -f -p 8080 -h /www' >/dev/null || exit 2
+# A peer on the internal network: the positive control for every "unreachable" assertion.
+STUB_CTR="egress-check-peer-$SUFFIX"
+docker run -d --name "$STUB_CTR" --network "$NET_INTERNAL" --network-alias egress-check-peer \
+  "$STUB_IMAGE" sh -c 'mkdir -p /www && echo peer-ok > /www/index.html && exec httpd -f -p 8080 -h /www' >/dev/null || exit 2
 sleep 2
 
-# Run curl in a client with the same environment a restricted agent gets.
+# client <curl args>: curl in a client with the environment a restricted agent gets.
 client() {
   docker run --rm --network "$NET_INTERNAL" \
     -e HTTP_PROXY="$PROXY_URL" -e HTTPS_PROXY="$PROXY_URL" -e http_proxy="$PROXY_URL" -e https_proxy="$PROXY_URL" \
-    -e NO_PROXY="egress-check-api,localhost,127.0.0.1" -e no_proxy="egress-check-api,localhost,127.0.0.1" \
+    -e NO_PROXY="egress-check-peer,callback-gateway,localhost,127.0.0.1" -e no_proxy="egress-check-peer,callback-gateway,localhost,127.0.0.1" \
     "$CURL_IMAGE" "$@"
 }
 
-echo "mode=$MODE network=$NET_INTERNAL proxy=$PROXY_URL"
+# blocked <label> <curl args>: passes only when curl itself ran and could not connect
+# (6 resolve, 7 connect, 28 timeout). A docker failure (125/126/127) or any other exit is a
+# harness error, not "blocked".
+blocked() {
+  local label="$1"; shift
+  client -sS -o /dev/null --noproxy '*' --max-time 8 "$@" 2>"$ERR"
+  local rc=$?
+  case "$rc" in
+    6|7|28) pass "$label (curl exit $rc)" ;;
+    0) fail "$label: it was REACHABLE" ;;
+    125|126|127) fail "$label: the client could not run (docker/curl exit $rc), so nothing was tested: $(cat "$ERR")" ;;
+    *) fail "$label: unexpected curl exit $rc: $(cat "$ERR")" ;;
+  esac
+}
+
+# refused <label> <curl args>: the proxy answered 403 to the CONNECT / request.
+refused() {
+  local label="$1"; shift
+  client -sS -o /dev/null --max-time 20 "$@" 2>"$ERR"
+  local rc=$?
+  if [ "$rc" = 0 ]; then fail "$label: it was reachable through the proxy"
+  elif grep -q "403" "$ERR"; then pass "$label (proxy 403)"
+  else fail "$label: failed, but not with a proxy 403 (curl exit $rc): $(cat "$ERR")"; fi
+}
+
+echo "mode=$MODE network=$NET_INTERNAL proxy=$PROXY_URL image=$SQUID_IMAGE"
+
+# Positive control: a peer on the network answers with NO proxy. Without this the
+# "unreachable" assertions below could pass on a broken client or network.
+if [ "$(client -sS --noproxy '*' --max-time 8 http://egress-check-peer:8080/ 2>/dev/null)" = "peer-ok" ]; then
+  pass "control: a peer on the internal network is reachable directly (no proxy)"
+else
+  fail "control: a peer on the internal network is NOT reachable directly; the unreachable assertions below prove nothing"
+fi
 
 # 1. An allowlisted host is reachable through the proxy.
 if [ "${OFFLINE:-0}" = "1" ]; then
   echo "skip - allowlisted host through the proxy (OFFLINE=1)"
 else
-  CODE="$(client -sS -o /dev/null -w '%{http_code}' --max-time 20 "$ALLOWED_URL" 2>/tmp/egress-check-1.err)"
-  if [ "$CODE" != "000" ] && [ -n "$CODE" ]; then pass "allowlisted $ALLOWED_URL reached through the proxy (HTTP $CODE)"; else fail "allowlisted $ALLOWED_URL NOT reachable through the proxy: $(cat /tmp/egress-check-1.err)"; fi
+  CODE="$(client -sS -o /dev/null -w '%{http_code}' --max-time 20 "$ALLOWED_URL" 2>"$ERR")"
+  if [ -n "$CODE" ] && [ "$CODE" != "000" ]; then pass "allowlisted $ALLOWED_URL reached through the proxy (HTTP $CODE)"; else fail "allowlisted $ALLOWED_URL NOT reachable through the proxy: $(cat "$ERR")"; fi
 fi
 
-# 2. An arbitrary host through the proxy is refused.
-if client -sS -o /dev/null --max-time 20 "$DENIED_URL" 2>/tmp/egress-check-2.err; then
-  fail "arbitrary host $DENIED_URL was reachable through the proxy"
-else
-  if grep -q "403" /tmp/egress-check-2.err; then pass "arbitrary host $DENIED_URL refused by the proxy (403)"; else fail "arbitrary host $DENIED_URL failed, but not with a proxy 403: $(cat /tmp/egress-check-2.err)"; fi
-fi
+# 2. The proxy refuses everything off the list.
+refused "arbitrary host $DENIED_URL refused" "$DENIED_URL"
+refused "CONNECT to a bare IP refused (no reverse-DNS allowlist match)" -k https://1.1.1.1/
+refused "CONNECT to an allowlisted host on a non-443 port refused" "$(printf '%s' "$ALLOWED_URL" | sed -E 's#^(https://[^/:]+).*#\1:8443/#')"
 
 # 3. Without the proxy there is no route out at all.
-if client -sS -o /dev/null --noproxy '*' --max-time 8 "$DENIED_URL" 2>/dev/null; then
-  fail "arbitrary host $DENIED_URL reachable DIRECTLY, bypassing the proxy"
+blocked "arbitrary host $DENIED_URL unreachable without the proxy" "$DENIED_URL"
+blocked "bare IP 1.1.1.1 unreachable without the proxy" -k https://1.1.1.1/
+blocked "the allowlisted host is unreachable without the proxy" "$ALLOWED_URL"
+
+# 3b. DNS exfiltration: a random name must not resolve, while the peer's name does (control).
+RND="x$(date +%s)$$.example.com"
+docker run --rm --network "$NET_INTERNAL" --entrypoint getent "$CURL_IMAGE" hosts egress-check-peer >/dev/null 2>&1 \
+  && pass "control: an internal name resolves" || fail "control: an internal name does not resolve; the DNS assertion below proves nothing"
+if docker run --rm --network "$NET_INTERNAL" --entrypoint getent "$CURL_IMAGE" hosts "$RND" >/dev/null 2>&1; then
+  fail "an external name ($RND) RESOLVED: DNS is a covert channel"
 else
-  pass "arbitrary host $DENIED_URL unreachable without the proxy"
-fi
-if client -sS -o /dev/null --noproxy '*' --max-time 8 -k https://1.1.1.1/ 2>/dev/null; then
-  fail "bare IP 1.1.1.1 reachable DIRECTLY, bypassing the proxy"
-else
-  pass "bare IP 1.1.1.1 unreachable without the proxy"
-fi
-if client -sS -o /dev/null --noproxy '*' --max-time 8 "${ALLOWED_URL}" 2>/dev/null; then
-  fail "the allowlisted host is reachable directly: the network is not internal"
-else
-  pass "even the allowlisted host is unreachable without the proxy"
+  pass "an external name does not resolve from the restricted network"
 fi
 
-# 4. A peer on the internal network (the callback API) is reachable directly.
-if [ "$(client -sS --max-time 8 http://egress-check-api:8080/ 2>/dev/null)" = "callback-ok" ]; then
-  pass "an internal peer (callback API stand-in) is reachable directly via NO_PROXY"
-else
-  fail "an internal peer is NOT reachable directly"
-fi
-
-# 5. The proxy logged an allow and a deny, with the client address.
+# 5 and 6 need containers this script starts itself.
 if [ "$MODE" = standalone ]; then
-  LOG="$(docker exec "$PROXY_CTR" cat /var/log/squid/egress.log 2>/dev/null)"
+  # The repo's callback gateway in front of a stub API. The API is reachable only from the gateway.
+  API_CTR="egress-check-api-$SUFFIX"
+  GW_CTR="egress-check-gw-$SUFFIX"
+  docker run -d --name "$API_CTR" --network "$NET_BACK" --network-alias api "$STUB_IMAGE" sh -c \
+    'mkdir -p /www/api/sessions/s1/callbacks /www/api/maintenance && echo callback-ok > /www/api/sessions/s1/callbacks/ping && echo maint > /www/api/maintenance/x && exec httpd -f -p 8080 -h /www' >/dev/null || exit 2
+  docker run -d --name "$GW_CTR" --network "$NET_BACK" \
+    -v "$REPO_ROOT/deploy/egress/callback-gateway.Caddyfile:/etc/caddy/Caddyfile:ro" "$CADDY_IMAGE" >/dev/null || exit 2
+  docker network connect --alias callback-gateway "$NET_INTERNAL" "$GW_CTR" || exit 2
+  sleep 3
+  GW=http://callback-gateway:8080
+  [ "$(client -sS --max-time 8 "$GW/api/sessions/s1/callbacks/ping" 2>/dev/null)" = "callback-ok" ] \
+    && pass "gateway forwards a callback route to the API" || fail "gateway did not forward /api/sessions/s1/callbacks/ping"
+  for path in /api/maintenance/x /api/sessions/s1/callbacks/answer /api/sessions/s1/callbacks/pending /api/sessions/s1/callbacks/../../../maintenance/x /; do
+    code="$(client -sS -o /dev/null -w '%{http_code}' --path-as-is --max-time 8 "$GW$path" 2>/dev/null)"
+    [ "$code" = 404 ] && pass "gateway answers 404 for $path" || fail "gateway answered $code (not 404) for $path"
+  done
+  # The API itself must not be reachable from the agent network at all.
+  blocked "the API is not reachable from the agent network (name does not resolve)" http://api:8080/api/maintenance/x
+
+  # 6. The proxy's stdout log: deny for the refused destinations, allow for the allowed one, with a source.
+  sleep 1
+  LOG="$(docker logs "$PROXY_CTR" 2>&1)"
   DENIED_HOST="$(printf '%s' "$DENIED_URL" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')"
   ALLOWED_HOST="$(printf '%s' "$ALLOWED_URL" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')"
-  echo "$LOG" | grep -q "decision=deny src=[0-9.]* .*host=$DENIED_HOST " && pass "access log has a deny line for $DENIED_HOST with a source address" || fail "access log has no deny line for $DENIED_HOST"
+  echo "$LOG" | grep -q "decision=deny src=[0-9.]* .*host=$DENIED_HOST " && pass "log: deny line for $DENIED_HOST with a source address" || fail "log: no deny line for $DENIED_HOST"
+  echo "$LOG" | grep -q "decision=deny src=[0-9.]* .*host=1.1.1.1 " && pass "log: deny line for the bare IP" || fail "log: no deny line for the bare IP"
   if [ "${OFFLINE:-0}" != "1" ]; then
-    echo "$LOG" | grep -q "decision=allow src=[0-9.]* .*host=$ALLOWED_HOST " && pass "access log has an allow line for $ALLOWED_HOST with a source address" || fail "access log has no allow line for $ALLOWED_HOST"
+    echo "$LOG" | grep -q "decision=allow src=[0-9.]* .*host=$ALLOWED_HOST " && pass "log: allow line for $ALLOWED_HOST with a source address" || fail "log: no allow line for $ALLOWED_HOST"
   fi
-  echo "--- access log ---"
+  echo "--- proxy log (tail) ---"
   echo "$LOG" | tail -n 12
 fi
 

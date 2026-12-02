@@ -114,4 +114,30 @@ grep -v 'exclude_from_hc:' "$REPO_ROOT/deploy/docker-compose.coolify.yml" > "$co
 json_coolify="$(cd "$REPO_ROOT" && docker compose --project-directory . -f "$coolify_scratch" config --format json)"
 check_json_paths "docker-compose.coolify.yml" "$json_coolify"
 
+# Egress topology (docs/egress-policy.md): both compose files must carry the same proxy
+# image default (scripts/check-egress.sh reads it from deploy/docker-compose.yml), and
+# agents must be able to reach only the proxy and the callback gateway.
+echo "== egress topology =="
+for entry in "docker-compose.yml:$json_std" "docker-compose.coolify.yml:$json_coolify"; do
+  label="${entry%%:*}"; json="${entry#*:}"
+  if ! python3 - "$label" "$json" <<'PYEOF'
+import json, sys
+label, cfg = sys.argv[1], json.loads(sys.argv[2])
+svcs = cfg["services"]
+members = sorted(n for n, sv in svcs.items() if "agent_egress" in (sv.get("networks") or {}))
+if members != ["callback-gateway", "egress-proxy"]:
+    print(f"BAD ({label}): agent_egress members are {members}, want [callback-gateway, egress-proxy]", file=sys.stderr); sys.exit(1)
+print(f"ok ({label}): agent_egress members {members}; proxy image {svcs['egress-proxy']['image']}")
+PYEOF
+  then FAIL=1; fi
+done
+default_std="$(sed -n 's/.*CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-\([^}]*\)}.*/\1/p' "$REPO_ROOT/deploy/docker-compose.yml" | head -n1)"
+default_coolify="$(sed -n 's/.*CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-\([^}]*\)}.*/\1/p' "$REPO_ROOT/deploy/docker-compose.coolify.yml" | head -n1)"
+if [ -z "$default_std" ] || [ "$default_std" != "$default_coolify" ]; then
+  echo "MISSING/DIFFERENT proxy image default: '$default_std' vs '$default_coolify'" >&2
+  FAIL=1
+else
+  echo "ok: both compose files default the proxy image to $default_std"
+fi
+
 exit $FAIL
