@@ -49,8 +49,13 @@ compose file for what differs and why.
      id/secret, also set the whitelist one (or keep `CLOUD_AGENTS_WHITELIST`
      set): an empty whitelist on either path admits no one unless
      `CLOUD_AGENTS_OPEN_SIGNUP=1`.
-   - `CLOUD_AGENTS_RESTRICTED_NETWORK`, `CLOUD_AGENTS_EGRESS_PROXY` (optional,
-     only needed for the `restricted` network policy)
+   - `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `CLOUD_AGENTS_RESTRICTED_NETWORK`,
+     `CLOUD_AGENTS_EGRESS_PROXY`, `CLOUD_AGENTS_EGRESS_NO_PROXY` (all optional, with
+     working defaults: **sessions with no profile are `restricted` by default**, and the
+     compose file ships an allowlisting `egress-proxy` plus an internal
+     `cloud-agents-egress` network, so restricted egress works out of the box. Extend
+     `deploy/egress/allowed-domains.txt` for extra hosts; `full` is a per-profile
+     opt-in. See `docs/egress-policy.md`, including the upgrade notes.)
    - `CLOUD_AGENTS_RUNNER_DNS` (optional; see `.env.example` — the default
      ("full"-policy) network mode puts runner containers on Docker's
      default `bridge` network, which uses the HOST's own `/etc/resolv.conf`

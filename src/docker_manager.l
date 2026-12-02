@@ -402,6 +402,14 @@ pub async func createRunnerContainer(
     case Ok(p) -> p
     case Err(e) -> return Err(error = "Failed to resolve network policy: " + CloudAgents.Db.dbErrorMessage(e))
   }
+  val callbackWarning = CloudAgents.NetworkPolicy.callbackUnreachableWarning(
+    policy,
+    CloudAgents.NetworkPolicy.callbacksFeatureEnabled(),
+    CloudAgents.NetworkPolicy.callbackApiUrlConfigured()
+  )
+  if callbackWarning.length > 0 {
+    println(callbackWarning + " (session " + sessionId + ")")
+  }
   val proxyEnv = CloudAgents.NetworkPolicy.proxyEnvForPolicy(policy)
   var pi = 0
   while pi < proxyEnv.length {

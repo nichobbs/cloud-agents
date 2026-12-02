@@ -773,9 +773,11 @@ test "Network policy resolves and fails closed for unknown profiles" {
     case Ok(p) -> assertEqual(p, "none", "profile network policy read back")
     case Err(e) -> assertTrue(false, "policy read failed: " + CloudAgents.Db.dbErrorMessage(e))
   }
-  // Empty profile -> full (legacy default); unknown non-empty -> none (closed).
+  // Empty profile -> the deployment default, restricted (default-deny egress; full is an
+  // explicit profile opt-in); unknown non-empty -> none (closed).
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
   match profileNetworkPolicy(CloudAgents.Pg.personalScope(userId), "") {
-    case Ok(p) -> assertEqual(p, "full", "no profile -> full network")
+    case Ok(p) -> assertEqual(p, "restricted", "no profile -> restricted network")
     case Err(e) -> assertTrue(false, "policy read failed: " + CloudAgents.Db.dbErrorMessage(e))
   }
   match profileNetworkPolicy(CloudAgents.Pg.personalScope(userId), "does-not-exist") {

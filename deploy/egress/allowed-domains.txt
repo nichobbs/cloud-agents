@@ -1,0 +1,65 @@
+# Hosts agent containers with the `restricted` network policy may reach through
+# the egress proxy (docs/egress-policy.md). One entry per line, squid `dstdomain`
+# syntax: `host.example` matches that host only; `.example.com` (leading dot)
+# matches example.com and every subdomain. Do not list a host both ways (squid
+# rejects overlapping entries).
+#
+# Extend this file for your own hosts (a private package registry, an MCP
+# server, ...) and run `docker compose exec egress-proxy squid -k reconfigure`;
+# no rebuild is needed. Be deliberate: every entry is a place data can be SENT
+# as well as fetched. The callback API is not listed because agents reach it
+# directly over the internal network (NO_PROXY), not through this proxy.
+
+# ── Model provider APIs and the logins the harness CLIs use ──────────────────
+# Anthropic (Claude Code): the API, OAuth token refresh and the console.
+.anthropic.com
+.claude.ai
+.claude.com
+# OpenAI (Codex): the API and ChatGPT sign-in.
+.openai.com
+.chatgpt.com
+# Google (Gemini CLI, Antigravity): only the endpoints they call, never all of
+# googleapis.com (it hosts arbitrary storage buckets).
+generativelanguage.googleapis.com
+cloudcode-pa.googleapis.com
+oauth2.googleapis.com
+www.googleapis.com
+accounts.google.com
+# OpenCode.
+opencode.ai
+models.dev
+
+# ── GitHub (clones, pushes, API, release assets) ─────────────────────────────
+github.com
+api.github.com
+codeload.github.com
+# Named, not `.githubusercontent.com`: that wildcard also covers gist.githubusercontent.com
+# and other user-content hosts. These three serve repository files and release assets.
+raw.githubusercontent.com
+objects.githubusercontent.com
+release-assets.githubusercontent.com
+cli.github.com
+
+# ── Package registries ───────────────────────────────────────────────────────
+# npm
+registry.npmjs.org
+# Python
+pypi.org
+files.pythonhosted.org
+astral.sh
+# Rust
+crates.io
+index.crates.io
+static.crates.io
+static.rust-lang.org
+sh.rustup.rs
+# Go
+proxy.golang.org
+sum.golang.org
+# Java / Maven / Gradle
+repo.maven.apache.org
+repo1.maven.org
+plugins.gradle.org
+services.gradle.org
+# .NET
+api.nuget.org

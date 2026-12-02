@@ -1,0 +1,43 @@
+# Callback-only gateway for restricted agent containers (docs/egress-policy.md).
+#
+# Agents on the internal egress network must reach the API for the MCP callbacks
+# (permission, question, progress, secret, memory, tasks, jobs, ledger, ... under
+# /api/sessions/{id}/callbacks/) and for nothing else. The API itself is NOT on that
+# network: this stock caddy:2 container is, and it forwards only that route prefix to
+# api:8080. It matters because anything else on the API (the maintenance routes the public
+# Caddyfile hides, the per-user routes, the X-Forwarded-For the throttle trusts) must stay
+# out of an agent's reach.
+#
+#  - Only /api/sessions/<id>/callbacks/<more> is forwarded. The session id and the rest are
+#    restricted to letters, digits, `_`, `-` and `/`, so no `.`, `%` or other character can
+#    turn the path into something else on the API.
+#  - The human-facing .../answer and .../pending routes (they use the normal user auth, not
+#    the per-session callback token) are refused here too.
+#  - Whatever X-Forwarded-For the agent sent is dropped and replaced by the connecting
+#    address, so the API's per-source throttle sees the real container address and an
+#    agent cannot rotate it.
+#  - Everything else is a 404.
+{
+	admin off
+	auto_https off
+}
+
+:8080 {
+	@human path_regexp human ^/api/sessions/[A-Za-z0-9_-]+/callbacks(/[A-Za-z0-9_-]+)*/(answer|pending)$
+	handle @human {
+		respond "Not Found" 404
+	}
+
+	@callbacks path_regexp callbacks ^/api/sessions/[A-Za-z0-9_-]+/callbacks/[A-Za-z0-9_/-]+$
+	handle @callbacks {
+		reverse_proxy api:8080 {
+			header_up X-Forwarded-For {http.request.remote.host}
+			header_up -X-Real-IP
+			header_up -Forwarded
+		}
+	}
+
+	handle {
+		respond "Not Found" 404
+	}
+}

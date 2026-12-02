@@ -84,7 +84,7 @@ export function Profiles() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [harness, setHarness] = useState('');
-  const [networkPolicy, setNetworkPolicy] = useState('full');
+  const [networkPolicy, setNetworkPolicy] = useState('restricted');
   const [credentialMode, setCredentialMode] = useState('all');
   const [grants, setGrants] = useState<string[]>([]);
   const [skillGrants, setSkillGrants] = useState<string[]>([]);
@@ -143,7 +143,7 @@ export function Profiles() {
     setEditingId(null);
     setName('');
     setHarness('');
-    setNetworkPolicy('full');
+    setNetworkPolicy('restricted');
     setCredentialMode('all');
     setGrants([]);
     setSkillGrants([]);
@@ -272,7 +272,8 @@ export function Profiles() {
         A profile is a per-container policy: the harness it runs, the network access it gets, the
         credentials it can see (least privilege), and which callback tools the container may use.
         Attach a profile to a session on its detail page — a session with no profile injects all
-        credentials and gets full network (the legacy default).
+        credentials and gets the deployment's default network policy (restricted, an allowlisting proxy,
+        unless the operator changed it). Unrestricted network is an explicit per-profile choice.
       </p>
 
       <div style={formStyle}>
@@ -304,9 +305,9 @@ export function Profiles() {
           <label style={fieldStyle}>
             <span style={labelStyle}>Network</span>
             <select style={selectStyle} value={networkPolicy} onChange={e => setNetworkPolicy(e.target.value)}>
-              <option value="full">Full</option>
+              <option value="restricted">Restricted (allowlisting proxy, default)</option>
               <option value="none">None (isolated)</option>
-              <option value="restricted">Restricted (proxy)</option>
+              <option value="full">Full (unrestricted internet)</option>
             </select>
           </label>
 
@@ -321,8 +322,18 @@ export function Profiles() {
 
         {networkPolicy === 'restricted' && (
           <div style={hintStyle}>
-            Restricted routes egress through <code>CLOUD_AGENTS_EGRESS_PROXY</code> if configured; the
-            allowlisting proxy itself is a deployment concern.
+            Restricted containers can reach only the hosts on the deployment's egress allowlist (model
+            providers, GitHub and the common package registries by default) through the egress
+            proxy; everything else is blocked. The callback gateway is reached directly, not through the
+            allowlist. Allowed hosts can still receive data, so an allowlisted GitHub or model API is not
+            a sealed channel.
+          </div>
+        )}
+
+        {networkPolicy === 'full' && (
+          <div style={hintStyle}>
+            Full gives the container unrestricted internet access: anything it can read it can send
+            anywhere. Prefer restricted and extend the egress allowlist for the hosts you need.
           </div>
         )}
 

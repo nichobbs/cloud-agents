@@ -236,6 +236,21 @@ never cleared early. `CLOUD_AGENTS_TRUSTED_PROXY_HOPS` (default 1) says which
 `X-Forwarded-For` entry from the right is the client. Stock Caddy has no
 `rate_limit`, so the limit lives in the app.
 
+**Agent egress is default-deny** (`docs/egress-policy.md`): a session with no profile (or
+an empty profile policy) gets `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `restricted` unless
+set, and an unrecognised value fails closed to `restricted`, an unknown profile policy to
+`none`, never `full` (`CloudAgents.NetworkPolicy.effectivePolicyWith`). `full` is an
+explicit per-profile opt-in. The compose files ship a squid `egress-proxy`
+(`deploy/egress/`, allowlist in `allowed-domains.txt`, per-destination access log on
+stdout; IP-literal destinations are refused because a raw IP would match `dstdomain`
+through reverse DNS), a callback-only `callback-gateway` (the only agent-network route to
+the API; it forwards `/api/sessions/{id}/callbacks/...` and 404s the rest) and an
+internal network pinned to the name the API passes to Docker; profiles that already
+store `full` stay `full` (`docs/egress-policy.md` has the query to list them);
+`scripts/check-egress.sh`
+is the live check (needs Docker; CI job `egress-proxy`). Sessions that used to reach
+arbitrary hosts are now restricted unless their profile says `full`.
+
 **Security events** (`docs/security-events.md`) are an append-only audit trail:
 `security_events` (migration `0007`) records successful and failed authentication
 for every mechanism, import-token, credential, secret, organisation and

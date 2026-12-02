@@ -47,12 +47,17 @@ Set your domain in `Caddyfile` (replace `agent.example.com`) before starting.
 > `CLOUD_AGENTS_WHITELIST` set): an empty whitelist on either path means open
 > access to any authenticated GitHub user, not "no one".
 
-> **Optional — `restricted` network policy:** to use profiles with the
-> `restricted` network policy, first create the internal egress network named
-> by `CLOUD_AGENTS_RESTRICTED_NETWORK` in `.env`, e.g.
-> `docker network create --internal egress-net`. If it isn't created, a
-> `restricted` profile fails closed to full isolation (no network) rather than
-> silently opening the network. See `docs/phase5-deployment.md` for details.
+> **Default-deny egress (`restricted` network policy):** the compose stack ships an
+> allowlisting proxy (`egress-proxy`, squid) and an internal network
+> (`cloud-agents-egress`), and sessions with no profile are `restricted` by
+> default: they reach only the hosts in `deploy/egress/allowed-domains.txt`, through
+> the proxy. Nothing to create by hand (do not `docker network create` the egress
+> network yourself). Extend the allowlist and reload with
+> `docker compose exec egress-proxy squid -k reconfigure`; see every allowed and
+> refused destination with `docker compose logs egress-proxy`; check the whole path
+> on the host with `scripts/check-egress.sh --live`. A profile with the `full`
+> policy keeps unrestricted internet. See `docs/egress-policy.md` (including upgrade
+> notes: sessions that used to reach arbitrary hosts now do not). See `docs/phase5-deployment.md` for details.
 
 > **Optional — corporate-proxy CA propagation into runner containers (#648):**
 > set `NODE_EXTRA_CA_CERTS` and/or `NODE_TLS_REJECT_UNAUTHORIZED` in `.env` to

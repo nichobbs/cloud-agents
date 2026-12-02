@@ -30,6 +30,7 @@ import CloudAgents.Pg
 import CloudAgents.PgStore
 import CloudAgents.Repository
 import CloudAgents.Db
+import CloudAgents.NetworkPolicy
 import CloudAgents.ToolPolicy
 
 alias PgUnit = CloudAgents.PgStore.PgUnit
@@ -158,17 +159,19 @@ func getProfileIn(
   return Ok(value = Some(value = p))
 }
 
-/// The network policy a profile pins: "full" for no profile, "none" (fail
-/// closed) for a profile id that no longer resolves.
+/// The network policy a profile pins: the deployment default
+/// (`CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `restricted` unless set) for no profile
+/// or an empty policy, "none" (fail closed) for a profile id that no longer
+/// resolves. `full` is only ever an explicit profile value.
 pub func profileNetworkPolicy(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
 ): Result[String, CloudAgents.Db.DbError] {
   if profileId.length == 0 {
-    return Ok(value = "full")
+    return Ok(value = CloudAgents.NetworkPolicy.defaultNetworkPolicy())
   }
   match getProfile(profileId, sc)? {
     case None -> return Ok(value = "none")
-    case Some(p) -> return Ok(value = if p.networkPolicy.length == 0 then "full" else p.networkPolicy)
+    case Some(p) -> return Ok(value = CloudAgents.NetworkPolicy.effectivePolicy(p.networkPolicy))
   }
 }
 
