@@ -988,6 +988,19 @@ test "an open stream ends when the session is revoked, expired, the user is off 
   assertFalse(CloudAgents.WebSessionHandlers.streamStillAdmitted(true, h, u), "revoked: the stream ends")
 }
 
+func storedBlob(h: in String): String {
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  val params: slice[String] = [h]
+  val rows = match conn.query(LyricDb.sql("SELECT github_token_encrypted AS enc FROM web_sessions WHERE token_hash = @p0"), params) {
+    case Ok(r) -> r
+    case Err(e) -> panic(e.message)
+  }
+  return LyricDb.dbGetString(rows[0], "enc")
+}
+
 test "a revoked session stays revoked after a late token refresh" {
   if not live() {
     return
@@ -999,18 +1012,25 @@ test "a revoked session stays revoked after a late token refresh" {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
+  val before = storedBlob(h)
   match CloudAgents.PgStore.WebSessions.replaceGitHubToken(h, "gho_LATE_REFRESH_" + uid()) {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
-  match CloudAgents.PgStore.WebSessions.githubToken(h) {
-    case Ok(Some(t)) -> assertEqual(t, s.githubToken, "the stored token was not replaced on a revoked session")
-    case _ -> assertTrue(true, "or it is not readable at all")
-  }
+  assertEqual(storedBlob(h), before, "the stored token blob of a revoked session is not replaced")
   match CloudAgents.PgStore.WebSessions.lookup(h) {
     case Ok(Some(row)) -> assertTrue(row.revoked, "still revoked")
     case _ -> assertTrue(false, "the row remains")
   }
+  // A live session's refresh does replace it.
+  val s2 = signIn(u, src())
+  val h2 = hashId(s2.id)
+  val before2 = storedBlob(h2)
+  match CloudAgents.PgStore.WebSessions.replaceGitHubToken(h2, "gho_FRESH_" + uid()) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertFalse(storedBlob(h2) == before2, "a live session's token is replaced")
 }
 
 test "a user holds at most the newest N live sessions; the oldest are revoked with reason session_cap" {
