@@ -42,13 +42,22 @@ add:
   project name, and the API passes the name to the Docker API verbatim when it
   creates a runner;
 - `egress-proxy`, a **squid** forward proxy on that network and on an outbound
-  network, from the stock `ubuntu/squid` image (tag pinned in the compose files and
-  `scripts/check-egress.sh`; bump it deliberately). Squid was chosen because it needs
-  no custom build, allowlists CONNECT by destination domain, and has a configurable
-  access log. Its config is `deploy/egress/squid.conf`;
-- the `api` service joins `agent_egress` too, so runners reach the callback API
-  directly at `http://api:8080` (`CLOUD_AGENTS_CALLBACK_API_URL`), listed in the
-  container's `NO_PROXY`; it is **not** on the allowlist;
+  network, from the stock `ubuntu/squid` image. The tag has one default,
+  `CLOUD_AGENTS_EGRESS_PROXY_IMAGE`, in both compose files (`scripts/check-compose-paths.sh`
+  keeps them equal and `scripts/check-egress.sh` reads it); bump it deliberately.
+  Squid needs no custom build, allowlists CONNECT by destination domain, and has a
+  configurable access log. Its config is `deploy/egress/squid.conf`;
+- `callback-gateway`, a stock `caddy:2` with the checked-in
+  `deploy/egress/callback-gateway.Caddyfile`, on `agent_egress` **and** the default
+  network. It is the only way runners reach the API
+  (`CLOUD_AGENTS_CALLBACK_API_URL=http://callback-gateway:8080`, in the container's
+  `NO_PROXY`). It forwards only `/api/sessions/{id}/callbacks/...` (not the human
+  `.../answer` and `.../pending` routes), answers 404 to everything else, and sets
+  `X-Forwarded-For` from the connecting address, replacing whatever the agent sent.
+  The API itself is **not** on the agent network: an agent cannot reach
+  `/api/maintenance/*` (which the public Caddyfiles hide), postgres or any other
+  service. Needs Caddy 2.6 or later for the gateway; `deploy/Caddyfile.coolify` uses
+  `trusted_proxies` and `{client_ip}` and so needs Caddy 2.7 or later;
 - API environment defaults: `CLOUD_AGENTS_RESTRICTED_NETWORK`,
   `CLOUD_AGENTS_EGRESS_PROXY=http://egress-proxy:3128`,
   `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=restricted`, `CLOUD_AGENTS_EGRESS_NO_PROXY`.
@@ -64,13 +73,29 @@ later; older Node versions ignore it, in which case a CLI that does not read
 `HTTPS_PROXY` itself cannot reach the internet and will show up as a connection
 failure, not a leak).
 
+Which harnesses honour the proxy variables (from the images, not exercised end to end
+here): Claude Code and Codex are native binaries that read `HTTPS_PROXY`. The Gemini,
+OpenCode and Antigravity images are `node:22-slim`, a floating tag that currently
+carries Node newer than 22.21, so `NODE_USE_ENV_PROXY=1` works; a stale cached image
+older than that would fail to connect (visible, not a leak). The base image's Debian
+`nodejs` is only used for `npm`/`npx`, which read the proxy variables themselves. `git`
+over HTTPS, `curl`, `pip`, `cargo` and `go` honour them. **`git` over SSH (port 22) is
+blocked** (the proxy only tunnels 443); use HTTPS remotes. The images do not use
+`apt` at runtime, so Debian mirrors are not on the allowlist; a profile that installs
+OS packages needs `full` or an allowlist addition. If
+`CLOUD_AGENTS_CALLBACK_API_URL` is unset for a restricted session the API logs a
+warning when the container is created (the default `host.docker.internal` is not
+reachable from the agent network).
+
 ## The allowlist
 
 `deploy/egress/allowed-domains.txt`, one squid `dstdomain` entry per line
 (`host.example` matches that host; `.example.com` matches the domain and its
 subdomains; do not list a host both ways). It ships with the model provider APIs the
 harnesses use (Anthropic, OpenAI, specific Google endpoints, OpenCode), GitHub
-(`github.com`, `api.github.com`, `codeload.github.com`, `.githubusercontent.com`),
+(`github.com`, `api.github.com`, `codeload.github.com`, and the named content hosts
+`raw.`, `objects.` and `release-assets.githubusercontent.com`, not the
+`.githubusercontent.com` wildcard, which also covers gists and other user content),
 and the package registries the `docker/` images and tool installs use (npm, PyPI,
 crates.io and rustup, the Go proxy, Maven Central and Gradle, NuGet, `astral.sh`).
 
@@ -78,28 +103,59 @@ To add a host (a private registry, an MCP server): edit the file and run
 `docker compose exec egress-proxy squid -k reconfigure`. No rebuild. The file is
 mounted read-only, so the change survives restarts.
 
-Residual risk: every allowed host is a place data can be sent as well as fetched. A
-compromised agent can push to a GitHub repository it can write to, or publish a
-package, through the allowlist. The allowlist removes the open internet; it does not
-make an allowed service safe. Google's `googleapis.com` is listed per endpoint, not
-as a wildcard, because it hosts arbitrary storage buckets. The proxy also refuses
-destinations that resolve to private, loopback or link-local addresses (so an
-allowed name cannot be pointed at the cloud metadata service), refuses ports other
-than 80 and 443, and does not decrypt TLS (CONNECT tunnels only), so no CA is
-installed in the containers.
+### Residual exfiltration channels
+
+The allowlist removes the open internet; it does not make an allowed service safe.
+Data can still leave through:
+
+- **GitHub.** An agent holding a GitHub token can push to any repository that token
+  can write to, including one the attacker owns, or create a gist, issue or release.
+  `github.com` and `api.github.com` are allowed because clones and pushes need them.
+- **The `*.githubusercontent.com` family** is narrowed to three named hosts, but those
+  still serve user-uploaded content.
+- **Model provider APIs.** A call to an allowed model API carries its payload to the
+  provider, and an attacker's own API key in the request turns it into a data sink.
+- **Package registries**, if a token for one is in the container: a publish is an
+  upload. Without a token, registries are read-only.
+- **CDN fronting.** The proxy matches the name in the CONNECT request, not the TLS SNI
+  or the origin. A name on the allowlist that is served by a shared CDN can be
+  asked to forward to a different origin by a client that controls the Host header
+  inside the tunnel, and the proxy cannot see inside it.
+- **Timing and volume** over any allowed connection.
+
+Mitigations that do work: keep tokens out of restricted profiles (profiles grant
+credentials by name), prefer scoped, short-lived tokens, and review the proxy log. A
+deployment that needs more must break TLS (a proxy CA in the images), which this
+change deliberately does not do.
+
+Squid's own rules (`deploy/egress/squid.conf`, in order): refuse ports other than 80
+and 443 and CONNECT to anything but 443, refuse clients outside the private ranges,
+refuse **IP-literal destinations** (a raw IP otherwise matches a `dstdomain` entry
+through reverse DNS, so an attacker-controlled PTR record would pass), refuse
+anything off the allowlist, refuse destinations in private, loopback, link-local,
+CGNAT, benchmarking, multicast and reserved ranges (IPv4 and IPv6), and allow the
+rest. Google's `googleapis.com` is listed per endpoint, not as a wildcard, because it
+hosts arbitrary storage buckets. TLS is not decrypted (CONNECT tunnels only), so no CA
+is installed in the containers. Each client address is limited to 128 concurrent
+connections. DNS from the agent network resolves only compose-internal names; the
+check asserts a random external name does not resolve.
 
 ## Egress log
 
-The proxy writes one line per request, allowed or refused, to
-`/var/log/squid/egress.log` inside its container, and the compose entrypoint tails it
-to the container log, so `docker compose logs egress-proxy` is the stream to ship:
+The proxy writes one line per request, allowed or refused, to its stdout (the compose
+entrypoint hands `/dev/stdout` to the unprivileged squid user), so
+`docker compose logs egress-proxy` is the stream to ship. Docker's `json-file` driver
+is capped at 5 files of 10 MB:
 
 ```
 ts=2026-12-03T10:15:02Z decision=allow src=172.20.0.5 method=CONNECT host=api.github.com port=443 status=200 result=TCP_TUNNEL bytes=4812
 ts=2026-12-03T10:15:09Z decision=deny src=172.20.0.5 method=CONNECT host=example.com port=443 status=403 result=TCP_DENIED bytes=0
 ```
 
-`decision` is `deny` exactly when squid answered 403; `src` is the container's address
+`decision` is `deny` exactly when an access rule refused the request (squid's
+`ERR_ACCESS_DENIED`); a plain-HTTP origin that answers 403 is `allow` with that
+status, and a malformed request (status 400 and similar, never matched to an
+allowlist entry) is `invalid`. `src` is the container's address
 on the agent network. HTTPS destinations are the CONNECT target (the host and port,
 not the URL or the contents).
 
@@ -118,6 +174,19 @@ exercise), so mapping is operational today.
   They are now restricted. A profile whose policy is `full` is unchanged. To keep the
   old behaviour for everything, set `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=full`
   explicitly; to move specific work back, give those profiles `full`.
+- **Existing profiles keep their stored policy.** The profile form used to default to
+  `full`, so profiles created through it **stored `full` and stay `full`**; only
+  sessions with no profile (or an empty policy) become restricted. List the profiles
+  that still have unrestricted internet, as a role that bypasses row-level security
+  (the profiles table is tenant-scoped):
+
+  ```sql
+  SELECT tenant_id, user_id, id, name, harness, updated_at
+    FROM public.profiles WHERE network_policy = 'full' ORDER BY tenant_id, name;
+  ```
+
+  and change the ones that do not need it with the profile editor (or
+  `UPDATE public.profiles SET network_policy = 'restricted' WHERE id = '...'`).
 - **First-run gaps.** The shipped allowlist is a starting point. A session that needs a
   host not on it fails with a proxy 403 (visible in `docker compose logs egress-proxy`
   as a `decision=deny` line naming the host); add the host to
@@ -126,10 +195,15 @@ exercise), so mapping is operational today.
   --internal egress-net` and set `CLOUD_AGENTS_RESTRICTED_NETWORK=egress-net`, Compose
   now creates a network of that name itself. Remove the manual network (or unset the
   variable to use the default name) before `docker compose up`.
-- **Callbacks.** `CLOUD_AGENTS_CALLBACK_API_URL` defaults to `http://api:8080` in the
-  compose files, which resolves on the agent network. A profile using `full` lands on
-  the default bridge, where that name does not resolve: set a URL reachable from the
-  bridge if `full` sessions need the MCP callbacks.
+- **Callbacks.** `CLOUD_AGENTS_CALLBACK_API_URL` defaults to
+  `http://callback-gateway:8080` in the compose files, which resolves on the agent
+  network. A profile using `full` lands on the default bridge, where that name does
+  not resolve: set a URL reachable from the bridge if `full` sessions need the MCP
+  callbacks. Runners no longer reach the API directly (`http://api:8080` is not on
+  their network).
+- **Proxy image and healthcheck.** The proxy's healthcheck is `squid -k check`; a
+  proxy that is up but not ready is unhealthy. Override the image with
+  `CLOUD_AGENTS_EGRESS_PROXY_IMAGE` only to a build with the same layout.
 - **Not on the compose stack.** A deployment that does not use these compose files and
   sets neither `CLOUD_AGENTS_RESTRICTED_NETWORK` nor a default policy now gets
   `restricted` failing closed to **no network** for profile-less sessions (their clone
@@ -139,8 +213,12 @@ exercise), so mapping is operational today.
 
 `scripts/check-egress.sh` (needs a Docker daemon; internet access for the allowed-host
 assertion) runs a client on a network configured like a restricted agent's and asserts
-that an allowlisted host passes through the proxy, an arbitrary host is refused by the
-proxy, neither an arbitrary host nor a bare IP is reachable without the proxy, an
-internal peer is reachable directly, and the access log has the allow and the deny.
+that an allowlisted host passes through the proxy; an arbitrary host, a bare IP and a
+non-443 port on an allowed host are refused with 403; none of them, and no external DNS
+name, is reachable without the proxy (each against a positive control, and a docker
+failure is reported as a harness error, not as "blocked"); the callback gateway
+forwards a callback route and answers 404 for everything else, with the API itself
+unreachable; and the proxy log has the allow and the deny lines.
+It fails if the proxy never becomes ready.
 `scripts/check-egress.sh --live` runs the same client against a running compose stack.
 CI runs the standalone form (`egress-proxy` job in `docker-build-ci.yml`).
