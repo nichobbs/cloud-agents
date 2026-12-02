@@ -68,6 +68,8 @@ on:
       - 'deploy/maintenance.Dockerfile'
       - 'deploy/maintenance.sh'
       - 'scripts/test-deploy-images.sh'
+      - 'deploy/egress/**'
+      - 'scripts/check-egress.sh'
 
 concurrency:
   group: docker-build-ci-${{ github.ref }}
@@ -243,3 +245,20 @@ jobs:
 
       - name: Build and smoke-test the postgres and maintenance images
         run: ./scripts/test-deploy-images.sh
+
+  # Default-deny egress (docs/egress-policy.md, #360): boots the allowlisting proxy
+  # from deploy/egress/ on a throwaway INTERNAL Docker network and asserts, from a
+  # client on that network, that an allowlisted host passes through the proxy, an
+  # arbitrary host is refused (403), neither an arbitrary host nor a bare IP is
+  # reachable without the proxy, an internal peer is reachable directly, and the
+  # proxy's access log recorded an allow and a deny. Needs outbound internet from the
+  # runner for the allowed-host assertion (GitHub-hosted runners have it).
+  egress-proxy:
+    name: Egress proxy (default-deny live check)
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check the restricted network blocks everything except the allowlist
+        run: ./scripts/check-egress.sh

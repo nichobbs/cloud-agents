@@ -71,8 +71,18 @@ services:
       - LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_WHITELIST=${LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_WHITELIST:-}
       # See docker-compose.yml for what these three control (runner container
       # network policy / DNS) — same meaning here.
-      - CLOUD_AGENTS_RESTRICTED_NETWORK=${CLOUD_AGENTS_RESTRICTED_NETWORK:-}
-      - CLOUD_AGENTS_EGRESS_PROXY=${CLOUD_AGENTS_EGRESS_PROXY:-}
+      - CLOUD_AGENTS_RESTRICTED_NETWORK=${CLOUD_AGENTS_RESTRICTED_NETWORK:-cloud-agents-egress}
+      - CLOUD_AGENTS_EGRESS_PROXY=${CLOUD_AGENTS_EGRESS_PROXY:-http://egress-proxy:3128}
+      # Default-deny egress (docs/egress-policy.md): a session with no profile (or an
+      # empty profile policy) gets this policy. restricted = the internal network above
+      # with the allowlisting proxy as its only way out; "full" must be chosen per
+      # profile. An unrecognised value fails closed to restricted.
+      - CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=${CLOUD_AGENTS_DEFAULT_NETWORK_POLICY:-restricted}
+      # Extra hosts restricted containers reach directly instead of through the proxy.
+      - CLOUD_AGENTS_EGRESS_NO_PROXY=${CLOUD_AGENTS_EGRESS_NO_PROXY:-}
+      # Where the runner containers (on the internal network) reach this API for the
+      # MCP callbacks: the service name resolves because api also joins that network.
+      - CLOUD_AGENTS_CALLBACK_API_URL=${CLOUD_AGENTS_CALLBACK_API_URL:-http://api:8080}
       - CLOUD_AGENTS_RUNNER_DNS=${CLOUD_AGENTS_RUNNER_DNS:-}
       # Corporate-proxy TLS interception (#648): docker_manager.l's
       # createRunnerContainer reads these from the api PROCESS's own
@@ -136,6 +146,9 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - user_data:/user-home
       - /var/lib/cloud-agents:/var/lib/cloud-agents
+    networks:
+      - default
+      - agent_egress
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -325,6 +338,45 @@ services:
       - api
       - frontend
     restart: unless-stopped
+
+  # Allowlisting egress proxy for agent containers (docs/egress-policy.md, #360). It
+  # is the only member of the internal agent network that also reaches the
+  # internet. The allowlist is a checked-in file operators extend without a rebuild;
+  # `docker compose exec egress-proxy squid -k reconfigure` reloads it. Squid is
+  # used because it is a stock image (no custom build), supports CONNECT
+  # allowlisting by domain, and writes the per-request access log required for
+  # egress recording. The image tag is pinned: bump it deliberately.
+  egress-proxy:
+    image: ubuntu/squid:6.6-24.04_beta
+    entrypoint:
+      - sh
+      - -c
+      - touch /var/log/squid/egress.log && chown proxy:proxy /var/log/squid/egress.log && { tail -F /var/log/squid/egress.log & } && exec squid -N -f /etc/squid/squid.conf
+    volumes:
+      - ./deploy/egress/squid.conf:/etc/squid/squid.conf:ro
+      - ./deploy/egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
+    networks:
+      - agent_egress
+      - egress_out
+    healthcheck:
+      test: ["CMD-SHELL", "squid -k check -f /etc/squid/squid.conf"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+
+networks:
+  # INTERNAL: no route to the internet. Agent containers with the restricted
+  # policy join it (the API names it in CLOUD_AGENTS_RESTRICTED_NETWORK); the proxy
+  # and the API are the only other members. The name is pinned because Docker
+  # Compose otherwise prefixes it with the project name, and the API must pass the
+  # REAL name to the Docker API when it creates a container. Override both
+  # together with CLOUD_AGENTS_RESTRICTED_NETWORK.
+  agent_egress:
+    name: ${CLOUD_AGENTS_RESTRICTED_NETWORK:-cloud-agents-egress}
+    internal: true
+  # The proxy's way out.
+  egress_out: {}
 
 volumes:
   user_data:
