@@ -30,6 +30,8 @@ pub enum AuthError {
   case InvalidToken
   case AuthNotConfigured
   case NotWhitelisted
+  // A source over its failed-attempt budget (CloudAgents.Throttle): answered 429.
+  case Throttled
 }
 
 pub func authErrorMessage(e: in AuthError): String {
@@ -38,6 +40,7 @@ pub func authErrorMessage(e: in AuthError): String {
     case InvalidToken -> "invalid or expired token"
     case AuthNotConfigured -> "authentication is not configured; access is disabled"
     case NotWhitelisted -> "user is not on the access whitelist"
+    case Throttled -> "too many failed authentication attempts from this address; retry later"
   }
 }
 
@@ -309,6 +312,17 @@ pub func setRequestMeta(source: in String, userAgent: in String): Unit {
   threadSetData(getNamedDataSlot("cloud-agents-request-source"), source)
   threadSetData(getNamedDataSlot("cloud-agents-request-user-agent"), userAgent)
   threadSetData(getNamedDataSlot("cloud-agents-request-mechanism"), "")
+  threadSetData(getNamedDataSlot("cloud-agents-retry-after"), "")
+}
+
+/// Stamp how many seconds a throttled (429) answer should say to wait.
+pub func setRetryAfterSeconds(seconds: in Int): Unit {
+  threadSetData(getNamedDataSlot("cloud-agents-retry-after"), toString(seconds))
+}
+
+/// The seconds stamped by `setRetryAfterSeconds` for this request, "" when none.
+pub func currentRetryAfterText(): String {
+  return slotText("cloud-agents-retry-after")
 }
 
 func slotText(name: in String): String {

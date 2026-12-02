@@ -21,6 +21,7 @@ import CloudAgents.KeyCache
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.SecurityEvents
 import CloudAgents.Scope
+import CloudAgents.SourceThrottle
 import CloudAgents.Streaming
 import CloudAgents.Db
 
@@ -64,6 +65,10 @@ pub func newRecentKeys(): RecentKeys {
 }
 
 val dedupeKeys = RecentKeys()
+
+/// One throttled-answer event per source per window: the 429 path must not turn a
+/// hammering source into a row (or a log line) per request.
+val throttleLatch = RecentKeys()
 
 val capLatch = RecentKeys()
 
@@ -226,6 +231,7 @@ pub func reasonOfAuthError(e: in CloudAgents.Auth.AuthError, headerPresent: in B
     case InvalidToken -> CloudAgents.Audit.RsInvalid
     case AuthNotConfigured -> CloudAgents.Audit.RsNotAllowed
     case NotWhitelisted -> CloudAgents.Audit.RsNotAllowed
+    case Throttled -> CloudAgents.Audit.RsThrottled
   }
 }
 
@@ -286,6 +292,30 @@ pub func recordAuthSuccessWith(
     dedupeKeys.forget(key)
   }
   return stored
+}
+
+/// Record that a request was answered 429 because its source is over the failed
+/// attempt budget (`auth_throttled`). Written at most once per source per minute
+/// (the source key, never raw header text, is the de-duplication key); `""` when
+/// suppressed. Never the credential.
+pub func recordAuthThrottled(mechanism: in CloudAgents.Audit.Mechanism, target: in String): String {
+  val key = CloudAgents.SourceThrottle.currentKey()
+  val first = throttleLatch.reserve("throttle:" + key, CloudAgents.KeyCache.nowMillis(), 60000.toLong(), 1024)
+  if first != 1 {
+    return ""
+  }
+  val ev = CloudAgents.Audit.newEvent(
+    "",
+    "",
+    CloudAgents.Audit.ActAuthThrottled,
+    target,
+    CloudAgents.Audit.OutFailure,
+    CloudAgents.Audit.RsThrottled,
+    mechanism,
+    CloudAgents.Auth.currentSource(),
+    CloudAgents.Auth.currentUserAgent()
+  )
+  return recordEvent(ev)
 }
 
 /// Record a failed authentication: the mechanism attempted, a reason class, the

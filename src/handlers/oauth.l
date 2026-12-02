@@ -34,6 +34,7 @@ import CloudAgents.PgStore.Orgs
 import CloudAgents.OrgSync
 import CloudAgents.Scope
 import CloudAgents.SecurityEvents
+import CloudAgents.SourceThrottle
 import CloudAgents.SessionStore
 import CloudAgents.Db
 import extern System.Environment as Env
@@ -694,6 +695,13 @@ pub func authenticateGitHubBearer(token: in String): AuthOutcome {
     // A cache-read failure falls through to live validation — the cache is
     // an optimisation, not an authority.
     case Err(_) -> ()
+  }
+  // Per-source throttle (docs/auth-throttle.md): a source that has used its budget of
+  // failed attempts gets no outbound validation and no negative-cache row, so it can
+  // neither cost round trips nor trip the global backstop below for everyone else.
+  // (A bearer the cache above already knows is unaffected.)
+  if CloudAgents.SourceThrottle.currentlyExceeded() {
+    return CloudAgents.Auth.deniedOutcome(CloudAgents.Auth.Throttled)
   }
   // Flood backstop (#425): the negative cache only blunts REPEATS of the
   // same bad bearer — a flood of distinct garbage tokens would still cost

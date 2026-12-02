@@ -29,6 +29,7 @@ import Std.Core
 pub enum Action {
   case ActAuthSuccess
   case ActAuthFailure
+  case ActAuthThrottled
   case ActOperatorTokenUse
   case ActImportTokenCreate
   case ActImportTokenRevoke
@@ -55,6 +56,7 @@ pub func actionName(a: in Action): String {
   return match a {
     case ActAuthSuccess -> "auth_success"
     case ActAuthFailure -> "auth_failure"
+    case ActAuthThrottled -> "auth_throttled"
     case ActOperatorTokenUse -> "operator_token_use"
     case ActImportTokenCreate -> "import_token_create"
     case ActImportTokenRevoke -> "import_token_revoke"
@@ -82,6 +84,7 @@ pub func allActions(): slice[Action] {
   return [
     ActAuthSuccess,
     ActAuthFailure,
+    ActAuthThrottled,
     ActOperatorTokenUse,
     ActImportTokenCreate,
     ActImportTokenRevoke,
@@ -154,6 +157,8 @@ pub enum Reason {
   case RsMalformed
   case RsInvalid
   case RsNotAllowed
+  // Refused because the source is over its failed-attempt budget.
+  case RsThrottled
 }
 
 pub func reasonName(r: in Reason): String {
@@ -163,6 +168,7 @@ pub func reasonName(r: in Reason): String {
     case RsMalformed -> "malformed"
     case RsInvalid -> "invalid"
     case RsNotAllowed -> "not_allowed"
+    case RsThrottled -> "throttled"
   }
 }
 

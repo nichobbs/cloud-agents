@@ -225,6 +225,16 @@ set the flag. The startup log states the mode (`CloudAgents.OAuth.signupBanner`)
 see `docs/credentials.md`. Test fixtures that sign in an arbitrary GitHub identity
 set the flag explicitly.
 
+**Failed authentication is throttled per source** (`docs/auth-throttle.md`):
+`CloudAgents.Throttle` (pure) and `CloudAgents.SourceThrottle` (bounded table) charge
+each failure to the unverified `X-Forwarded-For` source, answer 429 with
+`Retry-After` once a source passes `CLOUD_AGENTS_AUTH_FAIL_PER_SOURCE_PER_MINUTE`
+(default 10; exactly `0` disables), and record `auth_throttled`. An unidentifiable
+source has no bucket (only the global backstop applies); the table is bounded and
+never cleared early. `CLOUD_AGENTS_TRUSTED_PROXY_HOPS` (default 1) says which
+`X-Forwarded-For` entry from the right is the client. Stock Caddy has no
+`rate_limit`, so the limit lives in the app.
+
 **Security events** (`docs/security-events.md`) are an append-only audit trail:
 `security_events` (migration `0007`) records successful and failed authentication
 for every mechanism, import-token, credential, secret, organisation and

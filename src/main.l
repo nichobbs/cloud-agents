@@ -27,6 +27,7 @@ import CloudAgents.Orgs
 import CloudAgents.OrgSync
 import CloudAgents.Audit
 import CloudAgents.SecurityEvents
+import CloudAgents.SourceThrottle
 import CloudAgents.Scope
 import CloudAgents.Profiles
 import CloudAgents.Prompts
@@ -92,10 +93,41 @@ impl Web.Middleware for AuthMiddleware {
     val authHeader = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
     val orgHeader = match Web.header(req, CloudAgents.Auth.orgHeaderName()) { case Some(h) -> h; case None -> "" }
     return match admitRequest(req.method, req.path, authHeader, orgHeader, forwardedFor, userAgent) {
-      case Some(e) -> Web.errorResponse(e)
+      case Some(e) -> refusalResponse(e)
       case None -> next.handle(req)
     }
   }
+}
+
+/// The response for a refused request. A 429 from the per-source throttle carries
+/// `Retry-After` (seconds, stamped on the request thread by the throttle).
+pub func refusalResponse(e: in Web.ApiError): Web.Response {
+  val resp = Web.errorResponse(e)
+  if e.status == 429 {
+    val wait = CloudAgents.Auth.currentRetryAfterText()
+    return Web.withResponseHeader(resp, "Retry-After", if wait.length > 0 { wait } else { "60" })
+  }
+  return resp
+}
+
+/// The refusal for a failed authentication from `mechanism`: counted against the
+/// request's source and answered 401 with `unauthorizedMessage`, or, once that
+/// source has used its failed-attempt budget, answered 429 (and recorded once per
+/// minute as `auth_throttled`). The failure event itself is recorded only on the 401 path,
+/// so a hammering source writes one row a minute, not one per request.
+func failedAuthRefusal(
+  mechanism: in CloudAgents.Audit.Mechanism,
+  reason: in CloudAgents.Audit.Reason,
+  actor: in String,
+  path: in String,
+  unauthorizedMessage: in String
+): Option[Web.ApiError] {
+  if CloudAgents.SourceThrottle.onAuthFailure() > 0 {
+    CloudAgents.SecurityEvents.recordAuthThrottled(mechanism, path)
+    return Some(value = Web.tooManyRequests(CloudAgents.Auth.authErrorMessage(CloudAgents.Auth.Throttled)))
+  }
+  CloudAgents.SecurityEvents.recordAuthFailure(mechanism, reason, actor, "", path)
+  return Some(value = Web.unauthorized(unauthorizedMessage))
 }
 
 /// The auth middleware's decision for one request, over plain values so it can be
@@ -161,14 +193,13 @@ pub func admitRequest(
         return None
       }
       case Denied(e) -> {
-        CloudAgents.SecurityEvents.recordAuthFailure(
+        return failedAuthRefusal(
           CloudAgents.Audit.MechMaintenanceToken,
           CloudAgents.SecurityEvents.reasonOfAuthError(e, authHeader.length > 0),
           "",
-          "",
-          path
+          path,
+          CloudAgents.Auth.authErrorMessage(e)
         )
-        return Some(value = Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
       }
     }
   }
@@ -193,10 +224,9 @@ pub func admitRequest(
         return None
       }
       case Ok(None) -> {
-        CloudAgents.SecurityEvents.recordAuthFailure(
-          CloudAgents.Audit.MechImportToken, CloudAgents.Audit.RsInvalid, "", "", path
+        return failedAuthRefusal(
+          CloudAgents.Audit.MechImportToken, CloudAgents.Audit.RsInvalid, "", path, "unknown or revoked import token"
         )
-        return Some(value = Web.unauthorized("unknown or revoked import token"))
       }
       case Err(e) -> {
         println("ERROR: could not resolve an import token: " + CloudAgents.Db.dbErrorMessage(e))
@@ -259,14 +289,13 @@ pub func admitRequest(
       return None
     }
     case Denied(e) -> {
-      CloudAgents.SecurityEvents.recordAuthFailure(
+      return failedAuthRefusal(
         CloudAgents.Audit.attemptedMechanism(false, bearer, CloudAgents.PgStore.Imports.importTokenPrefix, oauthOn),
         CloudAgents.SecurityEvents.reasonOfAuthError(e, authHeader.length > 0),
         "",
-        "",
-        path
+        path,
+        CloudAgents.Auth.authErrorMessage(e)
       )
-      return Some(value = Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
     }
   }
 }
