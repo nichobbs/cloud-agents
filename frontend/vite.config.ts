@@ -8,7 +8,11 @@ export default defineConfig({
   plugins: [react(), VitePWA(pwaOptions)],
   server: {
     proxy: {
-      '/api': 'http://localhost:8080',
+      // changeOrigin is false on purpose: the API compares the browser's Origin with the
+      // request's Host for cookie sessions (docs/browser-sessions.md), and Vite's
+      // string shorthand would rewrite Host to the API's address, so every unsafe
+      // request would be refused as cross-site. The deployed Caddy keeps the Host header.
+      '/api': { target: 'http://localhost:8080', changeOrigin: false },
     },
   },
   test: {

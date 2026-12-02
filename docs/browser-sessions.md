@@ -285,6 +285,16 @@ can fall back to calling GitHub directly if the server has no vault token). That
 user's own deliberate action with a token of their choosing, not the sign-in token, and
 it is called out under "What this does not cover".
 
+## Local development
+
+`vite` proxies `/api` to the API on port 8080. The proxy must keep the browser's `Host`
+header (`changeOrigin: false`, set in `frontend/vite.config.ts`): Vite's string shorthand
+rewrites it to the API's address, and then every unsafe request fails the Origin check
+as cross-site (found by running the real app against the real server). Behind another
+proxy that rewrites `Host`, list the browser's origin in `CLOUD_AGENTS_ALLOWED_ORIGINS`.
+With plain HTTP set `CLOUD_AGENTS_COOKIE_SECURE=0` (the cookie is then `cloud_agents_session`,
+not `__Host-`).
+
 ## What this does NOT cover
 
 - **XSS in the app.** HttpOnly stops the session being *carried away*, but script in
