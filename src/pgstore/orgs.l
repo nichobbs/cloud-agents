@@ -196,6 +196,22 @@ func activeRole(u: in CloudAgents.PgStore.PgUnit, tenantId: in String, userId: i
   return Ok(value = col(rows[0], "role"))
 }
 
+/// The caller's active role in `tenantId` (`owner`, `admin` or `member`), or ""
+/// when they are not an active member. Used by the security-event read to let
+/// only an owner or admin see an organisation's events.
+pub func activeRoleOf(userId: in String, tenantId: in String): Result[String, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT role FROM memberships WHERE tenant_id = @p0 AND user_id = @p1 AND NOT suspended", [tenantId, userId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = "")
+  }
+  return Ok(value = col(rows[0], "role"))
+}
+
 func tenantKind(u: in CloudAgents.PgStore.PgUnit, tenantId: in String, lock: in Bool): Result[String, OrgFailure] {
   val sql = if lock {
     "SELECT kind FROM tenants WHERE id = @p0 FOR UPDATE"

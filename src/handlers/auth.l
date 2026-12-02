@@ -244,6 +244,7 @@ pub func setCurrentUserId(userId: in String): Unit {
   // selects a validated organisation with setCurrentTenantId.
   threadSetData(getNamedDataSlot("cloud-agents-current-tenant"), "")
   threadSetData(getNamedDataSlot("cloud-agents-import-token"), "")
+  threadSetData(getNamedDataSlot("cloud-agents-request-mechanism"), "")
 }
 
 /// Stamp the import token that authenticated the current request
@@ -261,6 +262,46 @@ pub func currentImportTokenId(): String {
     return ""
   }
   return t
+}
+
+/// Stamp the unverified client address text (the `X-Forwarded-For` header, as
+/// sent) and `User-Agent` of the current request's thread, for the security audit
+/// trail (docs/security-events.md). The auth middleware calls this first on every
+/// request, so a pooled thread never carries the previous request's values. Both
+/// are recorded as given after sanitising, never used for a decision.
+pub func setRequestMeta(source: in String, userAgent: in String): Unit {
+  threadSetData(getNamedDataSlot("cloud-agents-request-source"), source)
+  threadSetData(getNamedDataSlot("cloud-agents-request-user-agent"), userAgent)
+  threadSetData(getNamedDataSlot("cloud-agents-request-mechanism"), "")
+}
+
+func slotText(name: in String): String {
+  val v = threadGetData(getNamedDataSlot(name))
+  if DotNetString.IsNullOrEmpty(v) {
+    return ""
+  }
+  return v
+}
+
+/// The `X-Forwarded-For` text of the current request, UNVERIFIED (see `setRequestMeta`).
+pub func currentSource(): String {
+  return slotText("cloud-agents-request-source")
+}
+
+pub func currentUserAgent(): String {
+  return slotText("cloud-agents-request-user-agent")
+}
+
+/// Stamp the authentication mechanism that admitted the current request
+/// (`CloudAgents.Audit.mechanismName`). The middleware calls it after
+/// `setCurrentUserId` on every allowed request; handlers read it to record how
+/// an action was authorised and to tell the operator token from open mode.
+pub func setCurrentMechanism(name: in String): Unit {
+  threadSetData(getNamedDataSlot("cloud-agents-request-mechanism"), name)
+}
+
+pub func currentMechanism(): String {
+  return slotText("cloud-agents-request-mechanism")
 }
 
 /// The routes an import token may call; every other route refuses one.

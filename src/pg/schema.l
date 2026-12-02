@@ -56,12 +56,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0003_profile_setup_script", statements = profileSetupScriptStatements()),
     PgMigration(version = "0004_profile_delegate_allow", statements = profileDelegateAllowStatements()),
     PgMigration(version = "0005_claude_session_import", statements = claudeSessionImportStatements()),
-    PgMigration(version = "0006_graph_ingest_tokens", statements = graphIngestTokenStatements())
+    PgMigration(version = "0006_graph_ingest_tokens", statements = graphIngestTokenStatements()),
+    PgMigration(version = "0007_security_events", statements = securityEventStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0006_graph_ingest_tokens"
+  return "0007_security_events"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1011,4 +1012,39 @@ func graphIngestTokenStatements(): slice[String] {
     "value_encrypted text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), " +
       "PRIMARY KEY (tenant_id)"
   )
+}
+
+/// 0007: the security audit trail (docs/security-events.md). A GLOBAL table, like
+/// `invitations` and `import_tokens`: a failed authentication has no tenant, and
+/// the operator reads across tenants, so row-level security keyed on one tenant
+/// cannot express the reads; `CloudAgents.PgStore.SecurityEvents` authorises every
+/// read itself (an organisation sees only its own rows, chosen from the caller's
+/// validated scope). `tenant_id` is NULL for an event with no tenant.
+///
+/// Append-only by PRIVILEGE, not convention: the service role gets INSERT and
+/// SELECT and nothing else, so it cannot UPDATE, DELETE or TRUNCATE a row, and
+/// the startup self-check refuses to serve if that ever stops being true. The
+/// owner role (which migrates and would archive or prune) is the only role that
+/// can change history. `id` is an identity column, so INSERT needs no separate
+/// sequence grant.
+func securityEventStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.security_events (" + "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " +
+      "occurred_at timestamptz NOT NULL DEFAULT now(), " +
+      "tenant_id text, " +
+      "actor text NOT NULL CHECK (actor <> ''), " +
+      "action text NOT NULL CHECK (action <> ''), " +
+      "target text NOT NULL DEFAULT '', " +
+      "outcome text NOT NULL CHECK (outcome IN ('success', 'failure')), " +
+      "reason text NOT NULL DEFAULT '', " +
+      "mechanism text NOT NULL DEFAULT '', " +
+      "source_xff_unverified text NOT NULL DEFAULT '', " +
+      "user_agent text NOT NULL DEFAULT '')",
+    "CREATE INDEX security_events_tenant ON public.security_events (tenant_id, id DESC)",
+    "CREATE INDEX security_events_action ON public.security_events (action, id DESC)",
+    "CREATE INDEX security_events_actor_source ON public.security_events (actor, source_xff_unverified, occurred_at)",
+    "CREATE INDEX security_events_failures ON public.security_events (occurred_at) WHERE outcome = 'failure'",
+    "REVOKE ALL ON public.security_events FROM PUBLIC",
+    "GRANT SELECT, INSERT ON public.security_events TO cloudagents_app"
+  ]
 }
