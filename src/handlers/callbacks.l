@@ -24,7 +24,9 @@ import Std.Errors
 import Std.File
 import Std.Uuid
 import Web
+import CloudAgents.Audit
 import CloudAgents.Auth
+import CloudAgents.SecurityEvents
 import CloudAgents.Pg
 import CloudAgents.Repository
 import CloudAgents.Scope
@@ -166,15 +168,34 @@ func isValidPercent(s: in String): Bool {
 /// On success, returns the scope the container's calls run under: the
 /// session's tenant and owner, from its route (spec §5.2). It is the only
 /// scope a container-originated handler may use.
+/// A refused callback bearer is an authentication failure for the audit trail
+/// (docs/security-events.md): the mechanism is the callback token, the reason
+/// "missing" when no usable bearer came and "invalid" otherwise. The presented
+/// value is never recorded. Successful callbacks are not recorded: containers
+/// poll constantly, and the actions that matter (secret delivery) record
+/// themselves.
+func recordCallbackAuthFailure(sessionId: in String, authHeaderValue: in String): Unit {
+  val reason = match CloudAgents.Auth.extractBearerToken(authHeaderValue) {
+    case Some(_) -> CloudAgents.Audit.RsInvalid
+    case None -> CloudAgents.Audit.reasonForNoBearer(authHeaderValue.length > 0)
+  }
+  CloudAgents.SecurityEvents.recordAuthFailure(CloudAgents.Audit.MechCallbackToken, reason, "", "", "session:" + sessionId)
+  return ()
+}
+
 func authorizeCallbackToken(
   sessionId: in String, authHeaderValue: in String
 ): Result[CloudAgents.Pg.TenantScope, Web.ApiError] {
   val storedHash = match CloudAgents.SessionStore.callbackTokenHashForSession(sessionId) {
     case Ok(Some(t)) -> t
-    case Ok(None) -> return Err(Web.notFound("Session not found"))
+    case Ok(None) -> {
+      recordCallbackAuthFailure(sessionId, authHeaderValue)
+      return Err(Web.notFound("Session not found"))
+    }
     case Err(e) -> return Err(dbError(e))
   }
   if not CloudAgents.Auth.authorizeCallback(authHeaderValue, storedHash) {
+    recordCallbackAuthFailure(sessionId, authHeaderValue)
     return Err(Web.unauthorized("invalid callback token"))
   }
   return match CloudAgents.SessionStore.sessionRouteScope(sessionId) {
@@ -594,13 +615,33 @@ pub func getSecretRequestHandler(
     case Ok(None) -> return Ok(SecretDecision(status = "approved", value = ""))
     case Err(e) -> return Err(dbError(e))
   }
+  val deliveryTarget = "credential:" + sr.name + " session:" + id
   return match CloudAgents.Repository.decryptedCredentialValue(CloudAgents.Scope.userScope(ownerUserId), sr.name) {
-    case Ok(Some(v)) -> Ok(SecretDecision(status = "approved", value = v))
+    case Ok(Some(v)) -> {
+      // The audit row names the credential and session, never the value.
+      CloudAgents.SecurityEvents.recordWithMechanism(
+        sc.tenantId, ownerUserId, CloudAgents.Audit.ActSecretDelivery, deliveryTarget, CloudAgents.Audit.OutSuccess,
+        CloudAgents.Audit.RsNone, CloudAgents.Audit.MechCallbackToken
+      )
+      Ok(SecretDecision(status = "approved", value = v))
+    }
     // Credential deleted between create/approve and this delivery, or
     // undecryptable (rotated key) — fail closed to an empty value; the
     // delivery slot is already consumed either way.
-    case Ok(None) -> Ok(SecretDecision(status = "approved", value = ""))
-    case Err(_) -> Ok(SecretDecision(status = "approved", value = ""))
+    case Ok(None) -> {
+      CloudAgents.SecurityEvents.recordWithMechanism(
+        sc.tenantId, ownerUserId, CloudAgents.Audit.ActSecretDelivery, deliveryTarget, CloudAgents.Audit.OutFailure,
+        CloudAgents.Audit.RsInvalid, CloudAgents.Audit.MechCallbackToken
+      )
+      Ok(SecretDecision(status = "approved", value = ""))
+    }
+    case Err(_) -> {
+      CloudAgents.SecurityEvents.recordWithMechanism(
+        sc.tenantId, ownerUserId, CloudAgents.Audit.ActSecretDelivery, deliveryTarget, CloudAgents.Audit.OutFailure,
+        CloudAgents.Audit.RsInvalid, CloudAgents.Audit.MechCallbackToken
+      )
+      Ok(SecretDecision(status = "approved", value = ""))
+    }
   }
 }
 
@@ -652,6 +693,9 @@ pub func answerSecretRequestHandler(
   if affected == 0 {
     return Err(Web.conflict("secret request has already been decided"))
   }
+  CloudAgents.SecurityEvents.recordRequestOk(
+    CloudAgents.Audit.ActSecretDecision, "credential:" + sr.name + " session:" + id + " decision:" + status
+  )
   return Ok(())
 }
 

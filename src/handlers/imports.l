@@ -13,7 +13,9 @@ import Std.Core
 import Std.Parse
 import Std.Environment
 import Web
+import CloudAgents.Audit
 import CloudAgents.Auth
+import CloudAgents.SecurityEvents
 import CloudAgents.Scope
 import CloudAgents.Streaming
 import CloudAgents.Repository
@@ -501,8 +503,15 @@ pub func createImportTokenHandler(req: in CreateImportTokenRequest): Result[Stri
   }
   val sc = CloudAgents.Auth.requestScope()
   return match createImportToken(sc.userId, sc.tenantId, label) {
-    case Ok(Some(c)) -> Ok(value = "{\"token\":" + tokenJson(c.info) + ",\"secret\":" + str(c.token) + "}")
-    case Ok(None) -> Err(error = Web.forbidden("you are not an active member of this organisation"))
+    case Ok(Some(c)) -> {
+      // The token's id and label are recorded; its secret never is.
+      CloudAgents.SecurityEvents.recordRequestOk(CloudAgents.Audit.ActImportTokenCreate, "token:" + c.info.id + " label:" + label)
+      Ok(value = "{\"token\":" + tokenJson(c.info) + ",\"secret\":" + str(c.token) + "}")
+    }
+    case Ok(None) -> {
+      CloudAgents.SecurityEvents.recordRequestDenied(CloudAgents.Audit.ActImportTokenCreate, "label:" + label, CloudAgents.Audit.RsNotAllowed)
+      Err(error = Web.forbidden("you are not an active member of this organisation"))
+    }
     case Err(e) -> Err(error = dbError(e))
   }
 }
@@ -512,7 +521,10 @@ pub func revokeImportTokenHandler(id: in String): Result[Unit, Web.ApiError] {
   requireOwner()?
   val sc = CloudAgents.Auth.requestScope()
   return match revokeImportToken(sc.userId, sc.tenantId, id) {
-    case Ok(true) -> Ok(value = ())
+    case Ok(true) -> {
+      CloudAgents.SecurityEvents.recordRequestOk(CloudAgents.Audit.ActImportTokenRevoke, "token:" + id)
+      Ok(value = ())
+    }
     case Ok(false) -> Err(error = Web.notFound("no such import token"))
     case Err(e) -> Err(error = dbError(e))
   }

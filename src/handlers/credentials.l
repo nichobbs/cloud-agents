@@ -16,7 +16,9 @@ package CloudAgents.Credentials
 
 import Std.Core
 import Web
+import CloudAgents.Audit
 import CloudAgents.Auth
+import CloudAgents.SecurityEvents
 import CloudAgents.Repository
 import CloudAgents.Scope
 import CloudAgents.Db
@@ -124,8 +126,19 @@ pub func putCredentialHandler(req: in PutCredentialRequest): Result[Unit, Web.Ap
   if req.value.length > maxCredentialValueLen {
     return Err(Web.badRequest("value is too long (max 65536 characters)"))
   }
+  val existed = match credentialNameExists(CloudAgents.Auth.requestUserScope(), req.name) {
+    case Ok(b) -> b
+    case Err(_) -> false
+  }
   match putCredential(CloudAgents.Auth.requestUserScope(), req.name, req.value) {
-    case Ok(_) -> return Ok(())
+    case Ok(_) -> {
+      // The audit row names the credential, never its value.
+      CloudAgents.SecurityEvents.recordRequestOk(
+        if existed { CloudAgents.Audit.ActCredentialUpdate } else { CloudAgents.Audit.ActCredentialCreate },
+        "credential:" + req.name
+      )
+      return Ok(())
+    }
     case Err(e) -> return Err(Web.internalError("failed to store credential: " + credentialErrorMessage(e)))
   }
 }
@@ -142,5 +155,6 @@ pub func deleteCredentialHandler(name: in String): Result[Unit, Web.ApiError] {
   if affected == 0 {
     return Err(Web.notFound("credential not found"))
   }
+  CloudAgents.SecurityEvents.recordRequestOk(CloudAgents.Audit.ActCredentialDelete, "credential:" + name)
   return Ok(())
 }

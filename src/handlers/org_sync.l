@@ -12,7 +12,9 @@ package CloudAgents.OrgSync
 import Std.Core
 import Std.Json
 import Web
+import CloudAgents.Audit
 import CloudAgents.Auth
+import CloudAgents.SecurityEvents
 import CloudAgents.GitHubApi
 import CloudAgents.OAuth
 import CloudAgents.Orgs
@@ -204,7 +206,7 @@ func isTokenRefused(token: in String, errorText: in String): Bool {
 pub func syncAtSignIn(userId: in String, token: in String): Unit {
   match fetchMemberships(token) {
     case Ok(f) -> match CloudAgents.PgStore.Orgs.reconcileGitHubMemberships(userId, f.items, f.complete) {
-      case Ok(_) -> ()
+      case Ok(o) -> recordSync(userId, o)
       case Err(e) -> println(
         "NOTE: could not reconcile GitHub organisations for " + userId + ": " +
           CloudAgents.Db.dbErrorMessage(e)
@@ -243,11 +245,24 @@ pub func connectGitHubOrgHandler(req: in ConnectGitHubOrgRequest): Result[String
     case None -> return Err(Web.forbidden("you are not an active member of the GitHub organisation " + orgLogin))
   }
   if m.role != "admin" {
+    CloudAgents.SecurityEvents.recordRequestDenied(
+      CloudAgents.Audit.ActOrgGitHubConnect, "github:" + orgLogin, CloudAgents.Audit.RsNotAllowed
+    )
     return Err(Web.forbidden("only an admin of the GitHub organisation " + orgLogin + " can connect it"))
   }
   return match CloudAgents.PgStore.Orgs.connectGitHubOrg(userId, m.orgId, m.orgLogin) {
-    case Ok(o) -> Ok(value = "{\"org\":" + CloudAgents.Orgs.orgJson(o) + "}")
-    case Err(f) -> Err(CloudAgents.Orgs.apiErrorOf(f))
+    case Ok(o) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(o.id, CloudAgents.Audit.ActOrgGitHubConnect, "org:" + o.id + " github:" + orgLogin)
+      Ok(value = "{\"org\":" + CloudAgents.Orgs.orgJson(o) + "}")
+    }
+    case Err(f) -> {
+      if CloudAgents.SecurityEvents.isPermissionRefusal(f) {
+        CloudAgents.SecurityEvents.recordRequestDenied(
+          CloudAgents.Audit.ActOrgGitHubConnect, "github:" + orgLogin, CloudAgents.SecurityEvents.reasonOfOrgFailure(f)
+        )
+      }
+      Err(CloudAgents.Orgs.apiErrorOf(f))
+    }
   }
 }
 
@@ -273,7 +288,10 @@ pub func syncUser(userId: in String): SyncResult {
   }
   match fetchMemberships(token) {
     case Ok(f) -> match CloudAgents.PgStore.Orgs.reconcileGitHubMemberships(userId, f.items, f.complete) {
-      case Ok(_) -> return UserSynced
+      case Ok(o) -> {
+        recordSync(userId, o)
+        return UserSynced
+      }
       case Err(e) -> {
         println("WARNING: membership sync for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
         return UserSyncFailed
@@ -291,9 +309,31 @@ pub func syncUser(userId: in String): SyncResult {
   }
 }
 
+/// Record a reconciliation that changed anything. The row has no tenant (one sync
+/// can touch several organisations), so only the operator reads it; an
+/// organisation's own view shows the change through its members list.
+func recordSync(userId: in String, o: in CloudAgents.PgStore.Orgs.SyncOutcome): Unit {
+  if o.added + o.updated + o.removed > 0 {
+    CloudAgents.SecurityEvents.record(
+      "", userId, CloudAgents.Audit.ActOrgMembershipSync,
+      "added:" + toString(o.added) + " updated:" + toString(o.updated) + " removed:" + toString(o.removed),
+      CloudAgents.Audit.OutSuccess, CloudAgents.Audit.RsNone
+    )
+  }
+  return ()
+}
+
 func suspend(userId: in String): SyncResult {
   return match CloudAgents.PgStore.Orgs.suspendGitHubMemberships(userId) {
-    case Ok(_) -> UserSuspended
+    case Ok(n) -> {
+      if n > 0 {
+        CloudAgents.SecurityEvents.record(
+          "", userId, CloudAgents.Audit.ActOrgMembershipSync, "suspended:" + toString(n), CloudAgents.Audit.OutSuccess,
+          CloudAgents.Audit.RsNone
+        )
+      }
+      UserSuspended
+    }
     case Err(e) -> {
       println("WARNING: suspending GitHub memberships of " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
       UserSyncFailed

@@ -120,6 +120,7 @@ output_assembly = "CloudAgents.dll"
 "CloudAgents.WorkspaceHandlers" = "src/handlers/workspace.l"
 
 [project.tests]
+"CloudAgents.SecurityEventsPathsTests" = "tests/security_events_paths_tests.l"
 "CloudAgents.SecurityEventsStoreTests" = "tests/security_events_store_tests.l"
 "CloudAgents.AuditTests" = "tests/audit_tests.l"
 "CloudAgents.LedgerCoreTests" = "tests/ledger_core_tests.l"

@@ -7,7 +7,9 @@ package CloudAgents.Orgs
 
 import Std.Core
 import Web
+import CloudAgents.Audit
 import CloudAgents.Auth
+import CloudAgents.SecurityEvents
 import CloudAgents.Scope
 import CloudAgents.Streaming
 import CloudAgents.PgStore.Orgs
@@ -52,6 +54,16 @@ pub func apiErrorOf(f: in CloudAgents.PgStore.Orgs.OrgFailure): Web.ApiError {
     case Invalid(m) -> Web.badRequest(m)
     case Conflict(m) -> Web.conflict(m)
   }
+}
+
+/// Record a refused organisation operation when the refusal is about permission
+/// (not a malformed request or a store failure), so permission probing leaves a
+/// trace. `orgId` is `""` when the operation names no organisation.
+func auditRefusal(orgId: in String, action: in CloudAgents.Audit.Action, target: in String, f: in CloudAgents.PgStore.Orgs.OrgFailure): Unit {
+  if CloudAgents.SecurityEvents.isPermissionRefusal(f) {
+    CloudAgents.SecurityEvents.recordOrgDenied(orgId, action, target, CloudAgents.SecurityEvents.reasonOfOrgFailure(f))
+  }
+  return ()
 }
 
 func str(s: in String): String {
@@ -127,7 +139,10 @@ pub func listOrgsHandler(): Result[String, Web.ApiError] {
 pub func createOrgHandler(req: in CreateOrgRequest): Result[String, Web.ApiError] {
   val userId = CloudAgents.Auth.currentUserId()
   return match CloudAgents.PgStore.Orgs.createNativeOrg(userId, req.name) {
-    case Ok(o) -> Ok(value = "{\"org\":" + orgJson(o) + "}")
+    case Ok(o) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(o.id, CloudAgents.Audit.ActOrgCreate, "org:" + o.id)
+      Ok(value = "{\"org\":" + orgJson(o) + "}")
+    }
     case Err(f) -> Err(apiErrorOf(f))
   }
 }
@@ -149,30 +164,54 @@ pub func listMembersHandler(orgId: in String): Result[String, Web.ApiError] {
 /// `POST /api/orgs/{id}/members/{userId}`: change a member's role.
 pub func setRoleHandler(orgId: in String, targetId: in String, req: in SetRoleRequest): Result[String, Web.ApiError] {
   val userId = CloudAgents.Auth.currentUserId()
+  val target = "user:" + targetId + " role:" + req.role
   return match CloudAgents.PgStore.Orgs.setMemberRole(userId, orgId, targetId, req.role) {
-    case Ok(_) -> Ok(value = okJson())
-    case Err(f) -> Err(apiErrorOf(f))
+    case Ok(_) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActOrgMemberRoleChange, target)
+      Ok(value = okJson())
+    }
+    case Err(f) -> {
+      auditRefusal(orgId, CloudAgents.Audit.ActOrgMemberRoleChange, target, f)
+      Err(apiErrorOf(f))
+    }
   }
 }
 
 /// `DELETE /api/orgs/{id}/members/{userId}`: remove a member, or leave.
 pub func removeMemberHandler(orgId: in String, targetId: in String): Result[String, Web.ApiError] {
   val userId = CloudAgents.Auth.currentUserId()
+  val target = "user:" + targetId
   return match CloudAgents.PgStore.Orgs.removeMember(userId, orgId, targetId) {
-    case Ok(_) -> Ok(value = okJson())
-    case Err(f) -> Err(apiErrorOf(f))
+    case Ok(_) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActOrgMemberRemove, target)
+      Ok(value = okJson())
+    }
+    case Err(f) -> {
+      auditRefusal(orgId, CloudAgents.Audit.ActOrgMemberRemove, target, f)
+      Err(apiErrorOf(f))
+    }
   }
 }
 
 /// `POST /api/orgs/{id}/invitations`. The token is in this response only.
 pub func createInvitationHandler(orgId: in String, req: in CreateInvitationRequest): Result[String, Web.ApiError] {
   val userId = CloudAgents.Auth.currentUserId()
-  return match CloudAgents.PgStore.Orgs.createInvitation(userId, orgId, req.githubLogin.trim(), req.role) {
-    case Ok(c) -> Ok(
-      value = "{\"invitation\":" + invitationJson(c.invitation) + ",\"token\":" + str(c.token) +
-        "}"
-    )
-    case Err(f) -> Err(apiErrorOf(f))
+  val login = req.githubLogin.trim()
+  return match CloudAgents.PgStore.Orgs.createInvitation(userId, orgId, login, req.role) {
+    case Ok(c) -> {
+      // The invitation's id and role are recorded; its token never is.
+      CloudAgents.SecurityEvents.recordOrgOk(
+        orgId, CloudAgents.Audit.ActOrgInvitationCreate, "invitation:" + c.invitation.id + " login:" + login + " role:" + req.role
+      )
+      Ok(
+        value = "{\"invitation\":" + invitationJson(c.invitation) + ",\"token\":" + str(c.token) +
+          "}"
+      )
+    }
+    case Err(f) -> {
+      auditRefusal(orgId, CloudAgents.Audit.ActOrgInvitationCreate, "login:" + login + " role:" + req.role, f)
+      Err(apiErrorOf(f))
+    }
   }
 }
 
@@ -193,9 +232,16 @@ pub func listInvitationsHandler(orgId: in String): Result[String, Web.ApiError] 
 /// `DELETE /api/orgs/{id}/invitations/{invitationId}`.
 pub func revokeInvitationHandler(orgId: in String, invitationId: in String): Result[String, Web.ApiError] {
   val userId = CloudAgents.Auth.currentUserId()
+  val target = "invitation:" + invitationId
   return match CloudAgents.PgStore.Orgs.revokeInvitation(userId, orgId, invitationId) {
-    case Ok(_) -> Ok(value = okJson())
-    case Err(f) -> Err(apiErrorOf(f))
+    case Ok(_) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActOrgInvitationRevoke, target)
+      Ok(value = okJson())
+    }
+    case Err(f) -> {
+      auditRefusal(orgId, CloudAgents.Audit.ActOrgInvitationRevoke, target, f)
+      Err(apiErrorOf(f))
+    }
   }
 }
 
@@ -203,8 +249,16 @@ pub func revokeInvitationHandler(orgId: in String, invitationId: in String): Res
 pub func acceptInvitationHandler(req: in AcceptInvitationRequest): Result[String, Web.ApiError] {
   val userId = CloudAgents.Auth.currentUserId()
   return match CloudAgents.PgStore.Orgs.acceptInvitation(userId, req.token.trim()) {
-    case Ok(o) -> Ok(value = "{\"org\":" + orgJson(o) + "}")
-    case Err(f) -> Err(apiErrorOf(f))
+    case Ok(o) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(o.id, CloudAgents.Audit.ActOrgInvitationAccept, "org:" + o.id + " role:" + o.role)
+      Ok(value = "{\"org\":" + orgJson(o) + "}")
+    }
+    case Err(f) -> {
+      // The invitation token is never recorded, and an unknown or used one has no
+      // organisation: this row has no tenant.
+      auditRefusal("", CloudAgents.Audit.ActOrgInvitationAccept, "", f)
+      Err(apiErrorOf(f))
+    }
   }
 }
 
@@ -217,6 +271,20 @@ func graphIngestScope(orgId: in String): Result[CloudAgents.Pg.TenantScope, Web.
   match CloudAgents.PgStore.Orgs.requireGraphIngestManager(userId, orgId) {
     case Ok(_) -> ()
     case Err(f) -> return Err(apiErrorOf(f))
+  }
+  return Ok(value = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId))
+}
+
+/// The scope for SETTING or CLEARING the token, recording a permission refusal
+/// as `action`.
+func graphIngestScopeAudited(orgId: in String, action: in CloudAgents.Audit.Action): Result[CloudAgents.Pg.TenantScope, Web.ApiError] {
+  val userId = CloudAgents.Auth.currentUserId()
+  match CloudAgents.PgStore.Orgs.requireGraphIngestManager(userId, orgId) {
+    case Ok(_) -> ()
+    case Err(f) -> {
+      auditRefusal(orgId, action, "org:" + orgId, f)
+      return Err(apiErrorOf(f))
+    }
   }
   return Ok(value = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId))
 }
@@ -244,7 +312,7 @@ pub func getGraphIngestTokenHandler(orgId: in String): Result[String, Web.ApiErr
 /// `POST /api/orgs/{id}/graph-ingest-token`: set or replace the token (encrypted
 /// at rest). Owner/admin only; the response never echoes it.
 pub func setGraphIngestTokenHandler(orgId: in String, req: in SetGraphIngestTokenRequest): Result[String, Web.ApiError] {
-  val sc = graphIngestScope(orgId)?
+  val sc = graphIngestScopeAudited(orgId, CloudAgents.Audit.ActGraphIngestTokenSet)?
   val token = req.token.trim()
   if token.length == 0 {
     return Err(Web.badRequest("token is required"))
@@ -259,14 +327,18 @@ pub func setGraphIngestTokenHandler(orgId: in String, req: in SetGraphIngestToke
       return Err(Web.internalError("failed to store the graph ingest token"))
     }
   }
+  CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActGraphIngestTokenSet, "org:" + orgId)
   return getGraphIngestTokenHandler(orgId)
 }
 
 /// `DELETE /api/orgs/{id}/graph-ingest-token`: clear it (the env fallback then applies).
 pub func clearGraphIngestTokenHandler(orgId: in String): Result[String, Web.ApiError] {
-  val sc = graphIngestScope(orgId)?
+  val sc = graphIngestScopeAudited(orgId, CloudAgents.Audit.ActGraphIngestTokenClear)?
   return match CloudAgents.Repository.deleteTenantGraphIngestToken(sc) {
-    case Ok(_) -> Ok(value = okJson())
+    case Ok(_) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActGraphIngestTokenClear, "org:" + orgId)
+      Ok(value = okJson())
+    }
     case Err(e) -> {
       println("ERROR: graph ingest token clear: " + CloudAgents.Db.dbErrorMessage(e))
       Err(Web.internalError("database unavailable"))
