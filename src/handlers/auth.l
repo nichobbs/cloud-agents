@@ -145,13 +145,49 @@ pub func parseWhitelist(csv: in String): StringArray {
   return entries
 }
 
-/// Decide whether a GitHub user id is allowed.
-/// An empty whitelist means "open access" (any authenticated user).
+/// Whether a GitHub user may sign in: a non-empty whitelist decides alone (open
+/// sign-up does not widen it); an empty one admits everyone only with the explicit
+/// `openSignup` opt-in (CLOUD_AGENTS_OPEN_SIGNUP=1) and no one otherwise.
+pub func isAdmitted(githubUserId: in String, csv: in String, openSignup: in Bool): Bool {
+  if whitelistSize(csv) == 0 {
+    return openSignup
+  }
+  return isWhitelisted(githubUserId, csv)
+}
+
+/// How many entries a whitelist has.
+pub func whitelistSize(csv: in String): Int {
+  return getStringArrayLength(parseWhitelist(csv))
+}
+
+/// Whether a CLOUD_AGENTS_OPEN_SIGNUP value opts in to open sign-up. Only the exact
+/// value "1" does; anything else (unset, "0", "true", " 1", a typo) leaves sign-up
+/// closed, so the opt-in can't be switched on by accident.
+pub func isOpenSignupValue(value: in String): Bool {
+  return value == "1"
+}
+
+/// How GitHub sign-in is gated, as a word for the startup log: `whitelist` (a
+/// non-empty list decides), `open` (empty list and the explicit opt-in: any
+/// authenticated GitHub user) or `closed` (empty list, no opt-in: nobody but the
+/// operator token).
+pub func signupMode(csv: in String, openSignup: in Bool): String {
+  if whitelistSize(csv) > 0 {
+    return "whitelist"
+  }
+  if openSignup {
+    return "open"
+  }
+  return "closed"
+}
+
+/// Decide whether a GitHub user id is on the whitelist. An EMPTY whitelist admits
+/// no one: open sign-up is a separate, explicit decision (`isAdmitted`).
 pub func isWhitelisted(githubUserId: in String, csv: in String): Bool {
   val entries = parseWhitelist(csv)
   val len = getStringArrayLength(entries)
   if len == 0 {
-    return true
+    return false
   }
   var i = 0
   while i < len {
@@ -662,11 +698,11 @@ pub func githubIdFromUserId(userId: in String): String {
 /// non-empty whitelist is NotWhitelisted; otherwise Allowed with the
 /// GitHub-derived user id. The caller obtains `githubId` by validating the
 /// bearer token at the HTTP boundary — the one gated piece.
-pub func authorizeGitHub(githubId: in String, whitelistCsv: in String): AuthOutcome {
+pub func authorizeGitHub(githubId: in String, whitelistCsv: in String, openSignup: in Bool): AuthOutcome {
   if githubId.length == 0 {
     return Denied(error = InvalidToken)
   }
-  if not isWhitelisted(githubId, whitelistCsv) {
+  if not isAdmitted(githubId, whitelistCsv, openSignup) {
     return Denied(error = NotWhitelisted)
   }
   return Allowed(userId = userIdForGitHubId(githubId))

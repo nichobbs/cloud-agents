@@ -99,13 +99,11 @@ pub func configOrEnv(configValue: in String, envVarName: in String): String {
 /// only (no runtime redaction in v1) but documents intent for `lyric doc`
 /// and future tooling.
 ///
-/// WHITELIST CAUTION: an empty whitelist means "open access to any
-/// authenticated GitHub user" (CloudAgents.Auth.isWhitelisted) — this is
-/// pre-existing, documented behaviour, not new. But if you migrate clientId
-/// and clientSecret to the `LYRIC_CONFIG_*` names, remember to migrate
-/// whitelist too (or keep `CLOUD_AGENTS_WHITELIST` set): setting only the
-/// first two and leaving whitelist on neither path opens access with no
-/// warning.
+/// WHITELIST: an empty whitelist admits NO GitHub user (the operator token is
+/// unaffected); open sign-up needs the explicit CLOUD_AGENTS_OPEN_SIGNUP=1
+/// (`openSignupConfigured`). If you migrate clientId and clientSecret to the
+/// `LYRIC_CONFIG_*` names, migrate the whitelist too (or keep
+/// `CLOUD_AGENTS_WHITELIST` set), or sign-in stays closed.
 config Github {
   clientId: String = ""
   @sensitive
@@ -123,6 +121,36 @@ func oauthClientSecret(): String {
 
 func whitelistCsv(): String {
   return configOrEnv(Github.whitelist, "CLOUD_AGENTS_WHITELIST")
+}
+
+/// Whether the operator explicitly opted in to open sign-up
+/// (CLOUD_AGENTS_OPEN_SIGNUP=1, exactly). Only consulted when the whitelist is
+/// empty: with no list and no opt-in, no GitHub user is admitted (the operator
+/// token still works), so a missing variable can never silently open sign-in.
+pub func openSignupConfigured(): Bool {
+  return CloudAgents.Auth.isOpenSignupValue(envOr("CLOUD_AGENTS_OPEN_SIGNUP"))
+}
+
+/// The startup log line stating how GitHub sign-in is gated, or "" when OAuth is
+/// not configured (the gate is then irrelevant). Pure: the configuration is passed in.
+pub func signupBannerFor(oauthOn: in Bool, csv: in String, openSignup: in Bool): String {
+  if not oauthOn {
+    return ""
+  }
+  val mode = CloudAgents.Auth.signupMode(csv, openSignup)
+  if mode == "whitelist" {
+    return "NOTE: GitHub sign-in is restricted to the " + toString(CloudAgents.Auth.whitelistSize(csv)) +
+      " user id(s) in CLOUD_AGENTS_WHITELIST"
+  }
+  if mode == "open" {
+    return "WARNING: CLOUD_AGENTS_OPEN_SIGNUP=1 and the whitelist is empty — ANY GitHub user can sign in and use this deployment"
+  }
+  return "NOTE: GitHub sign-in is CLOSED: CLOUD_AGENTS_WHITELIST is empty and CLOUD_AGENTS_OPEN_SIGNUP is not 1, so only the operator token is admitted (set a whitelist, or CLOUD_AGENTS_OPEN_SIGNUP=1 to allow any GitHub user)"
+}
+
+/// `signupBannerFor` for the running configuration.
+pub func signupBanner(): String {
+  return signupBannerFor(oauthConfigured(), whitelistCsv(), openSignupConfigured())
 }
 
 /// OAuth is usable only when both halves of the app registration are set.
@@ -321,7 +349,7 @@ pub func exchangeCode(req: in ExchangeRequest): Result[TokenGrant, Web.ApiError]
       return Err(Web.internalError("validating the new token with GitHub failed"))
     }
   }
-  match CloudAgents.Auth.authorizeGitHub(identity.githubId, whitelistCsv()) {
+  match CloudAgents.Auth.authorizeGitHub(identity.githubId, whitelistCsv(), openSignupConfigured()) {
     case Allowed(userId) -> {
       val vault = CloudAgents.Scope.userScope(userId)
       recordLogin(userId, identity)
@@ -602,7 +630,7 @@ pub func refreshOAuthToken(authHeaderValue: in String): Result[TokenGrant, Web.A
     return Err(Web.unauthorized("Authentication required to refresh token"))
   }
   // Enforce whitelist check on every refresh request
-  match CloudAgents.Auth.authorizeGitHub(CloudAgents.Auth.githubIdFromUserId(userId), whitelistCsv()) {
+  match CloudAgents.Auth.authorizeGitHub(CloudAgents.Auth.githubIdFromUserId(userId), whitelistCsv(), openSignupConfigured()) {
     case Allowed(_) -> ()
     case Denied(e) -> return Err(Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
   }
@@ -657,7 +685,7 @@ pub func authenticateGitHubBearer(token: in String): AuthOutcome {
       if entry.userId.length == 0 {
         return CloudAgents.Auth.deniedOutcome(CloudAgents.Auth.invalidTokenError())
       }
-      return match CloudAgents.Auth.authorizeGitHub(CloudAgents.Auth.githubIdFromUserId(entry.userId), whitelistCsv()) {
+      return match CloudAgents.Auth.authorizeGitHub(CloudAgents.Auth.githubIdFromUserId(entry.userId), whitelistCsv(), openSignupConfigured()) {
         case Allowed(userId) -> CloudAgents.Auth.allowedOutcome(userId)
         case Denied(e) -> CloudAgents.Auth.deniedOutcome(e)
       }
@@ -723,7 +751,7 @@ pub func authenticateGitHubBearer(token: in String): AuthOutcome {
     case Ok(_) -> ()
     case Err(_) -> ()
   }
-  match CloudAgents.Auth.authorizeGitHub(identity.githubId, whitelistCsv()) {
+  match CloudAgents.Auth.authorizeGitHub(identity.githubId, whitelistCsv(), openSignupConfigured()) {
     case Allowed(userId) -> {
       recordLogin(userId, identity)
       return CloudAgents.Auth.allowedOutcome(userId)

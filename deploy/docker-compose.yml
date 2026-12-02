@@ -13,6 +13,9 @@ services:
     environment:
       - ENCRYPTION_KEY=${ENCRYPTION_KEY:?set ENCRYPTION_KEY in .env}
       - CLOUD_AGENTS_WHITELIST=${CLOUD_AGENTS_WHITELIST:-}
+      # Empty whitelist admits no GitHub user; "1" (exactly) opts in to letting any
+      # authenticated GitHub user sign in. The operator token is unaffected.
+      - CLOUD_AGENTS_OPEN_SIGNUP=${CLOUD_AGENTS_OPEN_SIGNUP:-}
       # GitHub OAuth app credentials (optional). Unset -> oauthConfigured()
       # is false, the frontend never shows "Sign in with GitHub" or
       # enforces the login guard, and the API accepts only the
@@ -25,8 +28,8 @@ services:
       # (oauth.l's config Github{} block falls back to the plain names when
       # unset). CAUTION: if you set the client-id/client-secret config-block
       # overrides, also set the whitelist one (or keep CLOUD_AGENTS_WHITELIST
-      # set) — an empty whitelist on either path means open access to any
-      # authenticated GitHub user, not "no one".
+      # set) — an empty whitelist on either path admits no one unless
+      # CLOUD_AGENTS_OPEN_SIGNUP=1.
       - LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_CLIENTID=${LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_CLIENTID:-}
       - LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_CLIENTSECRET=${LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_CLIENTSECRET:-}
       - LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_WHITELIST=${LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_WHITELIST:-}

@@ -21,7 +21,8 @@ test "Bearer token extraction" {
 }
 
 test "Whitelist access control" {
-  assertTrue(isWhitelisted("42", ""), "empty whitelist = open access")
+  assertFalse(isWhitelisted("42", ""), "an empty whitelist admits no one")
+  assertFalse(isWhitelisted("42", " , ,"), "a list of blanks is empty")
   assertTrue(isWhitelisted("42", "1, 42 ,99"), "present (with spaces) is allowed")
   assertFalse(isWhitelisted("7", "1,42,99"), "absent id is denied")
 }
@@ -154,14 +155,24 @@ test "GitHub OAuth authorization derives a user id and applies the whitelist" {
   assertEqual(githubLoginFromJson(body), "octocat", "login parsed from /user response")
   assertEqual(userIdForGitHubId("583231"), "gh-583231", "stable prefixed user id")
   // Whitelisted (or open) -> Allowed with the gh- user id.
-  assertEqual(outcomeLabel(authorizeGitHub("583231", "")), "allow:gh-583231", "open whitelist allows")
-  assertEqual(outcomeLabel(authorizeGitHub("583231", "1,583231,9")), "allow:gh-583231", "listed id allowed")
+  assertEqual(outcomeLabel(authorizeGitHub("583231", "", true)), "allow:gh-583231", "explicit open sign-up allows")
   assertEqual(
-    outcomeLabel(authorizeGitHub("7", "1,583231")),
+    outcomeLabel(authorizeGitHub("583231", "", false)),
+    "deny:user is not on the access whitelist",
+    "an empty whitelist without the opt-in admits no one"
+  )
+  assertEqual(outcomeLabel(authorizeGitHub("583231", "1,583231,9", false)), "allow:gh-583231", "listed id allowed")
+  assertEqual(
+    outcomeLabel(authorizeGitHub("7", "1,583231", false)),
     "deny:user is not on the access whitelist",
     "unlisted id denied"
   )
-  assertEqual(outcomeLabel(authorizeGitHub("", "")), "deny:invalid or expired token", "unparseable identity denied")
+  assertEqual(
+    outcomeLabel(authorizeGitHub("7", "1,583231", true)),
+    "deny:user is not on the access whitelist",
+    "open sign-up never widens a non-empty whitelist"
+  )
+  assertEqual(outcomeLabel(authorizeGitHub("", "", true)), "deny:invalid or expired token", "unparseable identity denied")
 }
 
 test "Per-request enforcement classifies secret routes" {
@@ -372,4 +383,27 @@ test "The maintenance token works on no other route" {
   assertTrue(maintDenied(authorize("Bearer " + good, "op-token", false)), "authorize refuses it")
   assertTrue(maintDenied(authorize("Bearer " + good, "op-token", true)), "open mode does not admit it either")
   assertTrue(maintAllowed(authorize("Bearer op-token", "op-token", false)), "the operator token still works elsewhere")
+}
+
+test "Open sign-up is parsed strictly: only the exact value 1 opens it" {
+  assertTrue(isOpenSignupValue("1"), "1 opens")
+  assertFalse(isOpenSignupValue(""), "unset is closed")
+  assertFalse(isOpenSignupValue("0"), "0 is closed")
+  assertFalse(isOpenSignupValue("true"), "true is closed")
+  assertFalse(isOpenSignupValue("yes"), "yes is closed")
+  assertFalse(isOpenSignupValue(" 1"), "padded is closed")
+  assertFalse(isOpenSignupValue("1 "), "padded is closed")
+  assertFalse(isOpenSignupValue("11"), "11 is closed")
+}
+
+test "The sign-up mode names how GitHub sign-in is gated" {
+  assertEqual(signupMode("", false), "closed", "no list, no opt-in")
+  assertEqual(signupMode("  ", false), "closed", "a blank list is empty")
+  assertEqual(signupMode("", true), "open", "no list, explicit opt-in")
+  assertEqual(signupMode("42", false), "whitelist", "a list decides")
+  assertEqual(signupMode("42", true), "whitelist", "the opt-in does not override a list")
+  assertEqualInt(whitelistSize("1, 2 ,,3"), 3, "entries are counted trimmed and non-empty")
+  assertTrue(isAdmitted("5", "", true), "open admits anyone")
+  assertFalse(isAdmitted("5", "", false), "closed admits no one")
+  assertTrue(isAdmitted("5", "5", false), "a listed id is admitted")
 }

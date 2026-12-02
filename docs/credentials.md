@@ -77,16 +77,22 @@ OAuth setup" below).
    `http://localhost:5173/auth/callback` for the Vite dev server).
 2. Set `CLOUD_AGENTS_GITHUB_CLIENT_ID` and
    `CLOUD_AGENTS_GITHUB_CLIENT_SECRET` in the API server's environment, and
-   optionally `CLOUD_AGENTS_WHITELIST` to a comma-separated list of GitHub
-   numeric user ids allowed in (empty = any authenticated GitHub user). Or,
+   `CLOUD_AGENTS_WHITELIST` to a comma-separated list of GitHub numeric user
+   ids allowed in. **An empty whitelist admits no one** (only the operator
+   token can authenticate); to let any authenticated GitHub user in, set
+   `CLOUD_AGENTS_OPEN_SIGNUP=1` explicitly (only the exact value `1` counts; a
+   non-empty whitelist is never widened by it). Upgrading: a deployment that
+   relied on the old "empty means open" behaviour must now set the flag, or its
+   users are refused. The startup log states the mode (`whitelist`, `CLOSED`
+   or open). Or,
    idiomatically, set `LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_CLIENTID` /
    `LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_CLIENTSECRET` /
    `LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_WHITELIST` instead — a Lyric
    `config` block (D046, `src/handlers/oauth.l`'s `config Github {}`) that
    takes priority over the `CLOUD_AGENTS_*` names above when set. If you use
    it for client id/secret, set the whitelist one too (or keep
-   `CLOUD_AGENTS_WHITELIST` set): an empty whitelist on either path means
-   open access to any authenticated GitHub user, not "no one".
+   `CLOUD_AGENTS_WHITELIST` set): an empty whitelist on either path admits no
+   one unless `CLOUD_AGENTS_OPEN_SIGNUP=1`.
 3. "Sign in with GitHub" appears in the nav. Signing in stores the OAuth
    token as the API bearer (all data becomes scoped to your `gh-<id>`
    tenant) and connects GitHub in the UI (repo browser, PR/CI panels) in

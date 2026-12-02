@@ -2480,6 +2480,12 @@ pub func main(): Unit {
     println("NOTE: ENCRYPTION_KEY is not set — the credential store is disabled")
   }
 
+  // How GitHub sign-in is gated (whitelist, closed, or explicitly open).
+  val signupLine = CloudAgents.OAuth.signupBanner()
+  if signupLine.length > 0 {
+    println(signupLine)
+  }
+
   // Maintenance routes: say whether the scoped credential is usable.
   val maintTokenEnv = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN")
   if not DotNetString.IsNullOrEmpty(maintTokenEnv) {

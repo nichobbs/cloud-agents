@@ -41,6 +41,9 @@ services:
     environment:
       - ENCRYPTION_KEY=${ENCRYPTION_KEY:?set ENCRYPTION_KEY in Coolify's environment variables}
       - CLOUD_AGENTS_WHITELIST=${CLOUD_AGENTS_WHITELIST:-}
+      # Empty whitelist admits no GitHub user; "1" (exactly) opts in to letting any
+      # authenticated GitHub user sign in. The operator token is unaffected.
+      - CLOUD_AGENTS_OPEN_SIGNUP=${CLOUD_AGENTS_OPEN_SIGNUP:-}
       # GitHub OAuth app credentials (optional). Unset -> oauthConfigured()
       # is false, the frontend never shows "Sign in with GitHub" or
       # enforces the login guard, and the API accepts only the

@@ -64,6 +64,7 @@ func clearAuthEnv(): Unit {
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_WHITELIST", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_ALLOW_UNAUTHENTICATED", "")
   Env.SetEnvironmentVariable("CLOUDAGENTS_IMPORTS_ENABLED", "")
 }
@@ -531,6 +532,7 @@ test "GitHub OAuth: a user is admitted and recorded in their tenant; an org head
   }
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "fixture-client-id")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "fixture-client-secret")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
   var digits = ""
   val raw = uid().replace("-", "")
   var di = 0
@@ -694,6 +696,7 @@ test "admitRequest refusal matrix: import token off its routes 403, non-member o
   // Non-member org header, as an authenticated OAuth identity.
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "fixture-client-id")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "fixture-client-secret")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
   val userId = "gh-91234567"
   val token = "ghp_MATRIX_FIXTURE_" + uid()
   match CloudAgents.Repository.cacheGitHubToken(CloudAgents.Crypto.sha256Base64(token), userId, "x") {

@@ -57,7 +57,7 @@ The frontend uses the same OAuth token to call GitHub’s API directly for repo 
 
 6. No Separate User Registration
 
-No sign-up flow. Any user with a valid GitHub token and Claude subscription can use the platform after uploading credentials. For access restriction, maintain a whitelist of GitHub IDs in an environment variable.
+No sign-up flow. A user with a valid GitHub token and Claude subscription can use the platform after uploading credentials, if they are admitted: by the whitelist of GitHub IDs in `CLOUD_AGENTS_WHITELIST`, or, with an empty whitelist, only when the operator explicitly sets `CLOUD_AGENTS_OPEN_SIGNUP=1` (an empty whitelist alone admits no one).
 
 Constraints
 

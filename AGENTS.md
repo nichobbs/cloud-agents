@@ -216,6 +216,15 @@ operator token or it is ignored, never an OAuth identity or open mode. While it 
 accepted there unless `CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN=1`. Both Caddyfiles answer 404 for the prefix on
 the public listener; the poller holds no other credential. See `deploy/COOLIFY.md` "Credential and exposure".
 
+**GitHub sign-in is closed by default.** An empty `CLOUD_AGENTS_WHITELIST` admits
+no GitHub user (the operator token and all org-membership paths are unchanged);
+`CLOUD_AGENTS_OPEN_SIGNUP=1` (exactly `1`, parsed by `CloudAgents.Auth.isOpenSignupValue`)
+opts in to letting any authenticated GitHub user in, and never widens a non-empty
+list. A deployment that relied on the old "empty list is open" behaviour must now
+set the flag. The startup log states the mode (`CloudAgents.OAuth.signupBanner`);
+see `docs/credentials.md`. Test fixtures that sign in an arbitrary GitHub identity
+set the flag explicitly.
+
 **Security events** (`docs/security-events.md`) are an append-only audit trail:
 `security_events` (migration `0007`) records successful and failed authentication
 for every mechanism, import-token, credential, secret, organisation and
