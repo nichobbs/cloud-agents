@@ -9,6 +9,7 @@ import CloudAgents.Scope
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Proxy
+import CloudAgents.GitHubApi
 import CloudAgents.Repository
 import CloudAgents.Auth
 import CloudAgents.Pg
@@ -508,4 +509,27 @@ test "the handlers refuse hostile parts with 400 before any credential is read" 
     case Ok(_) -> assertTrue(false, "must refuse")
     case Err(e) -> assertEqualInt(e.status, 400, "page out of range")
   }
+}
+
+test "'&', '=', '?', '#' and friends in a branch or ref are refused at both layers" {
+  for c in ["&", "=", "?", "#", "%", ";", " ", "+", ":", "@", "\\", "\"", "'", "<", ">", "|", "$", "!"] {
+    val branch = "feature" + c + "x"
+    assertFalse(isValidProxyBranch(branch), "the validator refuses " + c)
+    assertTrue(refusedBy(pullsUrl("acme", "web", branch)), "the pulls builder refuses " + c)
+    assertTrue(refusedBy(checksUrl("acme", "web", branch)), "the checks builder refuses " + c)
+    // Second layer: the structural check refuses the URL that WOULD result.
+    assertFalse(
+      isAllowedGitHubUrl("https://api.github.com/repos/acme/web/pulls?state=open&per_page=20&head=acme:" + branch),
+      "isAllowedGitHubUrl refuses a pulls URL with " + c
+    )
+    assertFalse(
+      isAllowedGitHubUrl("https://api.github.com/repos/acme/web/commits/" + branch + "/check-runs?per_page=50"),
+      "isAllowedGitHubUrl refuses a checks URL with " + c
+    )
+  }
+  assertTrue(isValidProxyBranch("feature/x-1_2.3"), "an ordinary branch is fine")
+}
+
+test "the GitHub proxy request never follows a redirect" {
+  assertFalse(githubApiGetFollowsRedirects(), "a 3xx is an error: the bearer is never replayed to another host")
 }

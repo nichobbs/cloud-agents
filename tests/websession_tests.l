@@ -253,3 +253,61 @@ test "expectedOrigin follows the proxy's scheme over the Host header" {
   assertEqual(expectedOrigin("App.Example.org", ""), "http://app.example.org", "no proxy header: http, lower case")
   assertEqual(expectedOrigin("", "https"), "", "no host")
 }
+
+// ─── The origin rule for cookie-setting POSTs and the JSON content type ──────────
+func authPost(requireJson: in Bool, ct: in String, site: in String, origin: in String, referer: in String): Bool {
+  return authPostDecision(requireJson, ct, site, origin, referer, "app.example.org", "https", "").ok
+}
+
+test "isJsonContentType accepts application/json only, with or without parameters" {
+  assertTrue(isJsonContentType("application/json"), "plain")
+  assertTrue(isJsonContentType("application/json; charset=utf-8"), "with a charset")
+  assertTrue(isJsonContentType("Application/JSON"), "case")
+  assertFalse(isJsonContentType("text/plain"), "the form type a cross-site page can send")
+  assertFalse(isJsonContentType("text/plain;charset=UTF-8"), "with a charset")
+  assertFalse(isJsonContentType("application/x-www-form-urlencoded"), "a form")
+  assertFalse(isJsonContentType("multipart/form-data; boundary=x"), "a multipart form")
+  assertFalse(isJsonContentType("application/jsonp"), "a lookalike")
+  assertFalse(isJsonContentType("application/json-seq"), "another lookalike")
+  assertFalse(isJsonContentType(""), "none")
+}
+
+test "a cookie-setting POST is refused cross-site, however it is sent" {
+  assertTrue(authPost(true, "application/json", "same-origin", "https://app.example.org", ""), "the app's own fetch")
+  assertTrue(authPost(true, "application/json", "", "", ""), "a script that sends no browser headers")
+  assertTrue(authPost(true, "application/json", "none", "", ""), "a user-initiated navigation")
+  assertFalse(authPost(true, "application/json", "cross-site", "", ""), "Sec-Fetch-Site: cross-site")
+  assertFalse(authPost(true, "application/json", "same-site", "", ""), "a sibling site")
+  assertFalse(authPost(true, "application/json", "", "https://evil.example", ""), "a foreign Origin")
+  assertFalse(authPost(true, "application/json", "", "null", ""), "a sandboxed page's Origin")
+  assertFalse(authPost(true, "application/json", "", "", "https://evil.example/page"), "a foreign Referer with no Origin")
+  assertFalse(authPost(true, "text/plain", "same-origin", "https://app.example.org", ""), "same-origin but a form content type")
+  assertFalse(authPost(true, "text/plain", "", "", ""), "no browser headers but text/plain: the exchange wants JSON")
+  assertFalse(authPost(true, "", "same-origin", "https://app.example.org", ""), "no content type")
+  assertTrue(authPost(false, "", "same-origin", "https://app.example.org", ""), "a route with no body needs no content type")
+  assertFalse(authPost(false, "", "cross-site", "https://evil.example", ""), "but is still refused cross-site")
+}
+
+test "originDecision is the origin half of csrfDecision, with the token left out" {
+  assertTrue(originDecision("", "https://app.example.org", "", "app.example.org", "https", "").ok, "same origin")
+  assertFalse(originDecision("cross-site", "", "", "app.example.org", "https", "").ok, "cross-site")
+  assertFalse(originDecision("", "https://evil.example", "", "app.example.org", "https", "").ok, "foreign origin")
+  assertFalse(csrfDecision("POST", false, "", "https://app.example.org", "", "app.example.org", "https", "").ok, "csrfDecision still needs the token")
+  assertFalse(csrfDecision("POST", true, "", "https://evil.example", "", "app.example.org", "https", "").ok, "and the origin")
+  assertTrue(csrfDecision("GET", false, "cross-site", "https://evil.example", "", "app.example.org", "https", "").ok, "GET is not checked")
+}
+
+func streamName(c: in StreamCheck): String {
+  return match c {
+    case StreamNotSession -> "not-session"
+    case StreamRecheck -> "recheck"
+    case StreamCannotTell -> "cannot-tell"
+  }
+}
+
+test "an open stream fails closed when its web session cannot be identified" {
+  assertEqual(streamName(streamCheckFor(false, "")), "not-session", "a bearer or operator stream is not re-checked here")
+  assertEqual(streamName(streamCheckFor(false, "abc")), "not-session", "whatever the thread slot holds")
+  assertEqual(streamName(streamCheckFor(true, "")), "cannot-tell", "a web-session stream with no hash ends")
+  assertEqual(streamName(streamCheckFor(true, "abc")), "recheck", "a web-session stream with a hash is re-checked")
+}

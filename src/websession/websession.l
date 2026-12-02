@@ -367,29 +367,15 @@ func originAllowed(origin: in String, expected: in String, allowedCsv: in String
   return false
 }
 
-/// May a request authenticated by the session cookie proceed? Safe methods always.
-/// An unsafe method needs the per-session CSRF token (`tokenOk`: the header matched
-/// the session's stored hash), and, for what the browser volunteers, `Sec-Fetch-Site`
-/// must say same-origin (or none: a user-initiated navigation), and `Origin` (or, when
-/// it is absent, the `Referer`) must be this deployment's origin or one of
-/// `allowedCsv`. A client that sends neither (a script holding the cookie and the
-/// token) is admitted on the token alone.
-pub func csrfDecision(
-  method: in String,
-  tokenOk: in Bool,
-  secFetchSite: in String,
-  origin: in String,
-  referer: in String,
-  host: in String,
-  forwardedProto: in String,
-  allowedCsv: in String
+/// The origin half of the cross-site rule, for a request that is treated as unsafe
+/// whether or not its method is: `Sec-Fetch-Site` must say same-origin (or none: a
+/// user-initiated navigation), and `Origin` (or, when it is absent, the `Referer`) must
+/// be this deployment's origin or one of `allowedCsv`. A client that volunteers none of
+/// them (a script, curl) passes: this rule refuses what a browser says is cross-site,
+/// it does not demand that a browser say anything.
+pub func originDecision(
+  secFetchSite: in String, origin: in String, referer: in String, host: in String, forwardedProto: in String, allowedCsv: in String
 ): CsrfDecision {
-  if isSafeMethod(method) {
-    return okDecision()
-  }
-  if not tokenOk {
-    return refused("a missing or wrong " + csrfHeaderName + " header")
-  }
   val site = lowerInvariant(secFetchSite.trim())
   if site.length.toInt() > 0 and site != "same-origin" and site != "none" {
     return refused("the request is not same-origin (Sec-Fetch-Site: " + site + ")")
@@ -407,4 +393,85 @@ pub func csrfDecision(
     }
   }
   return okDecision()
+}
+
+/// Is `contentType` JSON (`application/json`, with or without parameters)? A cross-site
+/// HTML form can send only `text/plain`, `application/x-www-form-urlencoded` or
+/// `multipart/form-data`, so requiring this on a body-carrying route removes the form
+/// as a way to reach it.
+pub func isJsonContentType(contentType: in String): Bool {
+  val ct = lowerInvariant(contentType.trim())
+  if ct == "application/json" {
+    return true
+  }
+  return ct.startsWith("application/json;")
+}
+
+/// May an `/api/auth/*` POST that sets or clears the session cookie proceed? There is
+/// no session (and so no CSRF token) yet, so the rule is the origin rule alone, and,
+/// where the route reads a JSON body (`requireJson`), the JSON content type.
+pub func authPostDecision(
+  requireJson: in Bool,
+  contentType: in String,
+  secFetchSite: in String,
+  origin: in String,
+  referer: in String,
+  host: in String,
+  forwardedProto: in String,
+  allowedCsv: in String
+): CsrfDecision {
+  val d = originDecision(secFetchSite, origin, referer, host, forwardedProto, allowedCsv)
+  if not d.ok {
+    return d
+  }
+  if requireJson and not isJsonContentType(contentType) {
+    return refused("the body must be sent as application/json")
+  }
+  return okDecision()
+}
+
+/// May a request authenticated by the session cookie proceed? Safe methods always.
+/// An unsafe method needs the per-session CSRF token (`tokenOk`: the header matched
+/// the one derived from the session id) and the origin rule (`originDecision`).
+pub func csrfDecision(
+  method: in String,
+  tokenOk: in Bool,
+  secFetchSite: in String,
+  origin: in String,
+  referer: in String,
+  host: in String,
+  forwardedProto: in String,
+  allowedCsv: in String
+): CsrfDecision {
+  if isSafeMethod(method) {
+    return okDecision()
+  }
+  if not tokenOk {
+    return refused("a missing or wrong " + csrfHeaderName + " header")
+  }
+  return originDecision(secFetchSite, origin, referer, host, forwardedProto, allowedCsv)
+}
+
+// ─── Open streams ────────────────────────────────────────────────────────────
+/// What an open stream's periodic check does, from how its request authenticated.
+pub enum StreamCheck {
+  // Authenticated some other way (operator token, a bearer): nothing to re-check here.
+  case StreamNotSession
+  // Opened under a browser session: re-check it.
+  case StreamRecheck
+  // Opened under a browser session but the session cannot be identified now: end the stream.
+  case StreamCannotTell
+}
+
+/// `isWebSession`: the request was admitted by a browser session. `sessionHash`: the
+/// hash the thread recorded for it ("" when none is visible). A web-session stream
+/// whose hash is missing fails CLOSED.
+pub func streamCheckFor(isWebSession: in Bool, sessionHash: in String): StreamCheck {
+  if not isWebSession {
+    return StreamNotSession
+  }
+  if sessionHash.length.toInt() == 0 {
+    return StreamCannotTell
+  }
+  return StreamRecheck
 }

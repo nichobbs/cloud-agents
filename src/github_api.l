@@ -350,6 +350,14 @@ pub func httpGetWithBearer(url: in String, bearerToken: in String, userAgent: in
   }
 }
 
+/// Whether the GitHub proxy's request follows redirects. It never does: the bearer
+/// would be replayed to whatever host a 3xx names. Its own function so a test can pin
+/// it (the request itself needs the network).
+pub func githubApiGetFollowsRedirects(): Bool {
+  return false
+}
+
+
 /// GET an api.github.com URL with `bearerToken`, for the server-side GitHub proxy
 /// (CloudAgents.Proxy), with the guarantees that surface needs: the URL must begin
 /// `https://api.github.com/` (checked here as well as by the proxy's own allowlist),
@@ -366,7 +374,7 @@ pub func httpGetGitHubApi(url: in String, bearerToken: in String, userAgent: in 
     setMethod(req, "GET")
     setTimeout(req, requestTimeoutMillis)
     setReadWriteTimeout(req, requestTimeoutMillis)
-    setAllowAutoRedirect(req, false)
+    setAllowAutoRedirect(req, githubApiGetFollowsRedirects())
     setUserAgent(req, userAgent)
     setAccept(req, "application/json")
     headerSet(getHeaders(req), "Authorization", "Bearer " + bearerToken)
