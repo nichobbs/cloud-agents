@@ -33,7 +33,7 @@
 # for intended behaviour and should still be read/maintained — they just
 # can't be executed by any current `lyric` command.
 #
-# Requirements on PATH: `lyric`, `dotnet` (10.x).
+# Requirements on PATH: `lyric`, `dotnet` (11.x).
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

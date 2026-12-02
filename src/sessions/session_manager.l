@@ -713,7 +713,11 @@ pub func instanceId(): String {
   if not DotNetString.IsNullOrEmpty(host) {
     return host
   }
-  return Env.MachineName + "-" + toString(Env.ProcessId)
+  // Annotated locals: an unannotated extern property inside a multi-`+`
+  // expression trips the 0.7.16 builder check (lyric-lang#9603).
+  val machine: String = Env.MachineName
+  val pid: Int = Env.ProcessId
+  return machine + "-" + toString(pid)
 }
 
 /// The name a sweep on this instance takes stranded runs over under.

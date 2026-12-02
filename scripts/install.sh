@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # install.sh — one-command setup for Cloud Agents development.
 #
-# Installs the Lyric compiler (if not already on PATH), the .NET 10 SDK (if
+# Installs the Lyric compiler (if not already on PATH), the .NET 11 SDK (if
 # not already on PATH), and restores this project's NuGet dependencies.
 # Docker is required separately (for running actual sessions) but is not
 # installed by this script — see deploy/install-docker.sh for that.
@@ -180,12 +180,12 @@ install_dotnet() {
     return
   fi
 
-  say "Installing .NET 10 SDK to $DOTNET_DIR"
+  say "Installing .NET 11 SDK to $DOTNET_DIR"
   local tmp
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
   curl -fsSL https://dotnet.microsoft.com/download/dotnet/scripts/v1/dotnet-install.sh -o "$tmp/dotnet-install.sh"
-  bash "$tmp/dotnet-install.sh" --channel 10.0 --install-dir "$DOTNET_DIR"
+  bash "$tmp/dotnet-install.sh" --channel 11.0 --install-dir "$DOTNET_DIR"
 }
 
 install_lyric

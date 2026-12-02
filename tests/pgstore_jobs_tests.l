@@ -16,6 +16,7 @@ import Std.Testing
 import Std.Uuid
 import Db
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore
 import CloudAgents.PgStore.Jobs as Store
@@ -213,7 +214,7 @@ test "jobs round-trip their text forms and stay private to their owner and tenan
     "created with its session"
   )
   // Isolation.
-  val otherUser = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-pgj-other-" + uid())
+  val otherUser = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-pgj-other-" + uid())
   match Store.getScheduledJob(recurring.id, otherUser) {
     case Ok(None) -> ()
     case _ -> assertTrue(false, "another user in the tenant cannot read it")

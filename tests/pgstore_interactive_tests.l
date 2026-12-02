@@ -14,6 +14,7 @@ import Std.Environment
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore.Interactive as Store
 import CloudAgents.PgStore.Sessions as Sessions
@@ -256,7 +257,7 @@ test "artifacts: session and repository scoped, owner-only repository reads" {
   }
   assertEqualInt(repo.length.toInt(), 1, "only the repository-scoped one")
   assertEqual(repo[0].id, a2.id, "which one")
-  val other = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-pgi-other-" + uid())
+  val other = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-pgi-other-" + uid())
   match Store.getRepoArtifactById(a2.id, other) {
     case Ok(Some(_)) -> assertTrue(false, "another user must not read it")
     case Ok(None) -> ()
@@ -295,7 +296,7 @@ test "memory is capped per owner and repository, and updates always succeed" {
     case Ok(None) -> assertTrue(false, "missing")
     case Err(e) -> panic(dbErrorMessage(e))
   }
-  val other = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-pgi-other-" + uid())
+  val other = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-pgi-other-" + uid())
   val otherMem = match Store.listMemory(other, repo) { case Ok(v) -> v; case Err(e) -> panic(dbErrorMessage(e)) }
   assertEqualInt(otherMem.length.toInt(), 0, "memory is per owner")
 }

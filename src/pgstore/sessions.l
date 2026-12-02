@@ -28,6 +28,7 @@ import Std.Uuid
 import Db
 import CloudAgents.Auth
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.PgStore
 import CloudAgents.Repository
 import CloudAgents.SessionStore
@@ -360,7 +361,7 @@ pub func claimStrandedRuns(limit: in Int): Result[slice[CloudAgents.SessionStore
   var acc: slice[CloudAgents.SessionStore.StrandedRun] = []
   for k in keys {
     val id = CloudAgents.PgStore.col(k, "id")
-    val sc = CloudAgents.Pg.TenantScope(
+    val sc = CloudAgents.Scope.TenantScope(
       tenantId = CloudAgents.PgStore.col(k, "tenant_id"),
       userId = CloudAgents.PgStore.col(k, "user_id")
     )
@@ -406,7 +407,7 @@ pub func reapableWarmContainers(): Result[slice[CloudAgents.SessionStore.ReapTar
   var acc: slice[CloudAgents.SessionStore.ReapTarget] = []
   for k in keys {
     val id = CloudAgents.PgStore.col(k, "id")
-    val sc = CloudAgents.Pg.TenantScope(
+    val sc = CloudAgents.Scope.TenantScope(
       tenantId = CloudAgents.PgStore.col(k, "tenant_id"),
       userId = CloudAgents.PgStore.col(k, "user_id")
     )
@@ -505,7 +506,7 @@ pub func sessionRouteScope(sessionId: in String): Result[Option[CloudAgents.Pg.T
   }
   return Ok(
     value = Some(
-      value = CloudAgents.Pg.TenantScope(
+      value = CloudAgents.Scope.TenantScope(
         tenantId = CloudAgents.PgStore.col(rows[0], "tenant_id"),
         userId = CloudAgents.PgStore.col(rows[0], "user_id")
       )

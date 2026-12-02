@@ -25,6 +25,7 @@ import Std.Core
 import Std.Uuid
 import Db
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.PgStore
 import CloudAgents.Repository
 import CloudAgents.Db
@@ -216,7 +217,7 @@ pub func claimDueScheduledJobs(limit: in Int): Result[slice[CloudAgents.Reposito
   CloudAgents.PgStore.commit(u)?
   var acc: slice[CloudAgents.Repository.ClaimedJob] = []
   for k in keys {
-    val sc = CloudAgents.Pg.TenantScope(tenantId = c(k, "tenant_id"), userId = c(k, "user_id"))
+    val sc = CloudAgents.Scope.TenantScope(tenantId = c(k, "tenant_id"), userId = c(k, "user_id"))
     // The claim has committed: a failure reading the job back loses this one
     // firing (its slot is already advanced), never fires it twice.
     match getScheduledJob(c(k, "id"), sc) {

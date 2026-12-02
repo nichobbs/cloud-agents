@@ -67,12 +67,12 @@ Each stdout line is wrapped as data: `{"chunk":"..."}\n\n`. **As shipped, ANSI c
 
 2. Base Docker Image (Runner Environment with Lyric SDK)
 
-The runner container requires node for `claude-code` and the .NET 10 / Lyric SDK to compile, format, and test the Lyric code inside the sandbox.
+The runner container requires node for `claude-code` and the .NET 11 / Lyric SDK to compile, format, and test the Lyric code inside the sandbox.
 
 Dockerfile:
 
 ```dockerfile
-FROM mcr.microsoft.com/dotnet/sdk:10.0-slim
+FROM mcr.microsoft.com/dotnet/sdk:11.0
 RUN apt-get update && apt-get install -y git bash make python3 python3-pip curl \
     && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
     && apt-get install -y nodejs \

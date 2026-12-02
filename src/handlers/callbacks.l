@@ -851,7 +851,7 @@ func resolveArtifactRepoScope(id: in String, sc: in CloudAgents.Pg.TenantScope):
   if containsPathTraversal(repoKey) {
     return Err(Web.badRequest("this session's repository cannot be used to scope an artifact"))
   }
-  return Ok(ArtifactRepoScope(ownerScope = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = ownerRepo.userId), repoKey = repoKey))
+  return Ok(ArtifactRepoScope(ownerScope = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = ownerRepo.userId), repoKey = repoKey))
 }
 
 @generate(Json)
@@ -1228,7 +1228,7 @@ func resolveMemoryScope(id: in String, sc: in CloudAgents.Pg.TenantScope): Resul
   if repoKey.length == 0 {
     return Err(Web.badRequest("this session has no repository to scope memory to"))
   }
-  return Ok(SessionMemoryScope(ownerScope = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = ownerRepo.userId), repoKey = repoKey))
+  return Ok(SessionMemoryScope(ownerScope = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = ownerRepo.userId), repoKey = repoKey))
 }
 
 func memoryListFor(id: in String, sc: in CloudAgents.Pg.TenantScope): Result[MemoryListResponse, Web.ApiError] {
@@ -1605,7 +1605,7 @@ func resolveTaskScope(id: in String, sc: in CloudAgents.Pg.TenantScope): Result[
   if repoKey.length == 0 {
     return Err(Web.badRequest("this session has no repository to scope tasks to"))
   }
-  return Ok(SessionTaskScope(ownerScope = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = ownerRepo.userId), repoKey = repoKey))
+  return Ok(SessionTaskScope(ownerScope = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = ownerRepo.userId), repoKey = repoKey))
 }
 
 func taskSummaryOf(t: in CloudAgents.Repository.RepoTask): TaskSummary {

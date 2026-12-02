@@ -3,7 +3,7 @@ name        = "CloudAgents"
 version     = "0.1.0"
 authors     = ["Cloud Agents Developer"]
 license     = "MIT"
-description = "Cloud Agents backend API server written in Lyric targeting .NET 10"
+description = "Cloud Agents backend API server written in Lyric targeting .NET 11"
 
 [features]
 default = ["dotnet"]

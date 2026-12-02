@@ -13,6 +13,7 @@ import Std.Testing
 import Std.Uuid
 import Db
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore.Credentials as Vault
 import CloudAgents.PgStore.Library as Library
@@ -56,7 +57,7 @@ func freshUser(): String {
 }
 
 func us(userId: in String): CloudAgents.Pg.UserScope {
-  return CloudAgents.Pg.UserScope(userId = userId)
+  return CloudAgents.Scope.UserScope(userId = userId)
 }
 
 func put(userId: in String, name: in String, value: in String): Unit {
@@ -291,7 +292,7 @@ test "the vault is private to its user and follows them across tenants" {
   assertEqual(value(b, "SHARED_NAME"), "from-b", "b reads its own value")
   assertEqualInt(int(Vault.deleteCredential(us(b), "SHARED_NAME")), 1, "b deletes its own")
   assertEqual(value(a, "SHARED_NAME"), "from-a", "a's value survives b's delete")
-  val otherTenant = CloudAgents.Pg.TenantScope(
+  val otherTenant = CloudAgents.Scope.TenantScope(
     tenantId = "org:pgc-" + Std.Uuid.uuidToString(Std.Uuid.newUuid()),
     userId = a
   )

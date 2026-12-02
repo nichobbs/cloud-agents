@@ -109,7 +109,7 @@ The five follow-ups suggested in the first PR, implemented:
 `cloud-agents-shim` in their own condensed shim-builder stage (RUN
 instructions byte-identical to `docker/Dockerfile`'s canonical stage, so the
 layer cache builds it once) and ship it with the .NET runtime (copied from
-`mcr.microsoft.com/dotnet/runtime:10.0`, invariant globalization — no ICU).
+`mcr.microsoft.com/dotnet/runtime:11.0`, invariant globalization — no ICU).
 All five images therefore need the repo-root build context (compose,
 `build-docker.sh`, and the Build: header comments all updated — the same
 #601 change the claude image made first). Per-message registration into

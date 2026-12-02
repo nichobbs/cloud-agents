@@ -218,7 +218,7 @@ func graphIngestScope(orgId: in String): Result[CloudAgents.Pg.TenantScope, Web.
     case Ok(_) -> ()
     case Err(f) -> return Err(apiErrorOf(f))
   }
-  return Ok(value = CloudAgents.Pg.TenantScope(tenantId = orgId, userId = userId))
+  return Ok(value = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId))
 }
 
 func graphIngestStatusJson(updatedAt: in Option[String]): String {

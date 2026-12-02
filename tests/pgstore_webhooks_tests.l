@@ -13,6 +13,7 @@ import Std.Environment
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore
 import CloudAgents.PgStore.Webhooks as Hooks
@@ -135,7 +136,7 @@ test "webhooks: no duplicates, per user, newest first, delete" {
   val b = hook(Hooks.addWebhook(sc, "https://example.com/b"))
   setCreatedAt(sc, "webhooks", "id", a.id, "1700000001000")
   setCreatedAt(sc, "webhooks", "id", b.id, "1700000002000")
-  val other = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-pgw-other-" + uid())
+  val other = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-pgw-other-" + uid())
   hook(Hooks.addWebhook(other, "https://other.example.com/"))
   val mine = hooks(Hooks.listWebhooks(sc))
   assertEqualInt(mine.length.toInt(), 2, "only my webhooks")

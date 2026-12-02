@@ -7,6 +7,7 @@ package CloudAgents.LedgerImportTests
 import Std.Core
 import Std.Testing
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope, UserScope}
 import CloudAgents.Ledger.Model
 import CloudAgents.Ledger.Reconcile
 import CloudAgents.Ledger.Service
@@ -19,7 +20,7 @@ func ctx(): SessionContext {
     sessionId = "s1",
     ownerUserId = "u1",
     ownerRepo = "acme/shop",
-    tenantScope = TenantScope(tenantId = "personal:u1", userId = "u1")
+    tenantScope = CloudAgents.Scope.TenantScope(tenantId = "personal:u1", userId = "u1")
   )
 }
 

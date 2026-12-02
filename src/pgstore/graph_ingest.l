@@ -26,6 +26,7 @@ import Db
 import CloudAgents.Crypto
 import CloudAgents.GraphIngestOutbox
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.PgStore
 import CloudAgents.Repository
 import CloudAgents.Db
@@ -132,7 +133,7 @@ pub func claimDueGraphIngest(
   CloudAgents.PgStore.commit(u)?
   var acc: slice[CloudAgents.Repository.ClaimedGraphIngest] = []
   for k in keys {
-    val sc = CloudAgents.Pg.TenantScope(tenantId = c(k, "tenant_id"), userId = c(k, "user_id"))
+    val sc = CloudAgents.Scope.TenantScope(tenantId = c(k, "tenant_id"), userId = c(k, "user_id"))
     // The lease has committed: a failed read-back leaves the row for a
     // later drain once the lease runs out.
     match getGraphIngest(c(k, "id"), sc) {

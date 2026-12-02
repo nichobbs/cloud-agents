@@ -8,7 +8,7 @@
 # declared as NuGet packages in lyric.toml and fetched by `lyric restore` —
 # no sibling lyric-lang checkout or vendored package required.
 
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM mcr.microsoft.com/dotnet/sdk:11.0 AS build
 
 # The compiler version defaults to "" and resolves to the latest lyric-lang
 # release at build time, matching docker/Dockerfile and install.sh's own
@@ -74,7 +74,7 @@ COPY . .
 # which an image build doesn't have, so verify.sh is what's wired in here.
 RUN ./scripts/build-full.sh && ./scripts/verify.sh && ./scripts/write-build-info.sh
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0
+FROM mcr.microsoft.com/dotnet/aspnet:11.0
 RUN apt-get update && apt-get install -y --no-install-recommends docker.io \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /app

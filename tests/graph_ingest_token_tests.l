@@ -100,7 +100,7 @@ func orgWith(owner: in String, member: in String, role: in String): String {
 }
 
 func scopeOf(orgId: in String, userId: in String): CloudAgents.Pg.TenantScope {
-  return CloudAgents.Pg.TenantScope(tenantId = orgId, userId = userId)
+  return CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId)
 }
 
 func resolved(sc: in CloudAgents.Pg.TenantScope): String {

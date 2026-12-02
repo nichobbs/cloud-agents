@@ -2,14 +2,14 @@
 
 ## Toolchain
 
-The project compiles with the Lyric compiler (targets .NET 10).
+The project compiles with the Lyric compiler (targets .NET 11).
 
 ```sh
 # Lyric compiler (installs to ~/.lyric/bin)
 curl -fsSL https://raw.githubusercontent.com/nichobbs/lyric-lang/main/scripts/install.sh | sh
 
-# .NET 10 SDK (required to run the compiled output and tests)
-curl -fsSL https://dotnet.microsoft.com/download/dotnet/scripts/v1/dotnet-install.sh | sh -s -- --channel 10.0
+# .NET 11 SDK (required to run the compiled output and tests)
+curl -fsSL https://dotnet.microsoft.com/download/dotnet/scripts/v1/dotnet-install.sh | sh -s -- --channel 11.0
 export PATH="$HOME/.lyric/bin:$HOME/.dotnet:$PATH"
 export DOTNET_ROOT="$HOME/.dotnet"
 ```
@@ -901,7 +901,7 @@ Other compiler-level characteristics, independent of the above:
 Two ways to get a runnable Cloud Agents build:
 
 - **Development**: `./scripts/install.sh` installs Lyric (if not already on
-  `PATH`) and the .NET 10 SDK (if not already on `PATH`, skippable with
+  `PATH`) and the .NET 11 SDK (if not already on `PATH`, skippable with
   `SKIP_DOTNET`), then runs `lyric restore`. See the script's own header
   comment for env overrides (`LYRIC_VERSION`, `LYRIC_DIR`, `SKIP_RESTORE`).
 - **Release**: `.github/workflows/release.yml` (triggered by pushing a

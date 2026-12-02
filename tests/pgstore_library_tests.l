@@ -11,6 +11,7 @@ import Std.Environment
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Pg
+import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore.Library
 import CloudAgents.Repository
@@ -45,7 +46,7 @@ func migrate(): Unit {
 }
 
 func fresh(): CloudAgents.Pg.TenantScope {
-  return personalScope("gh-pgl-" + Std.Uuid.uuidToString(Std.Uuid.newUuid()))
+  return CloudAgents.Pg.personalScope("gh-pgl-" + Std.Uuid.uuidToString(Std.Uuid.newUuid()))
 }
 
 func joined(xs: in slice[String]): String {
@@ -197,7 +198,7 @@ test "update replaces grants; another user's update and delete match nothing" {
     1,
     "owner updates"
   )
-  val intruder = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-other-" + sc.userId)
+  val intruder = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-other-" + sc.userId)
   val hijack: slice[String] = ["STOLEN"]
   assertEqualInt(
     int(
@@ -300,8 +301,8 @@ test "library items are private to their user and tenant" {
     case Ok(_) -> ()
     case Err(e) -> assertTrue(false, dbErrorMessage(e))
   }
-  val sameTenantOtherUser = CloudAgents.Pg.TenantScope(tenantId = sc.tenantId, userId = "gh-x-" + sc.userId)
-  val otherTenantSameUser = CloudAgents.Pg.TenantScope(tenantId = "org-" + sc.userId, userId = sc.userId)
+  val sameTenantOtherUser = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-x-" + sc.userId)
+  val otherTenantSameUser = CloudAgents.Scope.TenantScope(tenantId = "org-" + sc.userId, userId = sc.userId)
   assertTrue(
     isNone(optSkill(CloudAgents.PgStore.Library.getSkill(s.id, sameTenantOtherUser))),
     "other user cannot read"
