@@ -113,6 +113,21 @@ pub func check(conn: in DbConnection): Result[Unit, String] {
         provisionHint()
     )
   }
+  // The audit trail is append-only by privilege: the service role must hold no
+  // way to change or remove an event (migration 0007, docs/security-events.md).
+  val auditWrite = match one(conn, "SELECT COALESCE(has_table_privilege(current_user, to_regclass('public.security_events'), 'UPDATE') OR " + "has_table_privilege(current_user, to_regclass('public.security_events'), 'DELETE') OR " + "has_table_privilege(current_user, to_regclass('public.security_events'), 'TRUNCATE') OR " + "has_any_column_privilege(current_user, to_regclass('public.security_events'), 'UPDATE'), false)::text AS bad")? {
+    case Some(r) -> flag(r, "bad")
+    case None -> false
+  }
+  if auditWrite {
+    return Err(
+      error = "service role '" + name + "' can UPDATE, DELETE or TRUNCATE public.security_events; the audit trail must be " +
+        "append-only (REVOKE UPDATE, DELETE, TRUNCATE ON public.security_events FROM " +
+        name +
+        ")" +
+        provisionHint()
+    )
+  }
   val want = CloudAgents.Pg.Schema.latestVersion()
   val have = match one(conn, "SELECT coalesce(max(version), '') AS v FROM public.schema_migrations") {
     case Ok(Some(r)) -> Db.dbGetString(r, "v")

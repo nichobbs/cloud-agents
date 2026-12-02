@@ -1,0 +1,798 @@
+//! The security audit trail's store, read endpoint and detections over live
+//! Postgres (docs/security-events.md): append-only by privilege, tenant
+//! isolation of reads (including crafted parameters), the failure cap, paging,
+//! the read authorisation matrix and the three detections on seeded data.
+//! Every test creates its own users, organisations and unique marker strings and
+//! filters to them, so the suite passes on a database that already holds other
+//! suites' rows.
+@test_module
+package CloudAgents.SecurityEventsStoreTests
+
+import Std.Core
+import Db as LyricDb
+import Std.Environment
+import Std.Testing
+import Std.Uuid
+import Web
+import CloudAgents.Audit
+import CloudAgents.Auth
+import CloudAgents.Db
+import CloudAgents.Pg
+import CloudAgents.Pg.Migrate
+import CloudAgents.Pg.SelfCheck
+import CloudAgents.PgStore.Orgs
+import CloudAgents.PgStore.SecurityEvents
+import CloudAgents.PgStore.Tenancy
+import CloudAgents.SecurityEvents
+
+func live(): Bool {
+  val ok = CloudAgents.Pg.serviceConfigured() and
+    Std.Environment.getVarOrDefault(CloudAgents.Pg.migrateDsnVar(), "").length.toInt() > 0
+  if ok {
+    migrate()
+    return true
+  }
+  assertTrue(
+    Std.Environment.getVarOrDefault("CLOUD_AGENTS_REQUIRE_LIVE_PG", "") != "1",
+    "CLOUD_AGENTS_REQUIRE_LIVE_PG=1 but LYRIC_CONFIG_DB_CONNECTION_URL or CLOUD_AGENTS_MIGRATE_DATABASE_URL is not set"
+  )
+  println("SKIP: security event tests need LYRIC_CONFIG_DB_CONNECTION_URL and CLOUD_AGENTS_MIGRATE_DATABASE_URL")
+  return false
+}
+
+func ownerConn(): LyricDb.DbConnection {
+  return match CloudAgents.Pg.connectDsn(Std.Environment.getVarOrDefault(CloudAgents.Pg.migrateDsnVar(), "")) {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+}
+
+func migrate(): Unit {
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  match CloudAgents.Pg.Migrate.migrate(conn) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("migrate failed: " + CloudAgents.Pg.pgErrorMessage(e))
+  }
+}
+
+func uid(): String {
+  return Std.Uuid.uuidToString(Std.Uuid.newUuid())
+}
+
+func newUser(tag: in String): String {
+  val u = "t-se-" + tag + "-" + uid()
+  match CloudAgents.PgStore.Tenancy.ensurePersonalTenant(u) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("provisioning failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  return u
+}
+
+func newOrg(ownerId: in String): String {
+  return match CloudAgents.PgStore.Orgs.createNativeOrg(ownerId, "se-" + uid().substring(0, 8)) {
+    case Ok(o) -> o.id
+    case Err(f) -> panic("createNativeOrg failed: " + CloudAgents.PgStore.Orgs.orgFailureMessage(f))
+  }
+}
+
+func addMember(ownerId: in String, orgId: in String, userId: in String, role: in String): Unit {
+  // Seed a membership directly: invitations need GitHub logins, which this suite
+  // does not need to exercise.
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  val params: slice[String] = [orgId, userId, role]
+  match conn.execute(LyricDb.sql("INSERT INTO memberships (tenant_id, user_id, role, source) VALUES (@p0, @p1, @p2, 'native')"), params) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("membership insert failed: " + e.message)
+  }
+}
+
+/// Act as `userId` in `tenantId` with `mechanism` (what the middleware stamps).
+func actAs(userId: in String, tenantId: in String, mechanism: in String): Unit {
+  CloudAgents.Auth.setCurrentUserId(userId)
+  if tenantId.length > 0 {
+    CloudAgents.Auth.setCurrentTenantId(tenantId)
+  }
+  CloudAgents.Auth.setCurrentMechanism(mechanism)
+}
+
+func ev(
+  tenant: in String, actor: in String, action: in Action, target: in String, outcome: in Outcome, source: in String
+): SecurityEvent {
+  return newEvent(tenant, actor, action, target, outcome, if isFailure(outcome) { RsInvalid } else { RsNone }, MechGitHubOAuth, source, "test-agent")
+}
+
+func isFailure(o: in Outcome): Bool {
+  return outcomeName(o) == "failure"
+}
+
+func store(e: in SecurityEvent, cap: in Int): Bool {
+  return storeCaps(e, cap, 1000000)
+}
+
+func storeCaps(e: in SecurityEvent, failureCap: in Int, successCap: in Int): Bool {
+  return match CloudAgents.PgStore.SecurityEvents.insertEvent(e, failureCap, successCap) {
+    case Ok(b) -> b
+    case Err(err) -> panic("insertEvent failed: " + CloudAgents.Db.dbErrorMessage(err))
+  }
+}
+
+/// Seed a row with an explicit age, as the owner role (the service role cannot
+/// choose a timestamp).
+func seed(
+  tenant: in String, actor: in String, action: in String, outcome: in String, mechanism: in String, source: in String, minutesAgo: in Int
+): Unit {
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  val params: slice[String] = [tenant, actor, action, source, outcome, mechanism, toString(minutesAgo)]
+  match conn.execute(LyricDb.sql("INSERT INTO security_events (occurred_at, tenant_id, actor, action, outcome, mechanism, source_xff_unverified) " + "VALUES (now() - (@p6::int * interval '1 minute'), NULLIF(@p0, ''), @p1, @p2, @p4, @p5, @p3)"), params) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("seed failed: " + e.message)
+  }
+}
+
+func query(
+  action: in String, outcome: in String, actor: in String, before: in String, limit: in String, tenant: in String
+): EventsQuery {
+  return EventsQuery(action = action, outcome = outcome, actor = actor, before = before, limit = limit, tenant = tenant)
+}
+
+func anyQuery(): EventsQuery {
+  return query("", "", "", "", "", "")
+}
+
+func listBody(q: in EventsQuery): String {
+  return match CloudAgents.SecurityEvents.listEventsHandler(q) {
+    case Ok(b) -> b
+    case Err(e) -> panic("list refused: " + toString(e.status))
+  }
+}
+
+func listStatus(q: in EventsQuery): Int {
+  return match CloudAgents.SecurityEvents.listEventsHandler(q) {
+    case Ok(_) -> 200
+    case Err(e) -> e.status
+  }
+}
+
+func detectionsBody(tenant: in String): String {
+  val q = DetectionsQuery(
+    tenant = tenant, lookbackHours = "", windowHours = "", minPriorSources = "", burstThreshold = "", burstMinutes = "", horizonHours = ""
+  )
+  return match CloudAgents.SecurityEvents.detectionsHandler(q) {
+    case Ok(b) -> b
+    case Err(e) -> panic("detections refused: " + toString(e.status))
+  }
+}
+
+func countAll(): Int {
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  val params: slice[String] = []
+  return match conn.query(LyricDb.sql("SELECT count(*)::text AS n FROM security_events"), params) {
+    case Ok(rows) -> if rows.length > 0 then parseCount(LyricDb.dbGetString(rows[0], "n")) else 0
+    case Err(e) -> panic("count failed: " + e.message)
+  }
+}
+
+func parseCount(s: in String): Int {
+  var n = 0
+  var i = 0
+  while i < s.length.toInt() {
+    n = n * 10 + (s.codeUnitAt(i) - 48)
+    i = i + 1
+  }
+  return n
+}
+
+/// The value of the string field `"name":"..."` in a flat JSON object text, "" if absent.
+func jsonString(body: in String, name: in String): String {
+  val key = "\"" + name + "\":\""
+  val i = body.indexOf(key)
+  if i < 0 {
+    return ""
+  }
+  val rest = body.substring(i + key.length.toInt(), body.length.toInt() - i - key.length.toInt())
+  val j = rest.indexOf("\"")
+  return rest.substring(0, j)
+}
+
+/// The `page-N` markers in a listing body, in the order they appear.
+func pageTargets(body: in String): String {
+  val key = "\"target\":\"page-"
+  var acc = ""
+  var rest = body
+  var guard = 0
+  while guard < 50 {
+    val i = rest.indexOf(key)
+    if i < 0 {
+      return acc
+    }
+    val after = i + key.length.toInt()
+    acc = acc + "[" + rest.substring(after, 1) + "]"
+    rest = rest.substring(after, rest.length.toInt() - after)
+    guard = guard + 1
+  }
+  return acc
+}
+
+// ─── Append-only by privilege ────────────────────────────────────────────────
+test "the service role can append and read events but UPDATE, DELETE and TRUNCATE are denied" {
+  if not live() {
+    return
+  }
+  val marker = "append-only-" + uid()
+  assertTrue(store(ev("", marker, ActAuthSuccess, "t", OutSuccess, "1.1.1.1"), 600), "INSERT works for the service role")
+  val conn = match CloudAgents.Pg.connectService() {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  defer {
+    conn.close()
+  }
+  val none: slice[String] = []
+  val rows = match conn.query(LyricDb.sql("SELECT count(*)::text AS n FROM security_events"), none) {
+    case Ok(r) -> r
+    case Err(e) -> panic("SELECT must work: " + e.message)
+  }
+  assertTrue(parseCount(LyricDb.dbGetString(rows[0], "n")) > 0, "SELECT works for the service role")
+  val mine: slice[String] = [marker]
+  match conn.execute(LyricDb.sql("UPDATE security_events SET target = 'tampered' WHERE actor = @p0"), mine) {
+    case Ok(_) -> assertTrue(false, "UPDATE must be denied")
+    case Err(e) -> assertTrue(e.message.contains("permission denied"), "UPDATE is permission denied, got: " + e.message)
+  }
+  match conn.execute(LyricDb.sql("DELETE FROM security_events WHERE actor = @p0"), mine) {
+    case Ok(_) -> assertTrue(false, "DELETE must be denied")
+    case Err(e) -> assertTrue(e.message.contains("permission denied"), "DELETE is permission denied, got: " + e.message)
+  }
+  match conn.execute(LyricDb.sql("DELETE FROM security_events"), none) {
+    case Ok(_) -> assertTrue(false, "a bulk DELETE must be denied")
+    case Err(e) -> assertTrue(e.message.contains("permission denied"), "bulk DELETE is permission denied, got: " + e.message)
+  }
+  match conn.execute(LyricDb.unsafeRawSql("TRUNCATE security_events"), none) {
+    case Ok(_) -> assertTrue(false, "TRUNCATE must be denied")
+    case Err(e) -> assertTrue(e.message.contains("permission denied"), "TRUNCATE is permission denied, got: " + e.message)
+  }
+  // The row survived all of it.
+  val after = match CloudAgents.PgStore.SecurityEvents.listEvents(
+    VisOperator(tenantFilter = ""),
+    EventFilter(action = "", outcome = "", actor = marker, before = "", limit = 10)
+  ) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqualInt(after.length.toInt(), 1, "the event is still there and unchanged")
+  assertEqual(after[0].target, "t", "unchanged")
+}
+
+test "the startup self-check passes for the provisioned service role, which holds no way to change the trail" {
+  if not live() {
+    return
+  }
+  val conn = match CloudAgents.Pg.connectService() {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  defer {
+    conn.close()
+  }
+  match CloudAgents.Pg.SelfCheck.check(conn) {
+    case Ok(_) -> assertTrue(true, "the provisioned service role passes the self-check")
+    case Err(m) -> assertTrue(false, "self-check failed: " + m)
+  }
+}
+
+// ─── Storing and shaping ─────────────────────────────────────────────────────
+test "a stored event round-trips with its sanitised fields" {
+  if not live() {
+    return
+  }
+  val marker = "rt-" + uid()
+  val e = newEvent("", marker, ActCredentialCreate, "credential:NAME\r\n=\"x", OutSuccess, RsNone, MechGitHubOAuth, "9.9.9.9\r\n, 8.8.8.8", "ua\r\n=\"y\"")
+  assertTrue(store(e, 600), "stored")
+  val rows = match CloudAgents.PgStore.SecurityEvents.listEvents(
+    VisOperator(tenantFilter = ""),
+    EventFilter(action = "", outcome = "", actor = marker, before = "", limit = 10)
+  ) {
+    case Ok(v) -> v
+    case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
+  }
+  assertEqualInt(rows.length.toInt(), 1, "one row")
+  assertEqual(rows[0].action, "credential_create", "action name")
+  assertEqual(rows[0].outcome, "success", "outcome")
+  assertEqual(rows[0].mechanism, "github_oauth", "mechanism")
+  assertEqual(rows[0].tenantId, "", "no tenant is empty text")
+  assertEqual(rows[0].target, "credential:NAME____x", "target sanitised")
+  assertEqual(rows[0].source, "9.9.9.9__, 8.8.8.8", "source as given, sanitised")
+  assertEqual(rows[0].userAgent, "ua____y_", "user agent sanitised")
+  assertTrue(rows[0].occurredAt.endsWith("Z") and rows[0].occurredAt.length.toInt() == 24, "UTC ISO timestamp: " + rows[0].occurredAt)
+}
+
+// ─── The failure cap ─────────────────────────────────────────────────────────
+test "failure events are capped per minute, successes are not, and the cap is database-side" {
+  if not live() {
+    return
+  }
+  val before = match CloudAgents.PgStore.SecurityEvents.recentFailureCount() {
+    case Ok(n) -> n
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val cap = before + 3
+  val tag = "cap-" + uid()
+  var stored = 0
+  var i = 0
+  while i < 8 {
+    if store(ev("", tag, ActAuthFailure, "p" + toString(i), OutFailure, "3.3.3.3"), cap) {
+      stored = stored + 1
+    }
+    i = i + 1
+  }
+  assertEqualInt(stored, 3, "exactly the room under the cap was used")
+  // A success event is never refused, even with the failure cap exhausted.
+  assertTrue(store(ev("", tag, ActAuthSuccess, "ok", OutSuccess, "3.3.3.3"), cap), "a success is not capped")
+  val rows = match CloudAgents.PgStore.SecurityEvents.listEvents(
+    VisOperator(tenantFilter = ""),
+    EventFilter(action = "", outcome = "", actor = tag, before = "", limit = 50)
+  ) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqualInt(rows.length.toInt(), 4, "3 failures and 1 success are stored")
+  // The handler-level writer reports the capped outcome and still returns.
+  val outcome = CloudAgents.SecurityEvents.recordEventCapped(ev("", tag, ActAuthFailure, "extra", OutFailure, "3.3.3.3"), cap, 1000000)
+  assertEqual(outcome, "rate_capped", "the writer reports a capped event")
+  val under = CloudAgents.SecurityEvents.recordEventCapped(ev("", tag, ActAuthSuccess, "extra", OutSuccess, "3.3.3.3"), cap, 1000000)
+  assertEqual(under, "stored", "a success under any cap is stored")
+}
+
+// ─── Reads: authorisation matrix and isolation ──────────────────────────────
+test "an org owner reads only their own org's events, however the request is shaped" {
+  if not live() {
+    return
+  }
+  val ownerA = newUser("ownerA")
+  val ownerB = newUser("ownerB")
+  val orgA = newOrg(ownerA)
+  val orgB = newOrg(ownerB)
+  val markA = "markerA" + uid().substring(0, 8)
+  val markB = "markerB" + uid().substring(0, 8)
+  assertTrue(store(ev(orgA, ownerA, ActOrgMemberRemove, markA, OutSuccess, "4.4.4.4"), 600), "A row")
+  assertTrue(store(ev(orgB, ownerB, ActOrgMemberRemove, markB, OutSuccess, "4.4.4.4"), 600), "B row")
+  assertTrue(store(ev("", ownerB, ActAuthFailure, "global-" + markB, OutFailure, "4.4.4.4"), 600), "tenantless row")
+
+  actAs(ownerA, orgA, "github_oauth")
+  val mine = listBody(anyQuery())
+  assertTrue(mine.contains(markA), "owner A sees A's row")
+  assertFalse(mine.contains(markB), "owner A does not see B's row")
+  assertFalse(mine.contains("global-" + markB), "owner A does not see tenantless rows")
+
+  assertEqualInt(listStatus(query("", "", "", "", "", orgB)), 403, "naming another org in the tenant parameter is refused")
+  assertEqualInt(listStatus(query("", "", "", "", "", "")), 200, "no tenant parameter is fine")
+  assertEqualInt(listStatus(query("", "", "", "", "", orgA)), 200, "naming one's own org is fine")
+  // Crafted values are bound parameters, never SQL.
+  val tricky = listBody(query("", "", ownerB, "", "", ""))
+  assertFalse(tricky.contains(markB), "filtering by B's owner as actor still shows no B rows")
+  val inject = listBody(query("", "", "x' OR '1'='1", "", "", ""))
+  assertFalse(inject.contains(markB), "an injection-shaped actor matches nothing")
+  assertFalse(inject.contains(markA), "and nothing else either")
+  assertEqualInt(listStatus(query("bogus_action", "", "", "", "", "")), 400, "unknown action is a 400")
+  assertEqualInt(listStatus(query("", "maybe", "", "", "", "")), 400, "unknown outcome is a 400")
+  assertEqualInt(listStatus(query("", "", "", "1 OR 1=1", "", "")), 400, "a non-numeric cursor is a 400")
+  assertEqualInt(listStatus(query("", "", "", "", "abc", "")), 200, "a non-numeric limit falls back to the default")
+
+  // The mirror image for B.
+  actAs(ownerB, orgB, "github_oauth")
+  val theirs = listBody(anyQuery())
+  assertTrue(theirs.contains(markB), "owner B sees B's row")
+  assertFalse(theirs.contains(markA), "owner B does not see A's row")
+}
+
+test "the read authorisation matrix: operator, owner, admin, member, non-member, open mode" {
+  if not live() {
+    return
+  }
+  val owner = newUser("owner")
+  val admin = newUser("admin")
+  val member = newUser("member")
+  val outsider = newUser("outsider")
+  val org = newOrg(owner)
+  addMember(owner, org, admin, "admin")
+  addMember(owner, org, member, "member")
+  val mark = "matrix" + uid().substring(0, 8)
+  assertTrue(store(ev(org, owner, ActOrgCreate, mark, OutSuccess, "5.5.5.5"), 600), "org row")
+  val otherOrg = newOrg(newUser("other"))
+  val otherMark = "matrixother" + uid().substring(0, 8)
+  assertTrue(store(ev(otherOrg, "someone", ActOrgCreate, otherMark, OutSuccess, "5.5.5.5"), 600), "other org row")
+  val tenantless = "matrixglobal" + uid().substring(0, 8)
+  assertTrue(store(ev("", "operator", ActOperatorTokenUse, tenantless, OutSuccess, "5.5.5.5"), 600), "tenantless row")
+
+  // The operator token sees everything, and may narrow to one tenant.
+  actAs("default", "", "operator_token")
+  val all = listBody(query("", "", "", "", "200", ""))
+  assertTrue(all.contains(mark) and all.contains(otherMark) and all.contains(tenantless), "operator sees every tenant and tenantless rows")
+  val narrowed = listBody(query("", "", "", "", "200", org))
+  assertTrue(narrowed.contains(mark), "operator narrowed to the org sees its row")
+  assertFalse(narrowed.contains(otherMark) or narrowed.contains(tenantless), "and only its rows")
+
+  // Owner and admin read the org's events.
+  actAs(owner, org, "github_oauth")
+  assertTrue(listBody(anyQuery()).contains(mark), "owner reads")
+  actAs(admin, org, "github_oauth")
+  assertTrue(listBody(anyQuery()).contains(mark), "admin reads")
+
+  // A plain member is refused (403); someone with no membership gets 404.
+  actAs(member, org, "github_oauth")
+  assertEqualInt(listStatus(anyQuery()), 403, "member is refused")
+  actAs(outsider, org, "github_oauth")
+  assertEqualInt(listStatus(anyQuery()), 404, "a non-member is told the organisation does not exist")
+
+  match CloudAgents.PgStore.Tenancy.ensurePersonalTenant("default") {
+    case Ok(_) -> ()
+    case Err(e) -> panic("provisioning default failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  // The operator identity in open mode (not the operator token) is an ordinary
+  // caller in its personal tenant: it must not read other tenants' rows.
+  actAs("default", "", "open_mode")
+  val open = listBody(anyQuery())
+  assertFalse(open.contains(mark) or open.contains(otherMark) or open.contains(tenantless), "open mode is not the operator")
+  assertEqualInt(listStatus(query("", "", "", "", "", org)), 403, "open mode cannot name another tenant")
+
+  // An import-token request never reaches here (the middleware refuses it), but
+  // if it did it would be an ordinary user, not the operator.
+  actAs(owner, org, "import_token")
+  assertTrue(listBody(anyQuery()).contains(mark), "an import-token stamp carries no operator power (owner scope only)")
+  assertFalse(listBody(anyQuery()).contains(otherMark), "and sees no other org")
+}
+
+// ─── Paging ──────────────────────────────────────────────────────────────────
+test "cursor pagination walks every row once, newest first, within the hard limit" {
+  if not live() {
+    return
+  }
+  val owner = newUser("pager")
+  val org = newOrg(owner)
+  var i = 0
+  while i < 5 {
+    assertTrue(store(ev(org, owner, ActCredentialUpdate, "page-" + toString(i), OutSuccess, "6.6.6.6"), 600), "seed " + toString(i))
+    i = i + 1
+  }
+  actAs(owner, org, "github_oauth")
+  var seen = ""
+  var cursor = ""
+  var pages = 0
+  var done = false
+  while not done and pages < 10 {
+    val body = listBody(query("credential_update", "", "", cursor, "2", ""))
+    pages = pages + 1
+    seen = seen + pageTargets(body)
+    val next = jsonString(body, "next")
+    if next.length == 0 {
+      done = true
+    } else {
+      cursor = next
+    }
+  }
+  assertEqualInt(pages, 3, "5 rows at 2 per page is 3 pages (2 + 2 + 1)")
+  assertEqual(seen, "[4][3][2][1][0]", "newest first, each exactly once, in order across pages")
+  // The page size is capped hard.
+  var many = 0
+  while many < 3 {
+    store(ev(org, owner, ActCredentialUpdate, "bulk", OutSuccess, "6.6.6.6"), 600)
+    many = many + 1
+  }
+  assertEqualInt(CloudAgents.Audit.clampLimit(1000000), 200, "the hard limit")
+  assertEqualInt(listStatus(query("", "", "", "", "1000000", "")), 200, "an absurd limit is accepted and clamped")
+}
+
+// ─── Detections ──────────────────────────────────────────────────────────────
+test "first-seen source: a known identity on a new address is reported, a known address is not" {
+  if not live() {
+    return
+  }
+  val tag = uid().substring(0, 8)
+  val orgOwner = newUser("det1")
+  val org = newOrg(orgOwner)
+  val otherOrg = newOrg(newUser("det1o"))
+  val actor = "alice-" + tag
+  val known = "src-known-" + tag
+  val fresh = "src-new-" + tag
+  seed(org, actor, "auth_success", "success", "github_oauth", known, 60 * 24 * 10)
+  seed(org, actor, "auth_success", "success", "github_oauth", known, 30)
+  seed(org, actor, "auth_success", "success", "github_oauth", fresh, 20)
+  // A brand-new identity has no history: not reported at the default minPrior of 1.
+  val newcomer = "newcomer-" + tag
+  seed(org, newcomer, "auth_success", "success", "github_oauth", "src-newcomer-" + tag, 10)
+  // The same actor name in another org, with its own history, must not leak in.
+  val leak = "src-leak-" + tag
+  seed(otherOrg, actor, "auth_success", "success", "github_oauth", "src-oldother-" + tag, 60 * 24 * 10)
+  seed(otherOrg, actor, "auth_success", "success", "github_oauth", leak, 5)
+
+  actAs(orgOwner, org, "github_oauth")
+  val mine = detectionsBody("")
+  assertTrue(mine.contains("\"sourceXffUnverified\":\"" + fresh + "\""), "the new address is reported: " + mine)
+  assertFalse(mine.contains(known), "the known address is not")
+  assertFalse(mine.contains("src-newcomer-" + tag), "an identity with no history is not reported by default")
+  assertFalse(mine.contains(leak), "another org's rows never enter an org's detections")
+  assertTrue(mine.contains("\"priorSources\":\"1\""), "the report says how many sources the identity had before")
+
+  actAs("default", "", "operator_token")
+  val op = detectionsBody("")
+  assertTrue(op.contains(fresh) and op.contains(leak), "the operator sees both orgs")
+  val opNarrow = detectionsBody(org)
+  assertTrue(opNarrow.contains(fresh) and not opNarrow.contains(leak), "and can narrow by tenant")
+}
+
+test "failed-auth burst: more than N failures from one source or against one identity within M minutes" {
+  if not live() {
+    return
+  }
+  val tag = uid().substring(0, 8)
+  val hot = "src-hot-" + tag
+  val cool = "src-cool-" + tag
+  val slow = "src-slow-" + tag
+  var i = 0
+  while i < 12 {
+    seed("", "anonymous", "auth_failure", "failure", "github_oauth", hot, 1 + i / 6)
+    i = i + 1
+  }
+  var k = 0
+  while k < 8 {
+    seed("", "anonymous", "auth_failure", "failure", "github_oauth", cool, 1 + k / 4)
+    k = k + 1
+  }
+  // 12 failures, but spread over hours: never more than a few in any 5 minutes.
+  var s = 0
+  while s < 12 {
+    seed("", "anonymous", "auth_failure", "failure", "github_oauth", slow, 30 + s * 60)
+    s = s + 1
+  }
+  val victim = "victim-" + tag
+  var v = 0
+  while v < 11 {
+    seed("", victim, "auth_failure", "failure", "github_oauth", "src-v" + toString(v) + "-" + tag, 2)
+    v = v + 1
+  }
+  actAs("default", "", "operator_token")
+  val body = detectionsBody("")
+  assertTrue(body.contains("\"dimension\":\"source\",\"key\":\"" + hot + "\",\"maxInWindow\":\"12\""), "12 from one source in a few minutes is a burst: " + body)
+  assertFalse(body.contains(cool), "8 is below the default threshold of 10")
+  assertFalse(body.contains(slow), "failures spread over hours are not a burst")
+  assertTrue(body.contains("\"dimension\":\"actor\",\"key\":\"" + victim + "\""), "failures against one identity from many sources are a burst")
+  // The thresholds are parameters.
+  val q = DetectionsQuery(tenant = "", lookbackHours = "", windowHours = "", minPriorSources = "", burstThreshold = "5", burstMinutes = "5", horizonHours = "")
+  val lowered = match CloudAgents.SecurityEvents.detectionsHandler(q) {
+    case Ok(b) -> b
+    case Err(e) -> panic("refused " + toString(e.status))
+  }
+  assertTrue(lowered.contains(cool), "with N = 5 the 8-failure source is a burst too")
+  assertFalse(lowered.contains(slow), "the spread-out source still is not")
+
+  // Failed authentication has no tenant: an org owner's detections never show it.
+  val owner = newUser("det2")
+  val org = newOrg(owner)
+  actAs(owner, org, "github_oauth")
+  assertFalse(detectionsBody("").contains(hot), "tenantless failures are operator-only")
+}
+
+test "operator-token use from a source never seen using it before" {
+  if not live() {
+    return
+  }
+  val tag = uid().substring(0, 8)
+  val home = "src-home-" + tag
+  val away = "src-away-" + tag
+  seed("", "operator", "operator_token_use", "success", "operator_token", home, 60 * 24 * 20)
+  seed("", "operator", "operator_token_use", "success", "operator_token", home, 15)
+  seed("", "operator", "operator_token_use", "success", "operator_token", away, 10)
+  actAs("default", "", "operator_token")
+  val body = detectionsBody("")
+  val i = body.indexOf("\"operatorNewSources\":[")
+  assertTrue(i >= 0, "the key is present")
+  val section = body.substring(i, body.length.toInt() - i)
+  assertTrue(section.contains(away), "a new address using the operator token is reported: " + section)
+  assertFalse(section.contains(home), "the usual address is not")
+  // An org owner sees none of it.
+  val owner = newUser("det3")
+  val org = newOrg(owner)
+  actAs(owner, org, "github_oauth")
+  assertFalse(detectionsBody("").contains(away), "operator-token use is operator-only")
+}
+
+test "detection parameters are clamped and a member is refused" {
+  if not live() {
+    return
+  }
+  val owner = newUser("det4")
+  val member = newUser("det4m")
+  val org = newOrg(owner)
+  addMember(owner, org, member, "member")
+  actAs(member, org, "github_oauth")
+  val q = DetectionsQuery(tenant = "", lookbackHours = "", windowHours = "", minPriorSources = "", burstThreshold = "", burstMinutes = "", horizonHours = "")
+  match CloudAgents.SecurityEvents.detectionsHandler(q) {
+    case Ok(_) -> assertTrue(false, "a member must not read detections")
+    case Err(e) -> assertEqualInt(e.status, 403, "member refused")
+  }
+  actAs(owner, org, "github_oauth")
+  val wild = DetectionsQuery(
+    tenant = "", lookbackHours = "-5", windowHours = "99999999", minPriorSources = "x", burstThreshold = "0", burstMinutes = "-1", horizonHours = ""
+  )
+  match CloudAgents.SecurityEvents.detectionsHandler(wild) {
+    case Ok(b) -> {
+      assertTrue(b.contains("\"lookbackHours\":1"), "lookback floored: " + b)
+      assertTrue(b.contains("\"windowHours\":720"), "window capped")
+      assertTrue(b.contains("\"minPriorSources\":1"), "unparseable falls back to the default")
+      assertTrue(b.contains("\"burstThreshold\":1"), "threshold floored")
+      assertTrue(b.contains("\"burstMinutes\":1"), "minutes floored")
+    }
+    case Err(e) -> assertTrue(false, "owner refused: " + toString(e.status))
+  }
+}
+
+// ─── Review fixes: success budget, de-duplication, self-check, global bucket ──
+func successCount(): Int {
+  return match CloudAgents.PgStore.SecurityEvents.recentSuccessCount() {
+    case Ok(n) -> n
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func rowsForActor(actor: in String, action: in String): Int {
+  val rows = match CloudAgents.PgStore.SecurityEvents.listEvents(
+    VisOperator(tenantFilter = ""),
+    EventFilter(action = action, outcome = "", actor = actor, before = "", limit = 200)
+  ) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  return rows.length.toInt()
+}
+
+test "success events have their own per-minute budget, separate from failures" {
+  if not live() {
+    return
+  }
+  val cap = successCount() + 2
+  val tag = "scap-" + uid()
+  var stored = 0
+  var i = 0
+  while i < 5 {
+    if storeCaps(ev("", tag, ActCredentialCreate, "c" + toString(i), OutSuccess, "7.7.7.7"), 1000000, cap) {
+      stored = stored + 1
+    }
+    i = i + 1
+  }
+  assertEqualInt(stored, 2, "exactly the room under the success cap was used")
+  assertTrue(storeCaps(ev("", tag, ActAuthFailure, "f", OutFailure, "7.7.7.7"), 1000000, cap), "an exhausted success budget does not block failures")
+  assertEqual(CloudAgents.SecurityEvents.recordEventCapped(ev("", tag, ActAuthSuccess, "x", OutSuccess, "7.7.7.7"), 1000000, cap), "rate_capped", "the writer reports it")
+}
+
+test "one identity with many spoofed sources writes one success row, and a capped write does not suppress later rows" {
+  if not live() {
+    return
+  }
+  val actor = "dd-" + uid()
+  val tenant = "personal:" + actor
+  CloudAgents.Auth.setRequestMeta("1.1.1.1", "ua")
+  assertEqual(CloudAgents.SecurityEvents.recordAuthSuccess(MechGitHubOAuth, actor, tenant, ""), "stored", "first request recorded")
+  var i = 0
+  while i < 6 {
+    CloudAgents.Auth.setRequestMeta("2.2.2." + toString(i), "ua")
+    assertEqual(CloudAgents.SecurityEvents.recordAuthSuccess(MechGitHubOAuth, actor, tenant, ""), "", "a spoofed source is a repeat")
+    i = i + 1
+  }
+  assertEqualInt(rowsForActor(actor, "auth_success"), 1, "exactly one row however many sources")
+  // The row keeps the first-seen source.
+  val rows = match CloudAgents.PgStore.SecurityEvents.listEvents(
+    VisOperator(tenantFilter = ""), EventFilter(action = "", outcome = "", actor = actor, before = "", limit = 5)
+  ) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(rows[0].source, "1.1.1.1", "first source recorded")
+  // The same identity in another tenant is a different key.
+  assertEqual(CloudAgents.SecurityEvents.recordAuthSuccess(MechGitHubOAuth, actor, tenant + "-other", ""), "stored", "tenant is part of the key")
+  // A write the success cap refuses must not reserve the key.
+  val actor2 = "dd2-" + uid()
+  CloudAgents.Auth.setRequestMeta("3.3.3.3", "ua")
+  assertEqual(CloudAgents.SecurityEvents.recordAuthSuccessWith(MechGitHubOAuth, actor2, "t", "", 1000000, successCount()), "rate_capped", "refused by the budget")
+  assertEqual(CloudAgents.SecurityEvents.recordAuthSuccessWith(MechGitHubOAuth, actor2, "t", "", 1000000, 1000000), "stored", "the next request is still recorded")
+  assertEqual(CloudAgents.SecurityEvents.recordAuthSuccessWith(MechGitHubOAuth, actor2, "t", "", 1000000, 1000000), "", "and then de-duplicated")
+}
+
+test "the de-duplication table refuses new keys when full instead of resetting live ones" {
+  if not live() {
+    return
+  }
+  val keys = CloudAgents.SecurityEvents.newRecentKeys()
+  val t0 = 1000000.toLong()
+  assertEqualInt(keys.reserve("a", t0, 1000.toLong(), 2), 1, "a reserved")
+  assertEqualInt(keys.reserve("b", t0, 1000.toLong(), 2), 1, "b reserved")
+  assertEqualInt(keys.reserve("c", t0, 1000.toLong(), 2), 2, "c refused: full")
+  assertEqualInt(keys.reserve("a", t0 + 10.toLong(), 1000.toLong(), 2), 0, "a is still live after the refusal: nothing was cleared")
+  assertEqualInt(keys.reserve("b", t0 + 10.toLong(), 1000.toLong(), 2), 0, "so is b")
+  keys.forget("a")
+  assertEqualInt(keys.reserve("c", t0 + 20.toLong(), 1000.toLong(), 2), 1, "a given-back reservation frees room")
+  assertEqualInt(keys.reserve("b", t0 + 1500.toLong(), 1000.toLong(), 2), 1, "after the ttl a key can be reserved again")
+}
+
+test "the self-check fails when the service role holds a column-level UPDATE on the trail" {
+  if not live() {
+    return
+  }
+  val owner = ownerConn()
+  val none: slice[String] = []
+  match owner.execute(LyricDb.unsafeRawSql("GRANT UPDATE (target) ON public.security_events TO cloudagents_app"), none) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("grant failed: " + e.message)
+  }
+  val svc = match CloudAgents.Pg.connectService() {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  val withGrant = CloudAgents.Pg.SelfCheck.check(svc)
+  match owner.execute(LyricDb.unsafeRawSql("REVOKE UPDATE (target) ON public.security_events FROM cloudagents_app"), none) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("revoke failed: " + e.message)
+  }
+  val without = CloudAgents.Pg.SelfCheck.check(svc)
+  svc.close()
+  owner.close()
+  match withGrant {
+    case Ok(_) -> assertTrue(false, "a column-level UPDATE grant must fail the self-check")
+    case Err(m) -> assertTrue(m.contains("security_events"), "names the table: " + m)
+  }
+  match without {
+    case Ok(_) -> assertTrue(true, "passes again once revoked")
+    case Err(m) -> assertTrue(false, "should pass after the revoke: " + m)
+  }
+}
+
+test "failed-auth burst: a global bucket catches rotating or absent sources and the shared anonymous actor" {
+  if not live() {
+    return
+  }
+  val tag = uid().substring(0, 8)
+  val owner = newUser("burstg")
+  val org = newOrg(owner)
+  var i = 0
+  while i < 12 {
+    seed(org, "anonymous", "auth_failure", "failure", "github_oauth", "rot-" + toString(i) + "-" + tag, 1)
+    i = i + 1
+  }
+  var j = 0
+  while j < 12 {
+    seed(org, "anonymous", "auth_failure", "failure", "github_oauth", "", 1)
+    j = j + 1
+  }
+  actAs(owner, org, "github_oauth")
+  val body = detectionsBody("")
+  assertTrue(body.contains("\"dimension\":\"global\""), "the global bucket reports the flood: " + body)
+  assertFalse(body.contains("\"dimension\":\"source\",\"key\":\"rot-"), "no single rotating source is a burst by itself")
+}
+
+test "an operator narrowed to a tenant still sees the operator-token detection, an org owner never does" {
+  if not live() {
+    return
+  }
+  val tag = uid().substring(0, 8)
+  val owner = newUser("opnarrow")
+  val org = newOrg(owner)
+  val home = "src-nhome-" + tag
+  val away = "src-naway-" + tag
+  seed("", "operator", "operator_token_use", "success", "operator_token", home, 60 * 24 * 20)
+  seed("", "operator", "operator_token_use", "success", "operator_token", away, 10)
+  actAs("default", "", "operator_token")
+  val narrowed = detectionsBody(org)
+  assertTrue(narrowed.contains(away), "the tenant filter does not hide tenant-less operator rows: " + narrowed)
+  actAs(owner, org, "github_oauth")
+  assertFalse(detectionsBody("").contains(away), "an org owner never sees it")
+}

@@ -1,0 +1,255 @@
+# Security events (audit trail)
+
+An append-only record of who authenticated, who changed what, and who was
+refused, with a one-line structured copy on stdout and three first detections
+over it. It exists so that "a new source starts authenticating, then probes
+permissions" leaves a trace that can be queried and shipped.
+
+Code: `src/audit/audit.l` (`CloudAgents.Audit`, pure), `src/pgstore/security_events.l`
+(`CloudAgents.PgStore.SecurityEvents`, storage and reads),
+`src/handlers/security_events.l` (`CloudAgents.SecurityEvents`, recording and
+the read routes). Migration `0007_security_events`. Tests:
+`tests/audit_tests.l` (pure), `tests/security_events_store_tests.l` and
+`tests/security_events_paths_tests.l` (live Postgres).
+
+## 1. Schema
+
+`public.security_events`, one row per event:
+
+| Column | Meaning |
+|---|---|
+| `id` | identity (`bigint`), also the pagination cursor |
+| `occurred_at` | database `now()` at insert |
+| `tenant_id` | the tenant the event belongs to; `NULL` when it has none |
+| `actor` | the user id; `operator` (operator identity), `maintenance` (maintenance token), or `anonymous` (identity unknown, e.g. a failed authentication) |
+| `action` | one of the closed set in section 4 |
+| `target` | an identifier: `credential:NAME`, `org:ID`, `user:ID role:admin`, `token:ID`, `invitation:ID`, `session:ID`, a route path for failed authentication. Never a value |
+| `outcome` | `success` or `failure` |
+| `reason` | for a failure, a class: `missing` (no Authorization header), `malformed` (a header with no usable bearer), `invalid` (credential rejected), `not_allowed` (credential fine, access refused); empty for a success |
+| `mechanism` | how the request authenticated, or tried to: `operator_token`, `github_oauth`, `import_token`, `maintenance_token`, `callback_token`, `open_mode`, or empty (no credential presented / not tied to one) |
+| `source_xff_unverified` | the `X-Forwarded-For` header text, sanitised. **Unverified**, see section 6 |
+| `user_agent` | the `User-Agent` header, sanitised |
+
+Every free-form field is passed through `CloudAgents.Audit.sanitize`: only
+printable ASCII (32 to 126) survives, everything else (CR, LF, tabs, NUL, DEL,
+any non-ASCII) becomes `_`, and so do `"`, `\` and `=`, the characters the log
+line's `key="value"` form depends on. Values are cut to a cap (actor and tenant
+128, target 200, source 120, user agent 200) before anything else happens.
+
+## 2. Append-only by privilege
+
+The service role `cloudagents_app` is granted `SELECT` and `INSERT` on the table
+and nothing else. It cannot `UPDATE`, `DELETE` or `TRUNCATE` a row, and the
+owner role (`cloudagents_owner`, used only by `--migrate`) is the only role that
+could. The startup self-check (`CloudAgents.Pg.SelfCheck`) refuses to serve if
+the service role ever holds `UPDATE`, `DELETE` or `TRUNCATE` on the table, so a
+later migration or manual grant cannot silently undo it. The live suite connects
+as the service role and shows `UPDATE`, `DELETE` and `TRUNCATE` fail with
+`permission denied`. `id` is an identity column, so `INSERT` needs no sequence
+grant.
+
+## 3. Tenancy
+
+One design: a **global table** with code-level filtering, the way
+`CloudAgents.PgStore.Orgs` authorises its global tables. Row-level security keyed
+on one tenant cannot express "events with no tenant" (a failed authentication
+happens before any identity is known) or "the operator reads every tenant". So:
+
+- every read takes a `CloudAgents.Audit.Visibility`: `VisOperator(tenantFilter)`
+  or `VisOrg(tenantId)`;
+- `VisOrg` renders a hard `tenant_id = <that org>` predicate, in the main query
+  and in every sub-query of a detection; an empty id renders `FALSE`;
+- the org is taken from the caller's validated request scope
+  (`CloudAgents.Auth.requestScope()`, which the auth middleware set only after
+  checking an active membership), never from a request parameter. A `tenant`
+  parameter naming a different org is refused with 403, not honoured.
+
+Events with no tenant (failed authentication, operator-token and maintenance
+use, membership syncs that span organisations) are visible to the operator only.
+An event about an organisation carries that organisation's id, so its owners and
+admins see it; an event about a user's own data (credentials, secrets) carries
+that user's personal tenant.
+
+A refused `X-CloudAgents-Org` header is recorded **without** the named
+organisation's tenant, so a stranger cannot write rows into another
+organisation's trail; the organisation appears in `target`. The same holds for
+organisation operations: a refusal is recorded in the organisation's tenant only
+when the caller is one of its active members (`Forbidden`, a right they lack);
+a non-member's refusal (`NotFound`) has no tenant, the attempted organisation in
+`target`, and is read by the operator only.
+
+## 4. Actions and where each is written
+
+The set is closed (`CloudAgents.Audit.Action`; `parseAction` is the only way to
+turn text into one). A write names an action by constant, never by string.
+
+| Action | Written by | Notes |
+|---|---|---|
+| `auth_success` | `admitRequest` (`src/main.l`) for OAuth, import-token and maintenance-token requests and open mode; `exchangeCode` (`src/handlers/oauth.l`) at sign-in | de-duplicated, section 5 |
+| `operator_token_use` | `admitRequest` | operator static token, also on maintenance routes where it is allowed; no tenant |
+| `auth_failure` | `admitRequest` (missing, malformed, invalid, not allowed; import token on a non-import route; non-member `X-CloudAgents-Org`); `exchangeCode` (rejected code, whitelist refusal); `authorizeCallbackToken` (`src/handlers/callbacks.l`, container callback bearer) | capped, section 5. Never the credential |
+| `import_token_create`, `import_token_revoke` | `createImportTokenHandler`, `revokeImportTokenHandler` (`src/handlers/imports.l`) | target is the token id and label, never the secret |
+| `credential_create`, `credential_update`, `credential_delete` | `putCredentialHandler`, `deleteCredentialHandler` (`src/handlers/credentials.l`) | target is the credential name. A write to an existing name is an update |
+| `secret_delivery` | `getSecretRequestHandler` (`src/handlers/callbacks.l`) | when the container is handed the value, once; failure if the credential is gone |
+| `secret_decision` | `answerSecretRequestHandler` | the human's approve or deny |
+| `org_create` | `createOrgHandler` (`src/handlers/orgs.l`) | |
+| `org_github_connect` | `connectGitHubOrgHandler` (`src/handlers/org_sync.l`) | success and refusals |
+| `org_member_role_change`, `org_member_remove` | `setRoleHandler`, `removeMemberHandler` | refusals for permission reasons are recorded as failures |
+| `org_membership_sync` | `syncAtSignIn`, `syncUser`, `suspend` (`src/handlers/org_sync.l`) | only when a sync changed or suspended something; no tenant (one sync can touch several organisations) |
+| `org_invitation_create`, `org_invitation_revoke`, `org_invitation_accept` | `createInvitationHandler`, `revokeInvitationHandler`, `acceptInvitationHandler` | target carries ids and roles, never the invitation token |
+| `graph_ingest_token_set`, `graph_ingest_token_clear` | `setGraphIngestTokenHandler`, `clearGraphIngestTokenHandler` | the token value is never recorded; a refused attempt is a failure row |
+| `freeze`, `unfreeze` | **reserved**, nothing writes them | for the tenant kill switch (nichobbs/cloud-agents#361). Its code records through `CloudAgents.SecurityEvents.recordOrgOk(orgId, ActFreeze, target)` or `recordRequestOk` |
+
+Recording never changes a response. The write uses its own unit
+(`PgStore.SecurityEvents.insertEvent`, committed at once), so a request that
+later fails or rolls back still leaves its event; any store failure is logged
+and swallowed.
+
+### Coverage
+
+Each action is tested from its real code path (`tests/security_events_paths_tests.l`)
+except:
+
+- `org_github_connect`, and the `exchangeCode` events: the handlers call GitHub.
+  Covered by the writer API only (`org_github_connect`); the sign-in events are
+  one-line calls in `exchangeCode`, not exercised offline.
+- `freeze`, `unfreeze`: reserved. Covered by the writer API.
+- `org_membership_sync`: covered through `syncUser`'s suspend path, not the
+  reconcile path (which needs a GitHub token).
+
+Not recorded, on purpose: successful container-callback authentication (a
+container polls constantly; the actions that matter record themselves), reads of
+the trail, and every request of an already-seen (mechanism, actor, source).
+
+## 5. Volume control
+
+- **Successful authentication is de-duplicated** by (mechanism, actor, tenant)
+  for 10 minutes per process. The source is **not** in the key: it is
+  client-controlled, so keying on it would let one valid identity write a row per
+  spoofed header. The row carries the first source of the window. The key is
+  reserved before the write and given back unless the row was stored, so a failed
+  or capped write never suppresses later rows. The table holds at most 4096 keys
+  in two generations; when the current generation is full new keys are
+  **refused** (their events go to stdout only, `store="dedupe_full"`), and live
+  keys are never cleared or evicted early.
+- **Two separate per-minute budgets, database-side**, both in the `INSERT`
+  statement: **600 failure rows** and **600 non-failure rows** per rolling minute
+  (`failureEventsPerMinute`, `successEventsPerMinute`), each with a partial index
+  on `occurred_at`. Beyond a budget the event is logged to stdout only
+  (`store="rate_capped"`) and one summary line (`AUDIT security_event_cap ...`)
+  is printed per budget per minute. Under a race a budget can be overshot by the
+  number of concurrent writers, never unboundedly. Tested with small budgets in
+  `tests/security_events_store_tests.l`.
+- **The failure budget can be exhausted.** An unauthenticated caller can send
+  enough failures to fill it, after which failure rows are **not guaranteed**
+  for the rest of that minute. The stdout line is written for every event
+  regardless and is the complete copy; ship it. No `rate_capped` row is
+  written (that would be another insert an attacker could trigger).
+
+## 6. Source address honesty
+
+`Lyric.Web`'s request has no peer address. The only source information is the
+`X-Forwarded-For` header, which the Caddy proxy in `deploy/` sets (Caddy does
+not trust an incoming one by default) but which any client can set when nothing
+trusted sits in front, and which, when Caddy is itself behind another proxy,
+carries that proxy's address unless that proxy is declared trusted (Caddy
+`trusted_proxies`). It is therefore stored as given, sanitised, in a column
+named `source_xff_unverified` and rendered under the same name on stdout and in
+the API. It is evidence for investigation and detection, never an access
+decision. "First-seen source" and "new source" below mean first-seen *header text*:
+they are advisory, since a client that can reach the service directly can
+present any value, and a spoofer can also pre-seed a source it later reuses.
+
+## 7. Stdout copy
+
+One line per event, written whether or not the row was stored:
+
+```
+AUDIT security_event action="credential_create" outcome="success" reason="" mechanism="github_oauth" actor="gh-123" tenant="personal:gh-123" target="credential:GITHUB_TOKEN" source_xff_unverified="203.0.113.9" user_agent="curl/8" store="stored"
+```
+
+Every value is double-quoted and cannot contain `"`, `\`, `=` or a line break.
+`store` is `stored`, `rate_capped` or `store_failed`. The line is a function of
+the same sanitised fields as the row, so whatever the row cannot contain, the
+line cannot.
+
+## 8. Read API
+
+Both routes are ordinary authenticated routes.
+
+`GET /api/security-events` : newest first. Query parameters: `limit` (default
+50, hard maximum 200), `before` (an event id, exclusive: pass the previous
+response's `next`), `action`, `outcome`, `actor` (exact match), and, for the
+operator only, `tenant`. The response is `{"events":[...],"next":"<id>"}`;
+`next` is present when a full page came back.
+
+`GET /api/security-events/detections` : the three detections, section 9.
+
+Who may read:
+
+| Caller | Result |
+|---|---|
+| operator token (`mechanism = operator_token`) | every tenant and tenant-less rows; `tenant` narrows |
+| owner or admin of the active organisation (`X-CloudAgents-Org`, default personal) | that organisation's rows only |
+| member of the active organisation | 403 |
+| not an active member | 404 (`organisation not found`, as the organisation routes) |
+| `tenant` naming another organisation (non-operator) | 403 |
+| open mode (`CLOUD_AGENTS_ALLOW_UNAUTHENTICATED=1`) | treated as an ordinary user of the operator identity's personal tenant, **not** as the operator |
+| import token or unauthenticated | refused by the auth middleware (403 / 401) |
+
+Reads are not themselves recorded (the operator-token use that authorised one
+is, once per source per window).
+
+## 9. Detections
+
+Pure SQL, computed only from rows the caller may see. Defaults and ranges are in
+`CloudAgents.Audit.defaultDetectionParams` / `clampDetectionParams`; every
+parameter is a query parameter of the detections route and is clamped, not
+rejected.
+
+1. **First-seen source for an identity** (`firstSeenSources`): `auth_success`
+   events in the last `windowHours` (24) whose (actor, source) pair has no
+   `auth_success` in the `lookbackHours` (720) before that window, for an actor
+   that had at least `minPriorSources` (1) other sources then. A brand-new
+   identity is not flagged at the default; pass `minPriorSources=0` to flag it.
+2. **Burst of failed authentication** (`failedAuthBursts`): over the last
+   `horizonHours` (24), `auth_failure` events counted in a sliding frame of
+   `burstMinutes` (5), per source and per known actor; a key is reported when a
+   frame held more than `burstThreshold` (10). Failures before an identity is
+   known share the actor `anonymous`, which is not counted as one identity, and
+   an absent or forged source is not counted as one source; a third **global**
+   bucket counts every visible failure in the frame so rotating, absent or forged
+   sources cannot spread a flood below the per-key thresholds.
+3. **Operator token from a new source** (`operatorNewSources`):
+   `operator_token_use` events in the last `windowHours` whose source has no
+   `operator_token_use` in the `lookbackHours` before that window. These rows
+   have no tenant, so only the operator sees this detection populated. An
+   operator narrowing with `tenant` does not hide them.
+
+No alerting or delivery: the routes return rows, and the stdout lines are what a
+log shipper alerts on.
+
+Cost bounds: the lookback is clamped to at most 720 hours, the window and
+horizon to 720, and every query is index-supported; there is no statement
+timeout beyond the connection's default, so a very large table makes the
+detections slow, not wrong (reviewed, accepted).
+
+## 10. Retention
+
+There is none in this change: the service role cannot delete, by design.
+Archiving or pruning is an owner-role operation (connect with
+`CLOUD_AGENTS_MIGRATE_DATABASE_URL`, `COPY ... TO` or `INSERT INTO archive ...
+SELECT`, then `DELETE FROM security_events WHERE occurred_at < ...`). A scheduled
+retention job, run as the owner role and not part of the API process, is future
+work. Until then the table grows by the number of recorded events (a few rows per
+user per session window plus failures, capped at 600 a minute).
+
+## 11. Not covered
+
+- Per-request success, successful container-callback authentication, and reads.
+- A verified peer address (section 6).
+- Cross-instance de-duplication: the key table is per process, so with several
+  API instances an identity can be recorded once per instance per window.
+- Alerting, retention, tamper-evidence beyond privileges (no hash chain: the
+  owner role can still change history).
+- The kill switch itself (`freeze`/`unfreeze`).

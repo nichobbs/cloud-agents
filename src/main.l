@@ -25,6 +25,8 @@ import CloudAgents.PgStore.Imports
 import CloudAgents.ImportHandlers
 import CloudAgents.Orgs
 import CloudAgents.OrgSync
+import CloudAgents.Audit
+import CloudAgents.SecurityEvents
 import CloudAgents.Scope
 import CloudAgents.Profiles
 import CloudAgents.Prompts
@@ -85,110 +87,186 @@ pub record AuthMiddleware {
 
 impl Web.Middleware for AuthMiddleware {
   func wrap(req: in Web.Request, next: in Web.Handler): Web.Response {
-    if req.path == "/api/health" or req.path.startsWith("/api/auth/") or CloudAgents.Auth.isContainerCallbackRoute(req.path) {
-      // These handlers never read the per-request identity, but stamp the
-      // operator id anyway so a pooled thread can't carry a previous
-      // request's identity into any future code on these paths (#420).
-      // Container-originated MCP-callback routes (docs/phase6-mcp-callbacks.md
-      // §5) authenticate themselves against the session's own callback
-      // bearer token in CloudAgents.Callbacks — they carry no user
-      // OAuth/static token to check here at all.
-      CloudAgents.Auth.setCurrentUserId(CloudAgents.Auth.operatorUserId())
-      return next.handle(req)
-    }
-    var apiToken = Env.GetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN")
-    if DotNetString.IsNullOrEmpty(apiToken) {
-      apiToken = ""
-    }
+    val forwardedFor = match Web.header(req, "X-Forwarded-For") { case Some(h) -> h; case None -> "" }
+    val userAgent = match Web.header(req, "User-Agent") { case Some(h) -> h; case None -> "" }
     val authHeader = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
-    // /api/maintenance/* is the operator control plane the maintenance poller
-    // calls: it has its own scoped credential and never admits an OAuth
-    // identity or open mode (CloudAgents.Auth.authorizeMaintenance).
-    if CloudAgents.Auth.isMaintenanceRoute(req.path) {
-      var maintToken = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN")
-      if DotNetString.IsNullOrEmpty(maintToken) {
-        maintToken = ""
-      }
-      var operatorSetting = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN")
-      if DotNetString.IsNullOrEmpty(operatorSetting) {
-        operatorSetting = ""
-      }
-      match CloudAgents.Auth.authorizeMaintenance(authHeader, maintToken, apiToken, operatorSetting) {
-        case Allowed(userId) -> {
-          match CloudAgents.PgStore.Tenancy.ensurePersonalTenant(userId) {
-            case Ok(_) -> ()
-            case Err(e) -> {
-              println("ERROR: could not provision the personal tenant for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
-              return Web.errorResponse(Web.internalError("database unavailable"))
-            }
-          }
-          CloudAgents.Auth.setCurrentUserId(userId)
-          return next.handle(req)
-        }
-        case Denied(e) -> return Web.errorResponse(Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
-      }
+    val orgHeader = match Web.header(req, CloudAgents.Auth.orgHeaderName()) { case Some(h) -> h; case None -> "" }
+    return match admitRequest(req.method, req.path, authHeader, orgHeader, forwardedFor, userAgent) {
+      case Some(e) -> Web.errorResponse(e)
+      case None -> next.handle(req)
     }
-    // An import token (docs/claude-session-import.md §5) acts for one user in
-    // one tenant, and only on the import routes: a leaked token cannot read
-    // sessions or start runs.
-    val bearer = if authHeader.startsWith("Bearer ") then authHeader.substring(7, authHeader.length.toInt() - 7).trim() else ""
-    if bearer.startsWith(CloudAgents.PgStore.Imports.importTokenPrefix) {
-      if not CloudAgents.Auth.isImportRoute(req.path) {
-        return Web.errorResponse(Web.forbidden("an import token can only call /api/imports/claude/*"))
-      }
-      match CloudAgents.PgStore.Imports.resolveImportToken(bearer) {
-        case Ok(Some(p)) -> {
-          CloudAgents.Auth.setCurrentUserId(p.userId)
-          CloudAgents.Auth.setCurrentTenantId(p.tenantId)
-          CloudAgents.Auth.setCurrentImportTokenId(p.tokenId)
-          return next.handle(req)
-        }
-        case Ok(None) -> return Web.errorResponse(Web.unauthorized("unknown or revoked import token"))
-        case Err(e) -> {
-          println("ERROR: could not resolve an import token: " + CloudAgents.Db.dbErrorMessage(e))
-          return Web.errorResponse(Web.internalError("database unavailable"))
-        }
-      }
+  }
+}
+
+/// The auth middleware's decision for one request, over plain values so it can be
+/// tested without a `Web.Request`: `None` admits the request (the caller then
+/// dispatches it, with the identity, organisation and mechanism of this request
+/// stamped on the thread), `Some(error)` refuses it. Every authentication
+/// outcome is recorded in the security audit trail (docs/security-events.md).
+pub func admitRequest(
+  method: in String, path: in String, authHeader: in String, orgHeader: in String, forwardedFor: in String, userAgent: in String
+): Option[Web.ApiError] {
+  // The client address text (X-Forwarded-For, UNVERIFIED: Lyric.Web's request has
+  // no peer address) and user agent, for the security audit trail
+  // (docs/security-events.md). Stamped before anything else so every event
+  // recorded during this request, here or in a handler, carries them.
+  CloudAgents.Auth.setRequestMeta(forwardedFor, userAgent)
+  if path == "/api/health" or path.startsWith("/api/auth/") or CloudAgents.Auth.isContainerCallbackRoute(path) {
+    // These handlers never read the per-request identity, but stamp the
+    // operator id anyway so a pooled thread can't carry a previous
+    // request's identity into any future code on these paths (#420).
+    // Container-originated MCP-callback routes (docs/phase6-mcp-callbacks.md
+    // §5) authenticate themselves against the session's own callback
+    // bearer token in CloudAgents.Callbacks — they carry no user
+    // OAuth/static token to check here at all.
+    CloudAgents.Auth.setCurrentUserId(CloudAgents.Auth.operatorUserId())
+    return None
+  }
+  var apiToken = Env.GetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN")
+  if DotNetString.IsNullOrEmpty(apiToken) {
+    apiToken = ""
+  }
+  // /api/maintenance/* is the operator control plane the maintenance poller
+  // calls: it has its own scoped credential and never admits an OAuth
+  // identity or open mode (CloudAgents.Auth.authorizeMaintenance).
+  if CloudAgents.Auth.isMaintenanceRoute(path) {
+    var maintToken = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN")
+    if DotNetString.IsNullOrEmpty(maintToken) {
+      maintToken = ""
     }
-    match CloudAgents.OAuth.authenticateRequest(req.path, authHeader, apiToken) {
+    var operatorSetting = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN")
+    if DotNetString.IsNullOrEmpty(operatorSetting) {
+      operatorSetting = ""
+    }
+    val maintBearer = match CloudAgents.Auth.extractBearerToken(authHeader) { case Some(t) -> t; case None -> "" }
+    match CloudAgents.Auth.authorizeMaintenance(authHeader, maintToken, apiToken, operatorSetting) {
       case Allowed(userId) -> {
-        // Tenant-owned rows reference the user's personal tenant, so it must
-        // exist before the request writes anything (cached per process).
         match CloudAgents.PgStore.Tenancy.ensurePersonalTenant(userId) {
           case Ok(_) -> ()
           case Err(e) -> {
             println("ERROR: could not provision the personal tenant for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
-            return Web.errorResponse(Web.internalError("database unavailable"))
+            return Some(value = Web.internalError("database unavailable"))
           }
         }
         CloudAgents.Auth.setCurrentUserId(userId)
-        // The active organisation (spec §5.2): the header's tenant if the
-        // user is an active member of it, otherwise refuse. No header, or the
-        // user's own personal tenant, leaves the personal scope in place.
-        val org = match Web.header(req, CloudAgents.Auth.orgHeaderName()) { case Some(h) -> h.trim(); case None -> "" }
-        if org.length > 0 and org != CloudAgents.Scope.personalTenantId(userId) {
-          match CloudAgents.PgStore.Orgs.isActiveMemberCached(userId, org) {
-            case Ok(true) -> CloudAgents.Auth.setCurrentTenantId(org)
-            case Ok(false) -> return Web.errorResponse(
-              Web.forbidden(
+        val viaMaintenanceToken = CloudAgents.Auth.maintenanceTokenUsable(maintToken, apiToken) and
+          CloudAgents.Auth.constantTimeEquals(maintBearer, maintToken)
+        if viaMaintenanceToken {
+          CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(CloudAgents.Audit.MechMaintenanceToken))
+          CloudAgents.SecurityEvents.recordAuthSuccess(CloudAgents.Audit.MechMaintenanceToken, "maintenance", "", path)
+        } else {
+          CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(CloudAgents.Audit.MechOperatorToken))
+          CloudAgents.SecurityEvents.recordAuthSuccess(CloudAgents.Audit.MechOperatorToken, "operator", "", path)
+        }
+        return None
+      }
+      case Denied(e) -> {
+        CloudAgents.SecurityEvents.recordAuthFailure(
+          CloudAgents.Audit.MechMaintenanceToken,
+          CloudAgents.SecurityEvents.reasonOfAuthError(e, authHeader.length > 0),
+          "",
+          "",
+          path
+        )
+        return Some(value = Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
+      }
+    }
+  }
+  // An import token (docs/claude-session-import.md §5) acts for one user in
+  // one tenant, and only on the import routes: a leaked token cannot read
+  // sessions or start runs.
+  val bearer = if authHeader.startsWith("Bearer ") then authHeader.substring(7, authHeader.length.toInt() - 7).trim() else ""
+  if bearer.startsWith(CloudAgents.PgStore.Imports.importTokenPrefix) {
+    if not CloudAgents.Auth.isImportRoute(path) {
+      CloudAgents.SecurityEvents.recordAuthFailure(
+        CloudAgents.Audit.MechImportToken, CloudAgents.Audit.RsNotAllowed, "", "", path
+      )
+      return Some(value = Web.forbidden("an import token can only call /api/imports/claude/*"))
+    }
+    match CloudAgents.PgStore.Imports.resolveImportToken(bearer) {
+      case Ok(Some(p)) -> {
+        CloudAgents.Auth.setCurrentUserId(p.userId)
+        CloudAgents.Auth.setCurrentTenantId(p.tenantId)
+        CloudAgents.Auth.setCurrentImportTokenId(p.tokenId)
+        CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(CloudAgents.Audit.MechImportToken))
+        CloudAgents.SecurityEvents.recordAuthSuccess(CloudAgents.Audit.MechImportToken, p.userId, p.tenantId, "token:" + p.tokenId)
+        return None
+      }
+      case Ok(None) -> {
+        CloudAgents.SecurityEvents.recordAuthFailure(
+          CloudAgents.Audit.MechImportToken, CloudAgents.Audit.RsInvalid, "", "", path
+        )
+        return Some(value = Web.unauthorized("unknown or revoked import token"))
+      }
+      case Err(e) -> {
+        println("ERROR: could not resolve an import token: " + CloudAgents.Db.dbErrorMessage(e))
+        return Some(value = Web.internalError("database unavailable"))
+      }
+    }
+  }
+  val oauthOn = CloudAgents.OAuth.oauthConfigured()
+  match CloudAgents.OAuth.authenticateRequest(path, authHeader, apiToken) {
+    case Allowed(userId) -> {
+      // Tenant-owned rows reference the user's personal tenant, so it must
+      // exist before the request writes anything (cached per process).
+      match CloudAgents.PgStore.Tenancy.ensurePersonalTenant(userId) {
+        case Ok(_) -> ()
+        case Err(e) -> {
+          println("ERROR: could not provision the personal tenant for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
+          return Some(value = Web.internalError("database unavailable"))
+        }
+      }
+      CloudAgents.Auth.setCurrentUserId(userId)
+      val mechanism = CloudAgents.Audit.successMechanism(
+        userId,
+        CloudAgents.Auth.operatorUserId(),
+        apiToken.length > 0 and bearer.length > 0 and CloudAgents.Auth.constantTimeEquals(bearer, apiToken)
+      )
+      CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(mechanism))
+      // The active organisation (spec §5.2): the header's tenant if the
+      // user is an active member of it, otherwise refuse. No header, or the
+      // user's own personal tenant, leaves the personal scope in place.
+      val org = orgHeader.trim()
+      if org.length > 0 and org != CloudAgents.Scope.personalTenantId(userId) {
+        match CloudAgents.PgStore.Orgs.isActiveMemberCached(userId, org) {
+          case Ok(true) -> CloudAgents.Auth.setCurrentTenantId(org)
+          case Ok(false) -> {
+            CloudAgents.SecurityEvents.record(
+              "", CloudAgents.SecurityEvents.actorLabel(userId), CloudAgents.Audit.ActAuthFailure, "org:" + org,
+              CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsNotAllowed
+            )
+            return Some(
+              value = Web.forbidden(
                 "you are not an active member of the organisation named in " + CloudAgents.Auth.orgHeaderName()
               )
             )
-            case Err(e) -> {
-              println("ERROR: could not check organisation membership for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
-              return Web.errorResponse(Web.internalError("database unavailable"))
-            }
+          }
+          case Err(e) -> {
+            println("ERROR: could not check organisation membership for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
+            return Some(value = Web.internalError("database unavailable"))
           }
         }
-        // A session imported from Claude Code is a read-only record
-        // (docs/claude-session-import.md §7.1).
-        match CloudAgents.ImportHandlers.readOnlyRefusal(req.method, req.path) {
-          case Some(e) -> return Web.errorResponse(e)
-          case None -> ()
-        }
-        return next.handle(req)
       }
-      case Denied(e) -> return Web.errorResponse(Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
+      CloudAgents.SecurityEvents.recordAuthSuccess(
+        mechanism, CloudAgents.SecurityEvents.actorLabel(userId), CloudAgents.Auth.requestScope().tenantId, ""
+      )
+      // A session imported from Claude Code is a read-only record
+      // (docs/claude-session-import.md §7.1).
+      match CloudAgents.ImportHandlers.readOnlyRefusal(method, path) {
+        case Some(e) -> return Some(value = e)
+        case None -> ()
+      }
+      return None
+    }
+    case Denied(e) -> {
+      CloudAgents.SecurityEvents.recordAuthFailure(
+        CloudAgents.Audit.attemptedMechanism(false, bearer, CloudAgents.PgStore.Imports.importTokenPrefix, oauthOn),
+        CloudAgents.SecurityEvents.reasonOfAuthError(e, authHeader.length > 0),
+        "",
+        "",
+        path
+      )
+      return Some(value = Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
     }
   }
 }
@@ -1025,6 +1103,45 @@ record RouteClearImportTombstone {
 impl Web.Handler for RouteClearImportTombstone {
   func handle(req: in Web.Request): Web.Response {
     return unitResp(CloudAgents.ImportHandlers.clearImportTombstoneHandler(pparam(req, "ccr")))
+  }
+}
+
+// ─── CloudAgents.SecurityEvents routes (security_events.l) ─────────────────
+// Reads of the security audit trail (docs/security-events.md). Authorisation is
+// inside the handlers: the operator token reads every tenant, an owner or admin
+// of the active organisation reads that organisation's rows.
+record RouteListSecurityEvents {
+}
+
+impl Web.Handler for RouteListSecurityEvents {
+  func handle(req: in Web.Request): Web.Response {
+    val q = CloudAgents.SecurityEvents.EventsQuery(
+      action = qparam(req, "action"),
+      outcome = qparam(req, "outcome"),
+      actor = qparam(req, "actor"),
+      before = qparam(req, "before"),
+      limit = qparam(req, "limit"),
+      tenant = qparam(req, "tenant")
+    )
+    return jsonStringResp(CloudAgents.SecurityEvents.listEventsHandler(q))
+  }
+}
+
+record RouteSecurityEventDetections {
+}
+
+impl Web.Handler for RouteSecurityEventDetections {
+  func handle(req: in Web.Request): Web.Response {
+    val q = CloudAgents.SecurityEvents.DetectionsQuery(
+      tenant = qparam(req, "tenant"),
+      lookbackHours = qparam(req, "lookbackHours"),
+      windowHours = qparam(req, "windowHours"),
+      minPriorSources = qparam(req, "minPriorSources"),
+      burstThreshold = qparam(req, "burstThreshold"),
+      burstMinutes = qparam(req, "burstMinutes"),
+      horizonHours = qparam(req, "horizonHours")
+    )
+    return jsonStringResp(CloudAgents.SecurityEvents.detectionsHandler(q))
   }
 }
 
@@ -2487,6 +2604,8 @@ pub func main(): Unit {
   router = Web.addPost(router, "/api/imports/tokens", RouteCreateImportToken())
   router = Web.addDelete(router, "/api/imports/tokens/{tid}", RouteRevokeImportToken())
   router = Web.addDelete(router, "/api/imports/tombstones/{ccr}", RouteClearImportTombstone())
+  router = Web.addGet(router, "/api/security-events", RouteListSecurityEvents())
+  router = Web.addGet(router, "/api/security-events/detections", RouteSecurityEventDetections())
   router = Web.addGet(router, "/api/orgs", RouteListOrgs())
   router = Web.addPost(router, "/api/orgs", RouteCreateOrg())
   router = Web.addPost(router, "/api/orgs/github", RouteConnectGitHubOrg())

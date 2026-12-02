@@ -24,6 +24,7 @@ package CloudAgents.OAuth
 
 import Std.Core
 import Web
+import CloudAgents.Audit
 import CloudAgents.Auth
 import CloudAgents.Crypto
 import CloudAgents.GitHubApi
@@ -32,6 +33,7 @@ import CloudAgents.Repository
 import CloudAgents.PgStore.Orgs
 import CloudAgents.OrgSync
 import CloudAgents.Scope
+import CloudAgents.SecurityEvents
 import CloudAgents.SessionStore
 import CloudAgents.Db
 import extern System.Environment as Env
@@ -305,6 +307,9 @@ pub func exchangeCode(req: in ExchangeRequest): Result[TokenGrant, Web.ApiError]
       case Ok(_) -> ()
       case Err(_) -> ()
     }
+    CloudAgents.SecurityEvents.recordAuthFailure(
+      CloudAgents.Audit.MechGitHubOAuth, CloudAgents.Audit.RsInvalid, "", "", "sign-in"
+    )
     val detail = exchangeErrorFromJson(body)
     val reason = if detail.length > 0 { detail } else { "no access token in GitHub's response" }
     return Err(Web.badRequest("GitHub rejected the authorization code: " + reason))
@@ -320,6 +325,11 @@ pub func exchangeCode(req: in ExchangeRequest): Result[TokenGrant, Web.ApiError]
     case Allowed(userId) -> {
       val vault = CloudAgents.Scope.userScope(userId)
       recordLogin(userId, identity)
+      // The sign-in itself is a security event (not de-duplicated: sign-ins are rare).
+      CloudAgents.SecurityEvents.recordWithMechanism(
+        CloudAgents.Scope.personalTenantId(userId), userId, CloudAgents.Audit.ActAuthSuccess, "sign-in",
+        CloudAgents.Audit.OutSuccess, CloudAgents.Audit.RsNone, CloudAgents.Audit.MechGitHubOAuth
+      )
       // Reconcile GitHub organisation memberships with the fresh token
       // (docs/phase11-postgres-tenancy.md §6.2); best-effort.
       CloudAgents.OrgSync.syncAtSignIn(userId, token)
@@ -385,7 +395,17 @@ pub func exchangeCode(req: in ExchangeRequest): Result[TokenGrant, Web.ApiError]
     }
     // Web.unauthorized is the closest proven response helper (this codebase
     // has no Web.forbidden call site to pattern-match against).
-    case Denied(e) -> return Err(Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
+    case Denied(e) -> {
+      // A valid GitHub identity that the whitelist refuses: the actor is known.
+      CloudAgents.SecurityEvents.recordAuthFailure(
+        CloudAgents.Audit.MechGitHubOAuth,
+        CloudAgents.Audit.RsNotAllowed,
+        CloudAgents.Auth.userIdForGitHubId(identity.githubId),
+        "",
+        "sign-in"
+      )
+      return Err(Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
+    }
   }
 }
 
