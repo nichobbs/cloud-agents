@@ -169,6 +169,11 @@ The repo builds, tests and packages on Lyric 0.7.16 with .NET 11 (CI, the
 Dockerfiles and `dist/CloudAgents.Native` all target .NET 11). 0.7.16 turned on
 a strict internal check (`I0002`, "the builder has no case for a call the
 checker did not resolve") that rejects valid code earlier releases accepted.
+`MIN_LYRIC_VERSION` is 0.7.16: the NuGet libraries float (`"*"`) and now resolve to a release
+that supports `net11.0` only, so an older compiler (which restores for `net10.0`) fails restore with
+`NU1202` before it reaches the source. The source itself still builds on older compilers when the
+libraries are pinned.
+
 Two patterns to avoid:
 
 - **Constructing a record through a type alias.** `CloudAgents.Pg` re-exports
