@@ -40,6 +40,10 @@ test "proxyEnvForPolicy only emits proxy vars for restricted, when a proxy is se
   assertEqualInt(proxyEnvForPolicy("").length.toInt(), 7, "no profile gets the restricted proxy vars")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_EGRESS_NO_PROXY", "internal.example, 10.1.2.3")
   assertEqual(proxyEnvForPolicy("restricted")[4], "NO_PROXY=api,proxy,localhost,127.0.0.1,internal.example,10.1.2.3", "operator additions are appended, trimmed")
+  // 'full' and 'none' stay free of proxy vars even with a proxy configured: a full session
+  // must not be forced through the allowlist, and a none session has no route to it.
+  assertEqualInt(proxyEnvForPolicy("full").length.toInt(), 0, "'full' emits no proxy vars even with a proxy configured")
+  assertEqualInt(proxyEnvForPolicy("none").length.toInt(), 0, "'none' emits no proxy vars even with a proxy configured")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_EGRESS_NO_PROXY", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_EGRESS_PROXY", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_CALLBACK_API_URL", "")
@@ -409,4 +413,14 @@ test "hostOfUrl and noProxyList build the direct-connection list" {
   assertEqual(hostOfUrl(""), "", "empty")
   assertEqual(noProxyList("http://api:8080", "http://egress-proxy:3128", ""), "api,egress-proxy,localhost,127.0.0.1", "defaults")
   assertEqual(noProxyList("", "", " a , ,b"), "localhost,127.0.0.1,a,b", "extras trimmed, blanks dropped")
+}
+
+test "callbackUnreachableWarning fires only for a restricted session with callbacks on and no callback URL" {
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
+  assertTrue(callbackUnreachableWarning("restricted", true, "").length > 0, "restricted + callbacks + no URL warns")
+  assertTrue(callbackUnreachableWarning("", true, "").length > 0, "no profile resolves to restricted and warns")
+  assertEqual(callbackUnreachableWarning("restricted", true, "http://callback-gateway:8080"), "", "a configured URL does not warn")
+  assertEqual(callbackUnreachableWarning("restricted", false, ""), "", "callbacks off does not warn")
+  assertEqual(callbackUnreachableWarning("full", true, ""), "", "full reaches host.docker.internal; no warning")
+  assertEqual(callbackUnreachableWarning("none", true, ""), "", "none has its own callback network rule; no warning here")
 }

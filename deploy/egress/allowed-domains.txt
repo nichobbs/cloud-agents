@@ -33,7 +33,11 @@ models.dev
 github.com
 api.github.com
 codeload.github.com
-.githubusercontent.com
+# Named, not `.githubusercontent.com`: that wildcard also covers gist.githubusercontent.com
+# and other user-content hosts. These three serve repository files and release assets.
+raw.githubusercontent.com
+objects.githubusercontent.com
+release-assets.githubusercontent.com
 cli.github.com
 
 # ── Package registries ───────────────────────────────────────────────────────

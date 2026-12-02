@@ -323,6 +323,36 @@ pub func callbackApiUrl(): String {
   return url
 }
 
+/// The raw CLOUD_AGENTS_CALLBACK_API_URL ("" when unset), without callbackApiUrl()'s default.
+pub func callbackApiUrlConfigured(): String {
+  val url = Env.GetEnvironmentVariable("CLOUD_AGENTS_CALLBACK_API_URL")
+  if DotNetString.IsNullOrEmpty(url) {
+    return ""
+  }
+  return url
+}
+
+/// A warning for the one callback misconfiguration that silently breaks every
+/// restricted session: callbacks are on, the session is restricted, and
+/// CLOUD_AGENTS_CALLBACK_API_URL is unset, so the container is told to call
+/// `host.docker.internal`, which the internal agent network cannot reach.
+/// "" when there is nothing to warn about. `callbackUrlEnv` is the raw
+/// variable value (not callbackApiUrl(), which substitutes the default).
+pub func callbackUnreachableWarning(policyRaw: in String, callbacksOn: in Bool, callbackUrlEnv: in String): String {
+  if not callbacksOn {
+    return ""
+  }
+  if effectivePolicy(policyRaw) != "restricted" {
+    return ""
+  }
+  if callbackUrlEnv.length > 0 {
+    return ""
+  }
+  return "WARNING: CLOUD_AGENTS_CALLBACK_API_URL is not set, so a restricted session is told to call " +
+    "http://host.docker.internal:8080, which the internal agent network cannot reach; its MCP callbacks will fail. " +
+    "Set it to the callback gateway (http://callback-gateway:8080 in the shipped compose files)."
+}
+
 /// networkModeForPolicy, extended to admit outbound calls to the host
 /// callback API for a "none" (fully isolated) session when callbacks are
 /// enabled — exactly enough to reach the callback origin, and nothing else

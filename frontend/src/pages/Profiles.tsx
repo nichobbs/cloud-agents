@@ -323,8 +323,10 @@ export function Profiles() {
         {networkPolicy === 'restricted' && (
           <div style={hintStyle}>
             Restricted containers can reach only the hosts on the deployment's egress allowlist (model
-            providers, GitHub, package registries and the callback API by default) through the egress
-            proxy; everything else is blocked.
+            providers, GitHub and the common package registries by default) through the egress
+            proxy; everything else is blocked. The callback gateway is reached directly, not through the
+            allowlist. Allowed hosts can still receive data, so an allowlisted GitHub or model API is not
+            a sealed channel.
           </div>
         )}
 

@@ -363,11 +363,11 @@ pub func isSafeRepoUrl(url: in String): Bool {
 /// through it, and the actual SSRF happened later, at `git clone` time,
 /// inside the session's Docker container. Unlike the webhook path the
 /// literal blocklist is reused from, there is no secondary backstop here for
-/// the common case: a session's default `network_policy` is `'full'`
-/// (unrestricted bridge network — see `createRunnerContainer` in
-/// docker_manager.l) unless its profile explicitly sets
-/// `'restricted'`/`'none'`, so this is the only control against
-/// metadata-endpoint SSRF via `git clone` today.
+/// the common case: a profile that stores `'full'` gets an unrestricted bridge
+/// network (see `createRunnerContainer` in docker_manager.l), and a
+/// restricted session's proxy only denies private destinations once the clone
+/// is already inside the container, so this is the control that rejects a
+/// metadata-endpoint `repoUrl` up front.
 /// `CloudAgents.NetworkPolicy.isBlockedResolvedHost`'s own doc comment
 /// covers the residual TOCTOU/DNS-rebinding risk this still can't close.
 pub func isBlockedRepoHost(url: in String): Bool {
