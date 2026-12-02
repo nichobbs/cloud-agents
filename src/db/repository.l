@@ -609,7 +609,9 @@ pub record ProfileList {
 
 /// The network policy a session's profile pins. Drives the container's
 /// NetworkMode in CloudAgents.Docker. Consistent with decryptedCredentialsForProfile
-/// (#231): an empty profileId means "no profile" -> "full" (legacy default),
+/// (#231): an empty profileId means "no profile" -> the deployment default
+/// (CLOUD_AGENTS_DEFAULT_NETWORK_POLICY, restricted unless set; "full" is only ever
+/// an explicit profile value),
 /// but a non-empty profileId that can't be resolved fails closed to "none"
 /// (isolated), so a session whose profile was deleted doesn't silently regain
 /// full network access.

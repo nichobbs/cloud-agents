@@ -390,9 +390,10 @@ pub func dockerTransportFor(hostPortVar: in Option[String]): DockerTransport {
 // `CloudAgents.Webhooks.isBlockedWebhookHost`). A public DNS name an
 // attacker controls (e.g. `evil.example.com` -> `169.254.169.254`) sails
 // straight through that check — the SSRF only happens later, at `git clone`
-// time, inside the session's Docker container, whose default
-// `network_policy` is `'full'` (unrestricted bridge egress) unless the
-// session's profile explicitly opts into `'restricted'`/`'none'`. Unlike the
+// time, inside the session's Docker container. Before default-deny egress that
+// container's default `network_policy` was `'full'` (unrestricted bridge egress);
+// it is now `'restricted'` unless a profile says `'full'`, which narrows what a
+// resolved-to-internal address can reach but does not replace this check. Unlike the
 // webhook-delivery path the literal check was borrowed from, there is no
 // secondary backstop for repoUrl in the common (no-profile) case, so
 // resolving the hostname and checking every answer against the same

@@ -47,7 +47,9 @@ volumes:
 **Network-policy environment variables (optional).** A session profile's
 `network_policy` maps to the runner container's network access:
 
-- `full` (or no profile) — default Docker bridge, full egress. This network
+- `full` — default Docker bridge, full egress; **an explicit per-profile opt-in**
+  (a session with no profile gets `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `restricted`
+  unless set; see `docs/egress-policy.md`). This network
   doesn't use Docker's embedded DNS (only a user-defined network gets that) —
   it copies the DAEMON HOST's own `/etc/resolv.conf`, so a host whose
   resolver is a loopback stub (e.g. `systemd-resolved`'s 127.0.0.53) leaves
@@ -61,8 +63,8 @@ volumes:
   `restricted`/`none` below — a named network already has its own DNS story.
 - `none` — fully isolated, no network.
 - `restricted` — joins the Docker network named by **`CLOUD_AGENTS_RESTRICTED_NETWORK`**
-  (create it `--internal`, with an allowlisting egress proxy as its only route
-  out). **If this variable is unset, `restricted` fails closed to full isolation
+  (an `--internal` network with an allowlisting egress proxy as its only route out;
+  the compose files in `deploy/` create both). **If this variable is unset, `restricted` fails closed to full isolation
   (`none`)** rather than silently granting full egress — so a `restricted`
   session with no egress network configured will have no network at all (its
   `git clone` will fail). Set `CLOUD_AGENTS_RESTRICTED_NETWORK` before relying on
