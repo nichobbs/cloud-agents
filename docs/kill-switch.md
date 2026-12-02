@@ -263,6 +263,14 @@ the `docker rm -f` line. The Postgres-only `INSERT INTO freezes` of the runbook
 below sets the freeze but none of those other steps: a running agent keeps its
 token and container until you do them.
 
+## Browser sessions and the kill switch
+
+A freeze does not end anyone's browser session (`docs/browser-sessions.md`): a frozen
+user keeps their cookie and can read, but starts no runs and receives no secrets. When
+the account itself is suspect, also end its sessions: `POST /api/admin/web-sessions/revoke`
+with `{"userId": "gh-<id>"}` (operator token), which ends every session at once, on
+every instance. Revoking sessions does not stop containers; freeze does.
+
 ## What is NOT stopped
 
 - **The API itself and every read**: listing sessions, transcripts, the audit trail,

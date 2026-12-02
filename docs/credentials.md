@@ -93,17 +93,21 @@ OAuth setup" below).
    it for client id/secret, set the whitelist one too (or keep
    `CLOUD_AGENTS_WHITELIST` set): an empty whitelist on either path admits no
    one unless `CLOUD_AGENTS_OPEN_SIGNUP=1`.
-3. "Sign in with GitHub" appears in the nav. Signing in stores the OAuth
-   token as the API bearer (all data becomes scoped to your `gh-<id>`
-   tenant) and connects GitHub in the UI (repo browser, PR/CI panels) in
-   one step. The requested scopes are `repo read:user`.
+3. "Sign in with GitHub" appears in the nav. Signing in gives the browser a
+   **session**, not the token (`docs/browser-sessions.md`): the server keeps the OAuth
+   token (encrypted) and the browser holds an HttpOnly cookie plus a CSRF token, so no
+   GitHub token is ever stored in `localStorage`. All data becomes scoped to your
+   `gh-<id>` tenant, and the repo browser and PR/CI panels work through the server's
+   allowlisted GitHub proxy. The requested scopes are `repo read:user read:org`.
+   API clients can still send a GitHub token as `Authorization: Bearer` unless
+   `CLOUD_AGENTS_ACCEPT_GITHUB_BEARER=0`.
 4. Signing in also stores the token as a `GITHUB_TOKEN` credential in the
    vault for your tenant (when `ENCRYPTION_KEY` is configured) — but **only
    if none exists yet** (#441): a manually-configured `GITHUB_TOKEN` (e.g. a
    deliberately-scoped fine-grained PAT) is never silently replaced by
    sign-in. If an auto-vaulted token goes stale, delete the credential and
-   sign in again to refresh it. "Sign out" forgets the device's copy **and**
-   invalidates the server's validation-cache row for that token.
+   sign in again to refresh it. "Sign out" ends the browser session on the server and
+   clears the cookie (and invalidates the validation-cache row for a bearer client).
 
    Note the asymmetry (#439): sign-out does **not** delete the vaulted
    `GITHUB_TOKEN` (your containers keep working across sign-ins by design)

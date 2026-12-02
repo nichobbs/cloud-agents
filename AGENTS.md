@@ -251,6 +251,20 @@ store `full` stay `full` (`docs/egress-policy.md` has the query to list them);
 is the live check (needs Docker; CI job `egress-proxy`). Sessions that used to reach
 arbitrary hosts are now restricted unless their profile says `full`.
 
+**Browser sessions** (`docs/browser-sessions.md`): the browser holds no GitHub token.
+The OAuth exchange stores the token (encrypted, `web_sessions`, only the SHA-256 of the
+session id) and answers with an HttpOnly, SameSite=Strict cookie (`__Host-` when Secure)
+and a CSRF token derived from the id. `CloudAgents.admitRequestFull` authenticates a
+request with no bearer and a cookie (`CloudAgents.WebSessionHandlers.authenticate`):
+unknown id = a charged guess, revoked/expired/idle = `SessionEnded` (not charged), the
+whitelist every request, CSRF/Origin on unsafe methods only (**no GET route may change
+state**), GitHub re-confirmed every 10 minutes (refusal revokes), open streams re-check
+every 15 s. Bearer paths are unchanged; `CLOUD_AGENTS_ACCEPT_GITHUB_BEARER=0` closes
+GitHub bearers only. The GitHub panels use `CloudAgents.Proxy`'s four allowlisted GETs
+(`isAllowedGitHubUrl`): add a route there only with its own builder, allowlist shape and
+tests. Pure core: `CloudAgents.WebSession`. Type names must be unique across packages
+(a duplicate `Verdict` erased a type in another package: T0121).
+
 **Kill switch** (`docs/kill-switch.md`): `POST /api/admin/freeze` / `unfreeze` (scope `global`,
 `tenant` or `user`; the operator token for any scope, an org owner or admin for their own
 organisation and its members, never a plain member; an operator-placed freeze only the operator

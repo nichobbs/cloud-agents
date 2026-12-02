@@ -1,6 +1,6 @@
 # Browser sessions: the browser never holds a GitHub token
 
-Status: design, implemented in the commits that follow it.
+Status: implemented (this document was written first, then revised to match what was built).
 
 ## Problem
 
@@ -36,7 +36,6 @@ itself).
 | `token_hash` | SHA-256 of the session id (domain-separated, `browser-session:` prefix). **The only thing stored of the id.** Unique. |
 | `public_id` | random handle for listing and revoking; not a credential |
 | `user_id`, `login` | who it is for (`gh-<id>`, the GitHub login for display) |
-| `csrf_hash` | SHA-256 of the per-session CSRF token |
 | `github_token_encrypted` | the session's own copy of the GitHub token, encrypted with the existing `CloudAgents.Crypto` (the vault's key and format) |
 | `created_at`, `last_used_at`, `expires_at` | absolute lifetime and idle clock |
 | `github_validated_at` | when GitHub last confirmed the token |
@@ -49,8 +48,9 @@ must never be overwritten, #441), and runner containers receive it. The session 
 track the token *this sign-in* produced, so its validity means "GitHub still honours
 the token this person authenticated with". The vault is left exactly as it is.
 
-**The session id** is 32 bytes' worth of randomness (three random UUIDs' hex digits,
-366 bits, well over the 256 required) with a `cas_` prefix (so it is recognisable and
+**The session id** is 366 bits of randomness (the hex digits of three random UUIDs; each
+is a version-4 UUID with 122 random bits, from .NET's `Guid.NewGuid`, which draws from
+the operating system's CSPRNG) with a `cas_` prefix (so it is recognisable and
 distinct from import tokens, `cai_`). It is minted server-side only after a
 successful code exchange, never accepted from a client (no session fixation), shown
 once in a `Set-Cookie` and then only its hash exists.
@@ -98,10 +98,11 @@ __Host-cloud_agents_session=<id>; Path=/; Max-Age=<remaining>; HttpOnly; Secure;
 A cookie is an ambient credential, so every **state-changing** request authenticated
 by cookie must prove it came from the app:
 
-1. a per-session **CSRF token** in the header `X-CloudAgents-CSRF`. It is generated at
-   sign-in, only its hash is stored, and the page learns it from the exchange
-   response and from `GET /api/auth/session` (which a cross-site page cannot read: no
-   CORS). A cross-site form or `fetch` cannot set a custom header without a CORS
+1. a per-session **CSRF token** in the header `X-CloudAgents-CSRF`. It is *derived*
+   from the session id (a SHA-256 under its own domain: nothing about it is stored and
+   knowing it reveals nothing of the id), so the page learns it from the exchange
+   response and again, after a reload, from `GET /api/auth/session` (which a
+   cross-site page cannot read: no CORS). A cross-site form or `fetch` cannot set a custom header without a CORS
    preflight, which the server never grants;
 2. when the browser sends them, **`Sec-Fetch-Site`** must be `same-origin` (or `none`),
    and **`Origin`** (else the `Referer`'s origin) must equal this deployment's origin
@@ -110,7 +111,9 @@ by cookie must prove it came from the app:
 3. `SameSite=Strict` as the first line of defence.
 
 Safe methods (`GET`, `HEAD`, `OPTIONS`) need none of this, because **no GET route
-changes state** (the route table is checked by a test that lists every GET route).
+changes state**. That is a rule of the codebase, not something a test proves:
+`AGENTS.md` states it and every new GET route is reviewed against it (the routes that
+mint or end a session are POSTs, and the only GETs under `/api/auth/` read state).
 Requests that carry an `Authorization` bearer (the operator token, import tokens,
 maintenance, callback tokens, GitHub bearers, CLI and API clients) are not ambient and
 are exempt from CSRF; they never involve the cookie. If a request carries both, the
@@ -211,6 +214,77 @@ token:
 - an unknown session id is charged to the per-source throttle like every other
   credential guess (`CloudAgents.Throttle`, `docs/auth-throttle.md`).
 
+## Streams and long-lived requests
+
+The app has exactly one streaming route, `POST /api/sessions/{id}/messages` (a run's
+output as server-sent events). It is read with `fetch` and a stream reader, **not**
+`EventSource`, and there are no WebSockets. It never authenticated through the URL:
+today it sends the `Authorization` header, and under sessions it sends the cookie and the
+CSRF header like any POST. A grep of the frontend finds no token in a query string, and
+nothing here may add one. Concretely:
+
+- the streaming table runs the same `AuthMiddleware` as every other route (the router's
+  middleware applies to both tables), so the cookie is accepted, and the CSRF rule
+  applies, **because it is a POST**; a stream needs no exemption;
+- **a stream outlives its session by at most 15 seconds.** Authentication happens once,
+  when the request arrives, and a run can stream for 30 minutes, so the stream's poll
+  loop re-checks the session row every 15 seconds (`isLiveForStream`: not revoked, not
+  past its absolute lifetime; the idle clock is ignored because the stream is the
+  activity). A revoked or expired session ends the stream exactly as a client that went
+  away does: the run's container is terminated and the handler returns "session ended".
+  Revoking a session therefore also stops the run its page was watching; the kill switch
+  is the control for stopping runs without ending sessions. An unreadable session state
+  ends the stream too (fail closed);
+- every other endpoint is an ordinary request authenticated each time. The GET that
+  polls a run's output (`.../output`) is one of them.
+
+## The GitHub proxy: the page's only way to GitHub
+
+With no GitHub token in the page, the repo browser, the new-session repo picker and the
+PR and CI panels use the server's proxy, which calls GitHub with the token the server
+holds. That proxy is the part of this design that could become an open proxy or a token
+oracle, so its whole surface is fixed and tested:
+
+| Route (all `GET`, any signed-in caller) | Fetches (fixed host `api.github.com`) |
+|---|---|
+| `/api/github/repos/{page}` | `/user/repos?per_page=100&sort=pushed&direction=desc&page=<1..10>` |
+| `/api/github/repos/{owner}/{repo}` | `/repos/<owner>/<repo>` |
+| `/api/github/pulls/{owner}/{repo}/{branch}` or `.../{repo}?branch=` | `/repos/<owner>/<repo>/pulls?state=open&per_page=20&head=<owner>:<branch>` |
+| `/api/github/checks/{owner}/{repo}/{branch}` or `.../{repo}?ref=` | `/repos/<owner>/<repo>/commits/<branch>/check-runs?per_page=50` |
+
+The query forms exist because a branch containing a slash (`feature/x`) does not fit a
+path segment. There are no other routes, no POST or other write, no caller-supplied
+host, path or query, and no pass-through of caller headers.
+
+- **Allowlist.** Each URL is built by a pure function from validated parts (owner and
+  repo: 1 to 100 of `[A-Za-z0-9_.-]`, no leading `-` or `.`; branch: up to 255 of the
+  same plus `/`, no leading `-` or `.`, no `..`; page: 1 to 10) and the finished string
+  is then checked again by `isAllowedGitHubUrl`, which accepts only the four shapes
+  above, structurally (a pull request's `head` must name the path's owner; every other
+  path under `/repos/` is refused). A second check in `httpGetGitHubApi` insists on the
+  `https://api.github.com/` prefix.
+- **Credential handling.** The token is the caller's own vault `GITHUB_TOKEN`, sent only
+  in the `Authorization` header of that one request. Redirects are **not followed**, so
+  it cannot be replayed to another host; only a 2xx answer is returned; a 401 or 403
+  from GitHub becomes a "reconnect GitHub" message, never GitHub's text; other upstream
+  detail is logged server-side, not returned.
+- **Bounds.** 15 seconds to connect and to read, at most 1 MiB of response read, a
+  fixed `per_page` on every list.
+- **Tests** (`tests/proxy_tests.l`): the four builders' exact outputs; hostile owners,
+  repos, branches and pages (traversal, `@`, `%`, `#`, `?`, `&`, `=`, `:`, backslash,
+  control characters, unicode, overlong); about forty URLs the allowlist must refuse
+  (other hosts and schemes, a userinfo trick, other API paths, extra query parameters,
+  another owner in `head`, `//`, `..`) and the six it must accept; the handlers' 400s.
+- **Not a token oracle.** The proxy returns GitHub's data for that token and nothing
+  about the token. A user can already read whatever their token can read; this adds no
+  access they lacked and no access to anyone else's token.
+
+The page still holds a GitHub credential in exactly one case: a **personal access token
+the user pasted on the Integrations page** (it keeps a local copy so the repo browser
+can fall back to calling GitHub directly if the server has no vault token). That is the
+user's own deliberate action with a token of their choosing, not the sign-in token, and
+it is called out under "What this does not cover".
+
 ## What this does NOT cover
 
 - **XSS in the app.** HttpOnly stops the session being *carried away*, but script in
@@ -239,7 +313,7 @@ token:
 
 Pure core (`CloudAgents.WebSession`): id generation shape, the hash, expiry/idle/
 revalidation arithmetic, the CSRF/Origin decision, cookie building and parsing.
-Live Postgres: hash-only storage, the token encrypted at rest, create/lookup/expire/
+Live Postgres (`tests/web_session_tests.l`, 24 tests): hash-only storage, the token encrypted at rest, create/lookup/expire/
 idle/revoke, revocation by user, the whole auth path through `admitRequest` (cookie
 admits, unknown/expired/revoked refuse, only unknown charges the throttle, CSRF
 required on POST and not on GET, bearer paths unchanged, the org header still checked,
