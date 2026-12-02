@@ -56,9 +56,9 @@ test "the action set is closed, named uniquely and round-trips through parseActi
   }
 }
 
-test "freeze and unfreeze are reserved; nothing else is" {
-  assertTrue(isReservedAction(ActFreeze), "freeze reserved")
-  assertTrue(isReservedAction(ActUnfreeze), "unfreeze reserved")
+test "no action is reserved now that the kill switch writes freeze and unfreeze" {
+  assertFalse(isReservedAction(ActFreeze), "freeze is written by the kill switch")
+  assertFalse(isReservedAction(ActUnfreeze), "unfreeze is written by the kill switch")
   assertEqual(actionName(ActFreeze), "freeze", "freeze name")
   assertEqual(actionName(ActUnfreeze), "unfreeze", "unfreeze name")
   assertFalse(isReservedAction(ActAuthSuccess), "auth_success is written today")
@@ -73,6 +73,7 @@ test "outcomes, reasons and mechanisms have fixed names" {
   assertEqual(reasonName(RsInvalid), "invalid", "invalid")
   assertEqual(reasonName(RsNotAllowed), "not_allowed", "not_allowed")
   assertEqual(reasonName(RsThrottled), "throttled", "throttled")
+  assertEqual(reasonName(RsFrozen), "frozen", "frozen")
   assertEqual(actionName(ActAuthThrottled), "auth_throttled", "auth_throttled")
   assertEqual(reasonName(RsNone), "", "no reason")
   assertEqual(mechanismName(parseMechanism("operator_token")), "operator_token", "operator_token")

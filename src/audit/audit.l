@@ -22,10 +22,9 @@ import Std.Core
 // ─── Actions: a closed set ───────────────────────────────────────────────────
 /// Everything an event can record. Closed on purpose: an unknown action cannot be
 /// written, and `allActions` / `parseAction` are the only way to turn text into
-/// one. `ActFreeze` and `ActUnfreeze` are RESERVED for the tenant kill switch
-/// (nichobbs/cloud-agents#361, not built yet): their names and the writer API
-/// exist so that feature records through the same path, but nothing writes them
-/// today.
+/// one. `ActFreeze` and `ActUnfreeze` are written by the kill switch
+/// (docs/kill-switch.md): every freeze, unfreeze and refused attempt, with the
+/// scope as the target.
 pub enum Action {
   case ActAuthSuccess
   case ActAuthFailure
@@ -118,11 +117,10 @@ pub func parseAction(name: in String): Option[Action] {
   return None
 }
 
-/// Whether no code path writes the action yet (the kill switch, #361).
+/// Whether no code path writes the action yet. Nothing is reserved now that the
+/// kill switch records `freeze` and `unfreeze`.
 pub func isReservedAction(a: in Action): Bool {
   return match a {
-    case ActFreeze -> true
-    case ActUnfreeze -> true
     case _ -> false
   }
 }
@@ -159,6 +157,8 @@ pub enum Reason {
   case RsNotAllowed
   // Refused because the source is over its failed-attempt budget.
   case RsThrottled
+  // Refused because the kill switch is active for the scope (docs/kill-switch.md).
+  case RsFrozen
 }
 
 pub func reasonName(r: in Reason): String {
@@ -169,6 +169,7 @@ pub func reasonName(r: in Reason): String {
     case RsInvalid -> "invalid"
     case RsNotAllowed -> "not_allowed"
     case RsThrottled -> "throttled"
+    case RsFrozen -> "frozen"
   }
 }
 
