@@ -152,7 +152,7 @@ their personal tenant, created on their first authenticated request.
 
 To stop every running agent and refuse new runs and secret deliveries (a leaked key,
 a compromised account), freeze the deployment, an organisation or a user with the
-operator token (full semantics, scopes and the Postgres fallback if the API is down
+operator token (full semantics, scopes and `scripts/kill-switch-db.sh` for an API that is down or in open mode
 are in `docs/kill-switch.md`):
 
 ```sh

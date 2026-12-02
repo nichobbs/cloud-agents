@@ -73,8 +73,8 @@ is free only once both are lifted.
 | Caller | May freeze or unfreeze |
 |---|---|
 | the operator token (`CLOUD_AGENTS_API_TOKEN`) | any scope: global, any tenant, any user, a user in every tenant |
-| an organisation **owner** | their active organisation, and any active member of it (including another owner), in that organisation only |
-| an organisation **admin** | the same, except an admin cannot freeze an owner |
+| an organisation **owner** | their active organisation as a whole, and any active member of it (including another owner), in that organisation only |
+| an organisation **admin** | any active member of their organisation **except an owner**; **not** the organisation as a whole (a tenant-wide freeze stops the owners' own runs too, so only an owner or the operator places or lifts one) |
 | a plain **member** | nothing (403; the refusal is recorded) |
 | someone with no active membership of the organisation | nothing; they get 404, as the organisation routes answer, and their attempt is filed under no organisation |
 
@@ -83,12 +83,29 @@ Further rules:
 - An owner or admin acts on the organisation named by `X-CloudAgents-Org` (the
   active organisation); a `tenantId` for any other organisation is refused. They
   cannot freeze `global`, nor a user "in every tenant".
-- **A freeze the operator placed can be lifted only by the operator** (an owner
-  cannot undo the operator's containment). An operator re-freeze of an
-  organisation's own freeze marks it operator-placed.
-- The freeze routes are **not themselves frozen**: you can always unfreeze.
+- **A freeze is lifted only by the role that placed it or a higher one.** Each freeze
+  records who placed it (`operator`, `owner` or `admin`; the operator outranks an
+  owner, who outranks an admin). An admin cannot lift an owner's freeze, an owner
+  cannot lift the operator's. A higher role freezing again takes over as the placer.
+  The rule is part of the `UPDATE` that lifts the freeze, under the row lock, so a
+  concurrent re-freeze cannot be undone by a lift that was authorised a moment
+  earlier.
+- **A frozen caller cannot unfreeze anything** unless they are the operator: an
+  owner or admin who is frozen (a user freeze, or a tenant freeze covering them)
+  cannot lift their own freeze, and the freeze on the only owner of an organisation
+  is lifted by the operator or another owner. Freezing others is still allowed.
+- The freeze routes are **not themselves frozen**: a non-frozen caller can always
+  unfreeze what they may.
 - Personal tenants have no owner or admin to call the API; the operator freezes a
   personal tenant (`tenantId` `personal:<user id>`) or the user.
+- **A user freeze is tenant-bound unless the operator omits the tenant.** An owner's
+  freeze of a member covers that member in that organisation only, not in their
+  personal tenant. To contain a compromised account everywhere, the operator freezes
+  the user with no `tenantId` (every tenant), or also freezes `tenant` =
+  `personal:<user id>`.
+- **Open mode** (no operator token configured) has **no API kill switch**: the freeze
+  routes treat nobody as the operator, so only organisation owners and admins can
+  use them. See "When the API cannot be used".
 
 ## The API
 
@@ -161,6 +178,91 @@ cancelled or frozen mid-flight loses API access at once, before its container is
 stopped, so it cannot request a secret in the meantime. Observer passes mint their
 own token per pass and lose it at the pass's end.
 
+## Organisation sessions, and what the run path still does in the wrong scope
+
+A session in an organisation lives in the organisation's tenant. The runner used to
+read and write the session's own state through the OWNER'S PERSONAL scope, which
+matches no row of such a session (row-level security): the container id was never
+stored, so the sweep found no container to stop, the heartbeat and token writes went
+nowhere, and the cancel ordering argument did not hold. The run path now uses the
+session's own scope (`CloudAgents.Docker.runScope`: the tenant and owner on the
+session's route) for the container id, the heartbeat, the callback token and the
+event cursors, and the send and cancel handlers record run history in the request's
+scope.
+
+Two further safeguards, because the kill switch finds a run's container only through
+the stored id:
+
+- the id is **read back** after it is written; a container whose id cannot be
+  recorded is removed and the run fails, rather than running where nothing can stop
+  it;
+- a session that has been `RUNNING` for more than 120 seconds (the start grace) with
+  **no** container id is reported as **`unknown`** (with its id in `unknownSessions`)
+  and its history is not marked cancelled. The sweep cannot find that container.
+  `Lyric.Docker` (0.7.16) can neither name, label nor list containers, so a stop by
+  name or label is not possible here; find it on the host with
+  `docker ps --filter volume=session-<user>-<session>-workspace` and remove it. Such
+  a session can only be a run started before this fix (its id was lost); after it,
+  the start path cannot leave one.
+
+**Pre-existing limitations (not changed):** `createRunnerContainer` still resolves
+the profile's credential grants, tool and library grants, network policy and setup
+script through the owner's personal scope, and the send handler's `addMessage`,
+`listSessionRepos`, `getProfile` and `branchSession` do the same. For an organisation
+session these read the personal tenant's data (an organisation profile is not found
+there). That is wrong in general but is a separate fix (it changes which credentials
+and policy an organisation session gets), and none of it affects stopping a run or
+refusing a credential.
+
+## Sweep behaviour at scale
+
+- Containers are stopped with a **one second grace** (SIGKILL after one second), one
+  after another. Stops are sequential: parallel stops would need background tasks
+  inside one async function, which this codebase avoids (docs/lyric/gotchas.md,
+  lyric-lang#6249). A container that traps SIGTERM costs about a second, so a sweep of
+  a hundred takes minutes, within the four-minute budget; past it the rest are
+  `skipped` and the response says so.
+- At most 5000 sessions are handled per call. The store is asked for one more than
+  that: if it returns it, the response has `"truncated": true`. Sessions the freeze
+  has already marked (cancel marker set) sort **last**, so calling again reaches the
+  ones not yet handled instead of re-listing the same first 5000. Both `truncated`
+  and `skipped` above zero mean: **call freeze again**.
+
+## Cancel runs by number
+
+`sessions.run_seq` counts a session's runs (bumped by every `tryBeginRun`). The cancel
+handler reads the number of the run it sees, and the marker is set only for that
+number (`requestCancelRun`): a cancel that lands after the next run began matches
+nothing and the caller gets a 409 instead of cancelling the new run. A freeze's
+sweep cancels whatever is running (it uses `requestCancel`, not the numbered form).
+
+## Audit
+
+- Every freeze and unfreeze is a security event, written by the same transaction's
+  trigger into `freeze_history` too; the history table is the authoritative trail
+  (a direct `UPDATE` of `freezes` by the service role, which the grant allows,
+  still writes a history row, naming whatever it claimed).
+- **Refusal rows are capped per actor** (10 per minute): after that a refused attempt
+  goes to stdout only (`store="actor_capped"`), so one authenticated account looping
+  on refused calls cannot use up the table's global failure budget and blind failure
+  auditing for everyone. Real freezes and unfreezes are never capped.
+- `list_container_sessions` is `SECURITY DEFINER` and bypasses row-level security by
+  design, like the claim functions: it takes no caller-supplied tenant, returns scope
+  keys, container ids and ages only (no content), and only the service role can call
+  it. That risk class is accepted.
+
+## When the API cannot be used
+
+The API kill switch needs the API and the operator token. If the API is down, or the
+deployment runs in **open mode** (no `CLOUD_AGENTS_API_TOKEN`, so nobody is "the
+operator" and only organisation owners and admins can use the routes), use
+`scripts/kill-switch-db.sh` on the Docker host with a superuser DSN. It does what
+the API's freeze does, in order: records the global freeze, **invalidates every
+callback token**, **sets the cancel marker on every running session**, and prints
+the `docker rm -f` line. The Postgres-only `INSERT INTO freezes` of the runbook
+below sets the freeze but none of those other steps: a running agent keeps its
+token and container until you do them.
+
 ## What is NOT stopped
 
 - **The API itself and every read**: listing sessions, transcripts, the audit trail,
@@ -173,7 +275,9 @@ own token per pass and lose it at the pass's end.
   reconciliation. These use the user's stored GitHub token, but not inside an agent
   container.
 - **Inspect containers** (the read-only workspace diff and Claude-login helpers):
-  network `none`, no credentials, no agent.
+  network `none`, no credentials, no agent. The workspace *read* endpoints
+  (`GET .../workspace/...`) ARE refused while frozen: the volume holds what a frozen
+  account's runs fetched.
 - **Maintenance work already captured**: the graph-ingest and webhook outboxes keep
   delivering what runs already produced.
 - **Credentials are not rotated.** The kill switch withholds them and destroys the
@@ -196,8 +300,10 @@ own token per pass and lose it at the pass's end.
    again. Then confirm on the Docker host: `docker ps --filter ancestor=claude-code:base`
    (and the other runner images) should show nothing in scope. Anything left:
    `docker rm -f <id>`.
-3. **If the API is down**, freeze straight in Postgres as the owner role (the next
-   API start reads it; containers are not stopped, so also `docker rm -f` them):
+3. **If the API is down, or in open mode**, use `scripts/kill-switch-db.sh freeze` (it
+   also clears tokens and sets cancel markers, and prints the containers to remove).
+   The bare SQL below only records the freeze (the next API start reads it); a running
+   agent keeps its token and container until you also do those steps:
    ```sql
    INSERT INTO public.freezes (scope_kind, active, reason, frozen_by, frozen_by_operator)
    VALUES ('global', true, 'incident', 'dba', true)
@@ -246,6 +352,19 @@ after deploying, on the Docker host):
 5. Cancel drill: send a message and call `POST /api/sessions/{id}/cancel` as fast as
    you can; expect either a stopped container or "cancelled before it started", and
    never a running container for a cancelled run.
+
+Added after review, all in the live-PG suites: organisation-session container ids
+and the sweep stopping them, the unknown/paging/budget sweep behaviour (fake
+stopper), role-ranked lifting and frozen-caller refusal, a direct `UPDATE` leaving a
+history row, the fail-closed gate on a read error, the self-check refusing an
+updatable history table, stale-cancel by run number, per-actor refusal cap, the
+secret poll refused when the request cannot be read, cancel before the container
+exists through the real `cancelRun`, and the observer pass skipped while frozen.
+
+Still **not testable offline**: the send handler's 403 (it needs a response writer),
+the workspace-read gate (its package imports the Docker package) and the three call
+sites in `createRunnerContainer` / `runSessionMessageAsync` (also Docker package);
+each calls the tested `gate` / `startRefusal`.
 
 What is *not* exercised even there: the call sites in `createRunnerContainer` and
 `runSessionMessageAsync` (they live in the Docker package, which tests cannot

@@ -27,6 +27,8 @@ import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.Repository
 import CloudAgents.Db
+import CloudAgents.Freeze
+import CloudAgents.PgStore.Freezes
 import CloudAgents.SessionStore
 import CloudAgents.Capture
 import CloudAgents.Ledger.Model
@@ -534,6 +536,43 @@ test "a pass runs the observer, which reads the window and reports into the ledg
   val _ = markObserverPending(s1, testScope())
   assertTrue(runPassFor(runner, s1).startsWith("skipped"), "skipped")
   assertEqualInt(runner.runs, 1, "no second run")
+}
+
+test "a pass in a frozen tenant is skipped without running the observer, stays pending, and runs after the unfreeze" {
+  if not live() {
+    return
+  }
+  val me = freshUser("obs-frozen")
+  val p1 = seedProfile(me)
+  enable(p1, settings("true", "diff", "10"))
+  val s1 = seedSession(p1, "IDLE")
+  defer {
+    retire(s1)
+  }
+  captureFixture(s1)
+  onRunFinished(s1)
+  val key = match CloudAgents.Freeze.validateKey("tenant", testScope().tenantId, "") {
+    case Ok(k) -> k
+    case Err(e) -> panic(e)
+  }
+  match CloudAgents.PgStore.Freezes.setFreeze(key, "tester", "owner", "t") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  defer {
+    val _ = CloudAgents.PgStore.Freezes.clearFreeze(key, "tester", "operator")
+  }
+  val runner = fakeRunner(readFixture("tests/fixtures/observer/report.json"))
+  val frozen = runPassFor(runner, s1)
+  assertTrue(frozen.startsWith("skipped: frozen:"), "skipped by the kill switch: " + frozen)
+  assertEqualInt(runner.runs, 0, "no observer container was started")
+  assertEqual(stateOf(s1).pending, "1", "the pass is still pending")
+  match CloudAgents.PgStore.Freezes.clearFreeze(key, "tester", "operator") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(runPassFor(runner, s1), "ran", "after the unfreeze the pass runs")
+  assertEqualInt(runner.runs, 1, "the observer ran once")
 }
 
 test "a mid-run pass sees the run as live and its findings are provisional" {
