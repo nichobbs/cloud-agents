@@ -1044,6 +1044,7 @@ func securityEventStatements(): slice[String] {
     "CREATE INDEX security_events_action ON public.security_events (action, id DESC)",
     "CREATE INDEX security_events_actor_source ON public.security_events (actor, source_xff_unverified, occurred_at)",
     "CREATE INDEX security_events_failures ON public.security_events (occurred_at) WHERE outcome = 'failure'",
+    "CREATE INDEX security_events_successes ON public.security_events (occurred_at) WHERE outcome <> 'failure'",
     "REVOKE ALL ON public.security_events FROM PUBLIC",
     "GRANT SELECT, INSERT ON public.security_events TO cloudagents_app"
   ]

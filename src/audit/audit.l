@@ -335,18 +335,35 @@ pub func eventLine(e: in SecurityEvent, stored: in String): String {
     q(sanitize(stored, 24))
 }
 
-/// The line written once per minute when the failure cap trips.
-pub func capSummaryLine(cap: in Int): String {
-  return "AUDIT security_event_cap failure_events_per_minute=\"" + toString(cap) +
-    "\" note=\"further failure events this minute are logged to stdout only\""
+/// The line written once per minute when a cap trips. `budget` is `failure` or
+/// `success`.
+pub func capSummaryLine(budget: in String, cap: in Int): String {
+  return "AUDIT security_event_cap budget=\"" + sanitize(budget, 16) + "\" events_per_minute=\"" + toString(cap) +
+    "\" note=\"further events of this kind this minute are logged to stdout only\""
 }
 
 // ─── Failure-event cap ───────────────────────────────────────────────────────
 /// Failure rows (all failure-outcome events together) written per rolling minute
 /// before further ones are logged to stdout only. Failure events can be caused by
-/// an unauthenticated caller, so they are the only ones the cap applies to.
+/// an unauthenticated caller, so they get their own budget.
 pub func failureEventsPerMinute(): Int {
   return 600
+}
+
+/// Success rows written per rolling minute before further ones are logged to
+/// stdout only: a SEPARATE budget from failures, so neither flood can starve the
+/// other. Successful authentication is also de-duplicated (below), so this is a
+/// backstop, not the normal limiter.
+pub func successEventsPerMinute(): Int {
+  return 600
+}
+
+/// The budget an event is charged to: `failure` or `success`.
+pub func budgetName(e: in SecurityEvent): String {
+  return match e.outcome {
+    case OutFailure -> "failure"
+    case OutSuccess -> "success"
+  }
 }
 
 /// Whether a failure event may be stored given how many failure rows the last
@@ -355,24 +372,24 @@ pub func capAdmits(recentFailures: in Int, cap: in Int): Bool {
   return recentFailures < cap
 }
 
-/// Whether the cap applies to an event: failures only.
-pub func isCapped(e: in SecurityEvent): Bool {
-  return match e.outcome {
-    case OutFailure -> true
-    case OutSuccess -> false
-  }
-}
-
 // ─── Success de-duplication ──────────────────────────────────────────────────
 /// A successful authentication happens on every request, so it is recorded at
-/// most once per (mechanism, actor, source) per this long, per process: enough for
-/// the first-seen-source and operator-source detections, not a row per request.
+/// most once per (mechanism, actor, tenant) per this long, per process. The
+/// source is deliberately NOT in the key: it is client-controlled text, so keying
+/// on it would let one valid identity write a row per spoofed header. The row
+/// still carries the source of the first request in the window.
 pub func successDedupeMillis(): Long {
   return 600000.toLong()
 }
 
+/// The most distinct de-duplication keys held; beyond it new keys are refused
+/// (their events go to stdout only) rather than evicting live ones.
+pub func successDedupeMaxKeys(): Int {
+  return 4096
+}
+
 pub func successDedupeKey(e: in SecurityEvent): String {
-  return mechanismName(e.mechanism) + "\n" + e.actor + "\n" + e.source
+  return mechanismName(e.mechanism) + "\n" + e.actor + "\n" + e.tenantId
 }
 
 // ─── Classifying a request's authentication ──────────────────────────────────
@@ -483,7 +500,7 @@ func clampInt(v: in Int, lo: in Int, hi: in Int): Int {
 
 pub func clampDetectionParams(p: in DetectionParams): DetectionParams {
   return DetectionParams(
-    lookbackHours = clampInt(p.lookbackHours, 1, 8760),
+    lookbackHours = clampInt(p.lookbackHours, 1, 720),
     windowHours = clampInt(p.windowHours, 1, 720),
     minPriorSources = clampInt(p.minPriorSources, 0, 100),
     burstThreshold = clampInt(p.burstThreshold, 1, 10000),

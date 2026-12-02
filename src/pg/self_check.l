@@ -115,7 +115,7 @@ pub func check(conn: in DbConnection): Result[Unit, String] {
   }
   // The audit trail is append-only by privilege: the service role must hold no
   // way to change or remove an event (migration 0007, docs/security-events.md).
-  val auditWrite = match one(conn, "SELECT COALESCE(has_table_privilege(current_user, to_regclass('public.security_events'), 'UPDATE') OR " + "has_table_privilege(current_user, to_regclass('public.security_events'), 'DELETE') OR " + "has_table_privilege(current_user, to_regclass('public.security_events'), 'TRUNCATE'), false)::text AS bad")? {
+  val auditWrite = match one(conn, "SELECT COALESCE(has_table_privilege(current_user, to_regclass('public.security_events'), 'UPDATE') OR " + "has_table_privilege(current_user, to_regclass('public.security_events'), 'DELETE') OR " + "has_table_privilege(current_user, to_regclass('public.security_events'), 'TRUNCATE') OR " + "has_any_column_privilege(current_user, to_regclass('public.security_events'), 'UPDATE'), false)::text AS bad")? {
     case Some(r) -> flag(r, "bad")
     case None -> false
   }

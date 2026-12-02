@@ -25,43 +25,68 @@ import CloudAgents.Streaming
 import CloudAgents.Db
 
 // ─── Process state: success de-duplication and the cap summary latch ───────
-/// One small table of "already done recently" keys behind a lock. A key is
-/// claimed for a time-to-live; claiming a live key fails.
-protected type RecentKeys {
-  var table: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
-  entry claim(key: in String, nowMs: in Long, ttlMs: in Long): Bool {
-    if CloudAgents.KeyCache.liveIn(table, key, nowMs) {
-      return false
+/// A bounded set of "already done recently" keys behind a lock, in two
+/// generations. A key is reserved for `ttlMs`; reserving a live key fails. The
+/// current generation holds at most `maxEntries` keys and REFUSES new ones when
+/// full: entries are never cleared or evicted early, so filling the table cannot
+/// reset anyone else's de-duplication. Every `ttlMs` the current generation
+/// becomes the previous one (still honoured) and the one before it is dropped; by
+/// then its entries have expired. One instance serves one ttl.
+pub protected type RecentKeys {
+  var cur: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
+  var prev: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
+  var curStart: Long = 0.toLong()
+  /// 0 = the key is live (already done), 1 = reserved now, 2 = the table is full.
+  entry reserve(key: in String, nowMs: in Long, ttlMs: in Long, maxEntries: in Int): Int {
+    if nowMs - curStart >= ttlMs {
+      prev = cur
+      cur = CloudAgents.KeyCache.newTable()
+      curStart = nowMs
     }
-    CloudAgents.KeyCache.rememberIn(table, key, nowMs + ttlMs, 4096)
-    return true
+    if CloudAgents.KeyCache.liveIn(cur, key, nowMs) or CloudAgents.KeyCache.liveIn(prev, key, nowMs) {
+      return 0
+    }
+    if CloudAgents.KeyCache.countIn(cur) >= maxEntries {
+      return 2
+    }
+    CloudAgents.KeyCache.rememberIn(cur, key, nowMs + ttlMs, maxEntries + 1)
+    return 1
+  }
+  /// Give back a reservation whose write did not happen.
+  entry forget(key: in String): Unit {
+    CloudAgents.KeyCache.forgetIn(cur, key)
   }
 }
 
-val recentKeys = RecentKeys()
-
-func capSummaryKey(): String {
-  return "cap-summary"
+/// A fresh, empty table (a protected type with state cannot be constructed from another package).
+pub func newRecentKeys(): RecentKeys {
+  return RecentKeys()
 }
 
+val dedupeKeys = RecentKeys()
+
+val capLatch = RecentKeys()
+
 // ─── Recording ───────────────────────────────────────────────────────────────
-/// Write `e`, with the failure cap `cap` per rolling minute, and log its line.
-/// Returns what the database write did: `stored`, `rate_capped` or `store_failed`.
-/// Never throws.
-pub func recordEventCapped(e: in CloudAgents.Audit.SecurityEvent, cap: in Int): String {
-  val stored = storeOutcome(e, cap)
+/// Write `e`, with the per-minute budgets `failureCap` and `successCap`, and log
+/// its line. Returns what the database write did: `stored`, `rate_capped` or
+/// `store_failed`. Never throws.
+pub func recordEventCapped(e: in CloudAgents.Audit.SecurityEvent, failureCap: in Int, successCap: in Int): String {
+  val stored = storeOutcome(e, failureCap, successCap)
   if stored == "rate_capped" {
-    if recentKeys.claim(capSummaryKey(), CloudAgents.KeyCache.nowMillis(), 60000.toLong()) {
-      println(CloudAgents.Audit.capSummaryLine(cap))
+    val budget = CloudAgents.Audit.budgetName(e)
+    val cap = if budget == "failure" { failureCap } else { successCap }
+    if capLatch.reserve("cap-summary:" + budget, CloudAgents.KeyCache.nowMillis(), 60000.toLong(), 16) == 1 {
+      println(CloudAgents.Audit.capSummaryLine(budget, cap))
     }
   }
   println(CloudAgents.Audit.eventLine(e, stored))
   return stored
 }
 
-func storeOutcome(e: in CloudAgents.Audit.SecurityEvent, cap: in Int): String {
+func storeOutcome(e: in CloudAgents.Audit.SecurityEvent, failureCap: in Int, successCap: in Int): String {
   return try {
-    match CloudAgents.PgStore.SecurityEvents.insertEvent(e, cap) {
+    match CloudAgents.PgStore.SecurityEvents.insertEvent(e, failureCap, successCap) {
       case Ok(true) -> "stored"
       case Ok(false) -> "rate_capped"
       case Err(err) -> {
@@ -75,9 +100,9 @@ func storeOutcome(e: in CloudAgents.Audit.SecurityEvent, cap: in Int): String {
   }
 }
 
-/// Write `e` with the production failure cap.
+/// Write `e` with the production budgets.
 pub func recordEvent(e: in CloudAgents.Audit.SecurityEvent): String {
-  return recordEventCapped(e, CloudAgents.Audit.failureEventsPerMinute())
+  return recordEventCapped(e, CloudAgents.Audit.failureEventsPerMinute(), CloudAgents.Audit.successEventsPerMinute())
 }
 
 /// How an actor appears in an event: the operator identity is `operator`.
@@ -148,10 +173,25 @@ pub func recordOrgOk(orgId: in String, action: in CloudAgents.Audit.Action, targ
   return record(orgId, actorLabel(CloudAgents.Auth.currentUserId()), action, target, CloudAgents.Audit.OutSuccess, CloudAgents.Audit.RsNone)
 }
 
-pub func recordOrgDenied(
-  orgId: in String, action: in CloudAgents.Audit.Action, target: in String, reason: in CloudAgents.Audit.Reason
+/// Record a refused organisation operation. The tenant is the organisation ONLY
+/// when the caller is one of its active members (`Forbidden`: they were refused a
+/// right they lack). Any other refusal (`NotFound`: not a member) is recorded with
+/// no tenant and the attempted organisation in the target, so a stranger can never
+/// write a row into another organisation's trail. Only the operator reads those.
+pub func recordOrgRefusal(
+  orgId: in String, action: in CloudAgents.Audit.Action, target: in String, f: in CloudAgents.PgStore.Orgs.OrgFailure
 ): String {
-  return record(orgId, actorLabel(CloudAgents.Auth.currentUserId()), action, target, CloudAgents.Audit.OutFailure, reason)
+  val member = match f {
+    case Forbidden(_) -> orgId.length > 0
+    case _ -> false
+  }
+  val reason = reasonOfOrgFailure(f)
+  val actor = actorLabel(CloudAgents.Auth.currentUserId())
+  if member {
+    return record(orgId, actor, action, target, CloudAgents.Audit.OutFailure, reason)
+  }
+  val attempted = if orgId.length > 0 and not target.contains("org:" + orgId) { target + " org:" + orgId } else { target }
+  return record("", actor, action, attempted, CloudAgents.Audit.OutFailure, reason)
 }
 
 /// The reason class of a refused organisation operation.
@@ -198,6 +238,23 @@ pub func reasonOfAuthError(e: in CloudAgents.Auth.AuthError, headerPresent: in B
 pub func recordAuthSuccess(
   mechanism: in CloudAgents.Audit.Mechanism, actor: in String, tenantId: in String, target: in String
 ): String {
+  return recordAuthSuccessWith(
+    mechanism, actor, tenantId, target, CloudAgents.Audit.failureEventsPerMinute(), CloudAgents.Audit.successEventsPerMinute()
+  )
+}
+
+/// `recordAuthSuccess` with explicit budgets (the live suite drives them small).
+/// The de-duplication key is reserved before the write and given back unless the
+/// row was stored, so a failed or capped write never suppresses later rows. When
+/// the key table is full the event goes to stdout only (`dedupe_full`).
+pub func recordAuthSuccessWith(
+  mechanism: in CloudAgents.Audit.Mechanism,
+  actor: in String,
+  tenantId: in String,
+  target: in String,
+  failureCap: in Int,
+  successCap: in Int
+): String {
   val isOperator = match mechanism {
     case MechOperatorToken -> true
     case _ -> false
@@ -214,10 +271,21 @@ pub func recordAuthSuccess(
     CloudAgents.Auth.currentUserAgent()
   )
   val key = CloudAgents.Audit.successDedupeKey(ev)
-  if not recentKeys.claim(key, CloudAgents.KeyCache.nowMillis(), CloudAgents.Audit.successDedupeMillis()) {
+  val reserved = dedupeKeys.reserve(
+    key, CloudAgents.KeyCache.nowMillis(), CloudAgents.Audit.successDedupeMillis(), CloudAgents.Audit.successDedupeMaxKeys()
+  )
+  if reserved == 0 {
     return ""
   }
-  return recordEvent(ev)
+  if reserved == 2 {
+    println(CloudAgents.Audit.eventLine(ev, "dedupe_full"))
+    return "dedupe_full"
+  }
+  val stored = recordEventCapped(ev, failureCap, successCap)
+  if stored != "stored" {
+    dedupeKeys.forget(key)
+  }
+  return stored
 }
 
 /// Record a failed authentication: the mechanism attempted, a reason class, the

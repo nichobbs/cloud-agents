@@ -72,7 +72,11 @@ that user's personal tenant.
 
 A refused `X-CloudAgents-Org` header is recorded **without** the named
 organisation's tenant, so a stranger cannot write rows into another
-organisation's trail; the organisation appears in `target`.
+organisation's trail; the organisation appears in `target`. The same holds for
+organisation operations: a refusal is recorded in the organisation's tenant only
+when the caller is one of its active members (`Forbidden`, a right they lack);
+a non-member's refusal (`NotFound`) has no tenant, the attempted organisation in
+`target`, and is read by the operator only.
 
 ## 4. Actions and where each is written
 
@@ -119,20 +123,28 @@ the trail, and every request of an already-seen (mechanism, actor, source).
 
 ## 5. Volume control
 
-- **Successful authentication is de-duplicated.** A successful request is
-  recorded at most once per (mechanism, actor, source) per 10 minutes per
-  process (`successDedupeMillis`), enough for the detections without a row per
-  request.
-- **Failure events are capped, database-side.** `INSERT ... WHERE (SELECT
-  count(*) FROM security_events WHERE outcome = 'failure' AND occurred_at > now()
-  - interval '1 minute') < cap` in one statement, with a partial index on
-  `occurred_at`. The cap is **600 failure rows per rolling minute** across all
-  failure events (`failureEventsPerMinute`). Beyond it the event is logged to
-  stdout only (`store="rate_capped"`) and one summary line
-  (`AUDIT security_event_cap ...`) is printed per minute. Successes are never
-  capped. Under a race the cap can be overshot by the number of concurrent
-  writers, never unboundedly. Tested with a small cap in
+- **Successful authentication is de-duplicated** by (mechanism, actor, tenant)
+  for 10 minutes per process. The source is **not** in the key: it is
+  client-controlled, so keying on it would let one valid identity write a row per
+  spoofed header. The row carries the first source of the window. The key is
+  reserved before the write and given back unless the row was stored, so a failed
+  or capped write never suppresses later rows. The table holds at most 4096 keys
+  in two generations; when the current generation is full new keys are
+  **refused** (their events go to stdout only, `store="dedupe_full"`), and live
+  keys are never cleared or evicted early.
+- **Two separate per-minute budgets, database-side**, both in the `INSERT`
+  statement: **600 failure rows** and **600 non-failure rows** per rolling minute
+  (`failureEventsPerMinute`, `successEventsPerMinute`), each with a partial index
+  on `occurred_at`. Beyond a budget the event is logged to stdout only
+  (`store="rate_capped"`) and one summary line (`AUDIT security_event_cap ...`)
+  is printed per budget per minute. Under a race a budget can be overshot by the
+  number of concurrent writers, never unboundedly. Tested with small budgets in
   `tests/security_events_store_tests.l`.
+- **The failure budget can be exhausted.** An unauthenticated caller can send
+  enough failures to fill it, after which failure rows are **not guaranteed**
+  for the rest of that minute. The stdout line is written for every event
+  regardless and is the complete copy; ship it. No `rate_capped` row is
+  written (that would be another insert an attacker could trigger).
 
 ## 6. Source address honesty
 
@@ -144,7 +156,9 @@ carries that proxy's address unless that proxy is declared trusted (Caddy
 `trusted_proxies`). It is therefore stored as given, sanitised, in a column
 named `source_xff_unverified` and rendered under the same name on stdout and in
 the API. It is evidence for investigation and detection, never an access
-decision. "First-seen source" below means first-seen *header text*.
+decision. "First-seen source" and "new source" below mean first-seen *header text*:
+they are advisory, since a client that can reach the service directly can
+present any value, and a spoofer can also pre-seed a source it later reuses.
 
 ## 7. Stdout copy
 
@@ -202,14 +216,23 @@ rejected.
    `horizonHours` (24), `auth_failure` events counted in a sliding frame of
    `burstMinutes` (5), per source and per known actor; a key is reported when a
    frame held more than `burstThreshold` (10). Failures before an identity is
-   known share the actor `anonymous`, which is not counted as one identity.
+   known share the actor `anonymous`, which is not counted as one identity, and
+   an absent or forged source is not counted as one source; a third **global**
+   bucket counts every visible failure in the frame so rotating, absent or forged
+   sources cannot spread a flood below the per-key thresholds.
 3. **Operator token from a new source** (`operatorNewSources`):
    `operator_token_use` events in the last `windowHours` whose source has no
    `operator_token_use` in the `lookbackHours` before that window. These rows
-   have no tenant, so only the operator sees this detection populated.
+   have no tenant, so only the operator sees this detection populated. An
+   operator narrowing with `tenant` does not hide them.
 
 No alerting or delivery: the routes return rows, and the stdout lines are what a
 log shipper alerts on.
+
+Cost bounds: the lookback is clamped to at most 720 hours, the window and
+horizon to 720, and every query is index-supported; there is no statement
+timeout beyond the connection's default, so a very large table makes the
+detections slow, not wrong (reviewed, accepted).
 
 ## 10. Retention
 
@@ -225,6 +248,8 @@ user per session window plus failures, capped at 600 a minute).
 
 - Per-request success, successful container-callback authentication, and reads.
 - A verified peer address (section 6).
+- Cross-instance de-duplication: the key table is per process, so with several
+  API instances an identity can be recorded once per instance per window.
 - Alerting, retention, tamper-evidence beyond privileges (no hash chain: the
   owner role can still change history).
 - The kill switch itself (`freeze`/`unfreeze`).

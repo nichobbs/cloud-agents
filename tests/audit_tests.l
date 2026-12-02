@@ -178,25 +178,28 @@ test "the failure cap admits below the limit and refuses at it" {
   assertEqualInt(failureEventsPerMinute(), 600, "the documented default")
 }
 
-test "only failure events are capped" {
+test "failures and successes are charged to separate budgets" {
   val ok = newEvent("", "a", ActAuthSuccess, "", OutSuccess, RsNone, MechGitHubOAuth, "", "")
   val bad = newEvent("", "a", ActAuthFailure, "", OutFailure, RsInvalid, MechGitHubOAuth, "", "")
-  assertFalse(isCapped(ok), "success is never capped")
-  assertTrue(isCapped(bad), "failure is capped")
-  assertTrue(containsText(capSummaryLine(600), "failure_events_per_minute=\"600\""), "summary names the cap")
+  assertEqual(budgetName(ok), "success", "success budget")
+  assertEqual(budgetName(bad), "failure", "failure budget")
+  assertEqualInt(successEventsPerMinute(), 600, "the documented success default")
 }
 
 // ─── Success de-duplication and classification ──────────────────────────────
-test "the success de-duplication key separates mechanism, actor and source" {
+test "the success de-duplication key is mechanism, actor and tenant, never the source" {
   val a = newEvent("t", "alice", ActAuthSuccess, "", OutSuccess, RsNone, MechGitHubOAuth, "1.1.1.1", "ua1")
-  val sameDifferentUa = newEvent("t", "alice", ActAuthSuccess, "", OutSuccess, RsNone, MechGitHubOAuth, "1.1.1.1", "ua2")
   val otherSource = newEvent("t", "alice", ActAuthSuccess, "", OutSuccess, RsNone, MechGitHubOAuth, "2.2.2.2", "ua1")
+  val otherUa = newEvent("t", "alice", ActAuthSuccess, "", OutSuccess, RsNone, MechGitHubOAuth, "1.1.1.1", "ua2")
   val otherActor = newEvent("t", "bob", ActAuthSuccess, "", OutSuccess, RsNone, MechGitHubOAuth, "1.1.1.1", "ua1")
+  val otherTenant = newEvent("t2", "alice", ActAuthSuccess, "", OutSuccess, RsNone, MechGitHubOAuth, "1.1.1.1", "ua1")
   val otherMech = newEvent("t", "alice", ActAuthSuccess, "", OutSuccess, RsNone, MechImportToken, "1.1.1.1", "ua1")
-  assertEqual(successDedupeKey(a), successDedupeKey(sameDifferentUa), "the user agent does not split the key")
-  assertFalse(successDedupeKey(a) == successDedupeKey(otherSource), "a new source is a new key")
+  assertEqual(successDedupeKey(a), successDedupeKey(otherSource), "a spoofed source does not make a new key")
+  assertEqual(successDedupeKey(a), successDedupeKey(otherUa), "the user agent does not split the key")
   assertFalse(successDedupeKey(a) == successDedupeKey(otherActor), "a new actor is a new key")
+  assertFalse(successDedupeKey(a) == successDedupeKey(otherTenant), "a new tenant is a new key")
   assertFalse(successDedupeKey(a) == successDedupeKey(otherMech), "a new mechanism is a new key")
+  assertEqualInt(successDedupeMaxKeys(), 4096, "the bound on held keys")
 }
 
 test "attemptedMechanism judges only the shape of what was presented" {
@@ -240,6 +243,7 @@ test "detection parameters have documented defaults and hard ranges" {
   )
   assertEqualInt(wild.lookbackHours, 1, "lookback floor")
   assertEqualInt(wild.windowHours, 720, "window cap")
+  assertEqualInt(clampDetectionParams(DetectionParams(lookbackHours = 99999, windowHours = 24, minPriorSources = 1, burstThreshold = 10, burstMinutes = 5, horizonHours = 24)).lookbackHours, 720, "lookback cap bounds the query")
   assertEqualInt(wild.minPriorSources, 0, "prior floor")
   assertEqualInt(wild.burstThreshold, 1, "threshold floor")
   assertEqualInt(wild.burstMinutes, 1440, "minutes cap")

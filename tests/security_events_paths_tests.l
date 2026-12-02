@@ -255,9 +255,13 @@ test "organisation actions each write an event from the real handler, and refusa
   assertTrue(rowsOf(member, "org_member_role_change").contains(org + "|failure|not_allowed|github_oauth|"), "the refused attempt is recorded: " + rowsOf(member, "org_member_role_change"))
   actAs(intruder, "", "github_oauth")
   assertEqualInt(statusOf(CloudAgents.Orgs.removeMemberHandler(org, owner)), 404, "outsider refused")
-  assertTrue(rowsOf(intruder, "org_member_remove").contains(org + "|failure|not_allowed|github_oauth|user:" + owner), "outsider attempt recorded")
+  // A non-member's refusal is recorded with NO tenant (the attempted org is only in the target),
+  // so a stranger cannot write into the victim organisation's trail.
+  assertTrue(rowsOf(intruder, "org_member_remove").contains("|failure|not_allowed|github_oauth|user:" + owner + " org:" + org), "outsider attempt recorded without the org's tenant: " + rowsOf(intruder, "org_member_remove"))
+  assertTrue(rowsOf(intruder, "org_member_remove").startsWith("|"), "the row has an empty tenant, not the victim org's")
   assertEqualInt(statusOf(CloudAgents.Orgs.setGraphIngestTokenHandler(org, CloudAgents.Orgs.SetGraphIngestTokenRequest(token = "SHOULD-NOT-STORE-FIXTURE"))), 404, "outsider cannot set the token")
-  assertTrue(rowsOf(intruder, "graph_ingest_token_set").contains(org + "|failure|not_allowed|"), "refused token set recorded")
+  assertTrue(rowsOf(intruder, "graph_ingest_token_set").contains("|failure|not_allowed|github_oauth|org:" + org), "refused token set recorded without the org's tenant")
+  assertFalse(rowsOf(intruder, "graph_ingest_token_set").startsWith(org), "no row in the victim org's tenant")
 
   actAs(owner, "", "github_oauth")
   assertEqualInt(statusOf(CloudAgents.Orgs.setRoleHandler(org, member, CloudAgents.Orgs.SetRoleRequest(role = "admin"))), 200, "promoted")
@@ -285,6 +289,8 @@ test "organisation actions each write an event from the real handler, and refusa
   val read = CloudAgents.SecurityEvents.listEventsHandler(CloudAgents.SecurityEvents.EventsQuery(action = "", outcome = "", actor = "", before = "", limit = "200", tenant = ""))
   val readBody = bodyOf(read, "owner read")
   assertTrue(readBody.contains("org_member_remove") and readBody.contains("graph_ingest_token_set"), "owner reads the org's trail")
+  assertFalse(readBody.contains(intruder), "the stranger's refused attempts are not in the victim org's trail")
+  assertTrue(readBody.contains(member), "a refused MEMBER's attempt is (they hold a membership)")
 
   // No token, invitation token or setting value is in any row.
   assertEqualInt(rowsMentioning(tokenFixture), 0, "the graph ingest token value is never stored")
@@ -449,10 +455,10 @@ test "the operator token: a failed attempt and a successful use are recorded, wi
   // Repeats within the window are not re-recorded.
   assertTrue(admitted(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + opToken, "", src, "ua-ok")), "admitted again")
   assertEqual(rowsBySource(src), both, "a repeat from the same source writes no further row")
-  // A new source is a new row.
+  // A new source does NOT make a new row: the source is client-controlled.
   val src2 = src + "-b"
   assertTrue(admitted(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + opToken, "", src2, "ua-ok")), "admitted from another source")
-  assertTrue(rowsBySource(src2).contains("operator_token_use|success"), "the new source is recorded")
+  assertEqual(rowsBySource(src2), "", "a new (spoofable) source does not write another row inside the window")
   assertEqualInt(rowsMentioning("WRONG-BEARER-FIXTURE"), 0, "a presented bearer is never stored")
   assertEqualInt(rowsMentioning(opToken), 0, "the operator token is never stored")
   assertEqualInt(rowsMentioning("OP-TOKEN-FIXTURE"), 0, "nor a prefix of it")
@@ -641,4 +647,63 @@ test "a membership suspension from the sync is recorded; the reserved and GitHub
   assertTrue(rowsOf(who, "freeze").contains("|success||github_oauth|tenant:t1"), "freeze row")
   assertTrue(rowsOf(who, "unfreeze").contains("|success||github_oauth|tenant:t1"), "unfreeze row")
   assertTrue(rowsOf(who, "org_github_connect").contains("|success||github_oauth|github:acme"), "github connect row")
+}
+
+// ─── Review fixes: mechanism reset, the refusal matrix ───────────────────────
+test "the mechanism slot is reset on every request, including refused and bypassed ones" {
+  if not live() {
+    return
+  }
+  val opToken = "OP-RESET-FIXTURE-" + uid()
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", opToken)
+  val src = "203.0.113.210-" + uid().substring(0, 8)
+  assertTrue(admitted(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + opToken, "", src, "ua")), "admitted")
+  assertEqual(CloudAgents.Auth.currentMechanism(), "operator_token", "stamped after an admitted request")
+  // A refused request on the same thread must not inherit it.
+  assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer nope", "", src, "ua")), 401, "refused")
+  assertEqual(CloudAgents.Auth.currentMechanism(), "", "a refused request carries no mechanism")
+  assertTrue(admitted(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + opToken, "", src, "ua")), "admitted again")
+  // A bypassed route (health, auth, container callbacks) must not inherit it either, or a
+  // later read of the trail on a reused thread would be treated as the operator.
+  assertTrue(admitted(CloudAgents.admitRequest("GET", "/api/health", "", "", src, "ua")), "health bypass")
+  assertEqual(CloudAgents.Auth.currentMechanism(), "", "the health bypass carries no mechanism")
+  assertFalse(CloudAgents.SecurityEvents.isOperatorRequest(), "and is not the operator")
+  assertTrue(admitted(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + opToken, "", src, "ua")), "admitted a third time")
+  assertTrue(admitted(CloudAgents.admitRequest("POST", "/api/sessions/s1/callbacks/permission", "", "", src, "ua")), "callback bypass")
+  assertEqual(CloudAgents.Auth.currentMechanism(), "", "the callback bypass carries no mechanism")
+  clearAuthEnv()
+}
+
+test "admitRequest refusal matrix: import token off its routes 403, non-member org header 403, maintenance denial 401, no credential 401" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", "OP-MATRIX-FIXTURE-" + uid())
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN", "MAINT-MATRIX-FIXTURE-0123456789-" + uid())
+  val me = newUser("matrix")
+  val created = match CloudAgents.PgStore.Imports.createImportToken(me, CloudAgents.Scope.personalTenantId(me), "m") {
+    case Ok(Some(c)) -> c
+    case Ok(None) -> panic("not a member")
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val src = "203.0.113.211-" + uid().substring(0, 8)
+  assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + created.token, "", src, "ua")), 403, "import token off its routes")
+  assertEqualInt(refusedWith(CloudAgents.admitRequest("POST", "/api/maintenance/reap", "Bearer nope", "", src, "ua")), 401, "maintenance denial")
+  assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "", "", src, "ua")), 401, "no credential")
+  assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer nope", "", src, "ua")), 401, "wrong credential")
+  // Non-member org header, as an authenticated OAuth identity.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "fixture-client-id")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "fixture-client-secret")
+  val userId = "gh-91234567"
+  val token = "ghp_MATRIX_FIXTURE_" + uid()
+  match CloudAgents.Repository.cacheGitHubToken(CloudAgents.Crypto.sha256Base64(token), userId, "x") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val foreign = match CloudAgents.PgStore.Orgs.createNativeOrg(me, "sp-" + uid().substring(0, 8)) {
+    case Ok(o) -> o.id
+    case Err(f) -> panic(CloudAgents.PgStore.Orgs.orgFailureMessage(f))
+  }
+  assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + token, foreign, src, "ua")), 403, "org header for a non-member")
+  clearAuthEnv()
 }

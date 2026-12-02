@@ -83,24 +83,29 @@ func isoOf(column: in String): String {
 }
 
 // ─── Writing ─────────────────────────────────────────────────────────────────
-/// The insert. A failure-outcome event is inserted only while fewer than `@p9`
-/// failure rows exist in the last minute, in the same statement (multi-instance
-/// safe; under a race the cap can be overshot by the number of concurrent
-/// writers, never unboundedly). `RETURNING` tells the caller whether a row was
-/// written. Exposed so the offline suite pins the shape.
+/// The insert. A failure event is inserted only while fewer than `@p9` failure
+/// rows exist in the last minute, and a success event only while fewer than `@p10`
+/// non-failure rows do: two separate budgets, checked in the same statement
+/// (multi-instance safe; under a race a budget can be overshot by the number of
+/// concurrent writers, never unboundedly). `RETURNING` tells the caller whether a
+/// row was written. Exposed so the offline suite pins the shape.
 pub func insertSql(): String {
   return "INSERT INTO security_events (tenant_id, actor, action, target, outcome, reason, mechanism, " +
     "source_xff_unverified, user_agent) " +
     "SELECT NULLIF(@p0, ''), @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8 " +
-    "WHERE @p4::text <> 'failure' OR (SELECT count(*) FROM security_events WHERE outcome = 'failure' " +
-    "AND occurred_at > now() - interval '1 minute') < @p9::int " +
+    "WHERE (@p4::text = 'failure' AND (SELECT count(*) FROM security_events WHERE outcome = 'failure' " +
+    "AND occurred_at > now() - interval '1 minute') < @p9::int) " +
+    "OR (@p4::text <> 'failure' AND (SELECT count(*) FROM security_events WHERE outcome <> 'failure' " +
+    "AND occurred_at > now() - interval '1 minute') < @p10::int) " +
     "RETURNING id::text AS id"
 }
 
 /// Write one event, on its own unit. `Ok(true)` when a row was written,
-/// `Ok(false)` when the failure cap refused it. `failureCap` is
-/// `CloudAgents.Audit.failureEventsPerMinute()` in production.
-pub func insertEvent(e: in CloudAgents.Audit.SecurityEvent, failureCap: in Int): Result[Bool, CloudAgents.Db.DbError] {
+/// `Ok(false)` when its budget refused it. The caps are
+/// `CloudAgents.Audit.failureEventsPerMinute()` / `successEventsPerMinute()` in production.
+pub func insertEvent(
+  e: in CloudAgents.Audit.SecurityEvent, failureCap: in Int, successCap: in Int
+): Result[Bool, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
@@ -115,7 +120,8 @@ pub func insertEvent(e: in CloudAgents.Audit.SecurityEvent, failureCap: in Int):
     CloudAgents.Audit.mechanismName(e.mechanism),
     e.source,
     e.userAgent,
-    toString(failureCap)
+    toString(failureCap),
+    toString(successCap)
   ]
   val rows = CloudAgents.PgStore.q(u, insertSql(), params)?
   CloudAgents.PgStore.commit(u)?
@@ -129,6 +135,17 @@ pub func recentFailureCount(): Result[Int, CloudAgents.Db.DbError] {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT count(*)::text AS n FROM security_events WHERE outcome = 'failure' " + "AND occurred_at > now() - interval '1 minute'", [])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = parseCount(col(rows[0], "n")))
+}
+
+/// Non-failure rows written in the last minute (what the success cap counts).
+pub func recentSuccessCount(): Result[Int, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT count(*)::text AS n FROM security_events WHERE outcome <> 'failure' " + "AND occurred_at > now() - interval '1 minute'", [])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = parseCount(col(rows[0], "n")))
 }
@@ -282,6 +299,9 @@ pub func burstSql(v: in CloudAgents.Audit.Visibility): String {
     " AND e.actor <> '" +
     CloudAgents.Audit.anonymousActor() +
     "'"
+  // A bucket of ALL visible failures, so rotating, absent or forged sources and
+  // the shared anonymous actor cannot spread a flood below the per-key thresholds.
+  val global = "SELECT 'global' AS dimension, 'all' AS k, e.occurred_at AS ts, " + "count(*) OVER (ORDER BY e.occurred_at " + frame + ") AS n" + base
   return "SELECT w.dimension AS dimension, w.k AS k, max(w.n)::text AS max_in_window, " +
     isoOf("min(w.ts) FILTER (WHERE w.n > @p1::int)") +
     " AS first_exceeded_at, " +
@@ -290,7 +310,19 @@ pub func burstSql(v: in CloudAgents.Audit.Visibility): String {
     bySource +
     " UNION ALL " +
     byActor +
+    " UNION ALL " +
+    global +
     ") w GROUP BY w.dimension, w.k HAVING max(w.n) > @p1::int ORDER BY max(w.n) DESC, w.k"
+}
+
+/// The visibility for the operator-token section: those rows have no tenant, so a
+/// tenant narrowing by the operator must not hide them (a narrowed operator still
+/// sees the operator-token detection); an organisation sees none of them either way.
+pub func operatorSectionVisibility(v: in CloudAgents.Audit.Visibility): CloudAgents.Audit.Visibility {
+  return match v {
+    case VisOperator(_) -> CloudAgents.Audit.VisOperator(tenantFilter = "")
+    case VisOrg(t) -> CloudAgents.Audit.VisOrg(tenantId = t)
+  }
 }
 
 /// Run the three detections as `v`. Parameters are clamped to their ranges.
@@ -303,8 +335,8 @@ pub func detections(v: in CloudAgents.Audit.Visibility, raw: in CloudAgents.Audi
   val tenant = visibilityTenant(v)
   val firstParams: slice[String] = [tenant, toString(p.windowHours), toString(p.lookbackHours), toString(p.minPriorSources)]
   val firstRows = CloudAgents.PgStore.q(u, firstSeenSql(v, "'auth_success'"), firstParams)?
-  val operatorParams: slice[String] = [tenant, toString(p.windowHours), toString(p.lookbackHours), "0"]
-  val operatorRows = CloudAgents.PgStore.q(u, firstSeenSql(v, "'operator_token_use'"), operatorParams)?
+  val operatorParams: slice[String] = [visibilityTenant(operatorSectionVisibility(v)), toString(p.windowHours), toString(p.lookbackHours), "0"]
+  val operatorRows = CloudAgents.PgStore.q(u, firstSeenSql(operatorSectionVisibility(v), "'operator_token_use'"), operatorParams)?
   val burstParams: slice[String] = [tenant, toString(p.burstThreshold), toString(p.burstMinutes), toString(p.horizonHours)]
   val burstRows = CloudAgents.PgStore.q(u, burstSql(v), burstParams)?
   CloudAgents.PgStore.commit(u)?

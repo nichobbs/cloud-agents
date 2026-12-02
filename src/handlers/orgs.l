@@ -61,7 +61,7 @@ pub func apiErrorOf(f: in CloudAgents.PgStore.Orgs.OrgFailure): Web.ApiError {
 /// trace. `orgId` is `""` when the operation names no organisation.
 func auditRefusal(orgId: in String, action: in CloudAgents.Audit.Action, target: in String, f: in CloudAgents.PgStore.Orgs.OrgFailure): Unit {
   if CloudAgents.SecurityEvents.isPermissionRefusal(f) {
-    CloudAgents.SecurityEvents.recordOrgDenied(orgId, action, target, CloudAgents.SecurityEvents.reasonOfOrgFailure(f))
+    CloudAgents.SecurityEvents.recordOrgRefusal(orgId, action, target, f)
   }
   return ()
 }
