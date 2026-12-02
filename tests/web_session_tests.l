@@ -142,7 +142,8 @@ func facts(method: in String, cookieValue: in String, csrf: in String, origin: i
     secFetchSite = site,
     csrfHeader = csrf,
     host = "app.example.org",
-    forwardedProto = "http"
+    forwardedProto = "http",
+    contentType = ""
   )
 }
 
@@ -458,7 +459,7 @@ test "a request with no credentials at all is refused, with and without a cookie
   val s = signIn(u, source)
   val wrongName = CloudAgents.WebSessionHandlers.RequestFacts(
     method = "GET", path = "/api/sessions", cookieHeader = "__Host-cloud_agents_session=" + s.id, originHeader = "", refererHeader = "",
-    secFetchSite = "", csrfHeader = "", host = "app.example.org", forwardedProto = "http"
+    secFetchSite = "", csrfHeader = "", host = "app.example.org", forwardedProto = "http", contentType = ""
   )
   assertEqualInt(statusOf(CloudAgents.admitRequestFull("GET", "/api/sessions", "", "", source, "ua", wrongName)), 401, "a lookalike name is ignored when cookies are not Secure")
 }
@@ -842,4 +843,250 @@ test "audit rows name the user and a public handle, never the id, the CSRF token
   assertEqualInt(mentions(s.id.substring(4, 30)), 0, "nor a piece of it")
   assertEqualInt(mentions(s.csrf), 0, "nor the CSRF token")
   assertEqualInt(mentions(s.githubToken), 0, "nor the GitHub token")
+}
+
+// ─── Review round: login CSRF, logout CSRF, refresh, throttle, streams, cap ────────
+func isNone(o: in Option[Web.ApiError]): Bool {
+  return match o {
+    case None -> true
+    case Some(_) -> false
+  }
+}
+
+func jsonFacts(origin: in String, site: in String, contentType: in String): CloudAgents.WebSessionHandlers.RequestFacts {
+  return CloudAgents.WebSessionHandlers.RequestFacts(
+    method = "POST", path = "/api/auth/github/exchange", cookieHeader = "", originHeader = origin, refererHeader = "",
+    secFetchSite = site, csrfHeader = "", host = "app.example.org", forwardedProto = "http", contentType = contentType
+  )
+}
+
+func exchangeStatus(f: in CloudAgents.WebSessionHandlers.RequestFacts): Int {
+  // A refused request never reaches GitHub; an allowed one would, so only refusals are driven through `exchange`.
+  return match CloudAgents.WebSessionHandlers.exchange(CloudAgents.OAuth.ExchangeRequest(code = "attacker-code"), f) {
+    case Ok(_) -> 200
+    case Err(e) -> e.status
+  }
+}
+
+test "the sign-in exchange refuses a cross-site form, a foreign Origin and a non-JSON body" {
+  if not live() {
+    return
+  }
+  assertEqualInt(exchangeStatus(jsonFacts("http://evil.example", "cross-site", "text/plain")), 403, "the login-CSRF form")
+  assertEqualInt(exchangeStatus(jsonFacts("http://evil.example", "", "application/json")), 403, "a foreign Origin even as JSON")
+  assertEqualInt(exchangeStatus(jsonFacts("", "cross-site", "application/json")), 403, "Sec-Fetch-Site: cross-site")
+  assertEqualInt(exchangeStatus(jsonFacts("http://app.example.org", "same-origin", "text/plain")), 403, "same-origin but text/plain")
+  assertEqualInt(exchangeStatus(jsonFacts("http://app.example.org", "same-origin", "application/x-www-form-urlencoded")), 403, "a urlencoded form")
+  assertEqualInt(exchangeStatus(jsonFacts("", "", "")), 403, "no content type")
+  // Allowed requests pass the guard (and would go on to GitHub, so only the guard is run).
+  assertTrue(isNone(CloudAgents.WebSessionHandlers.guardAuthPost(jsonFacts("http://app.example.org", "same-origin", "application/json"), true)), "the app's own fetch passes")
+  assertTrue(isNone(CloudAgents.WebSessionHandlers.guardAuthPost(jsonFacts("", "", "application/json; charset=utf-8"), true)), "a script passes")
+  var recorded = false
+  for e in events("anonymous", "auth_failure") {
+    if e.mechanism == "web_session" and e.reason == "not_allowed" {
+      recorded = true
+    }
+  }
+  assertTrue(recorded, "a refused exchange is recorded")
+}
+
+test "a cross-site logout neither ends the session nor clears the victim's cookie" {
+  if not live() {
+    return
+  }
+  val u = ghUser()
+  val source = src()
+  val s = signIn(u, source)
+  match CloudAgents.WebSessionHandlers.logout(facts("POST", s.id, s.csrf, "http://evil.example", "cross-site")) {
+    case Ok(_) -> assertTrue(false, "a cross-site logout must be refused")
+    case Err(e) -> assertEqualInt(e.status, 403, "refused")
+  }
+  match CloudAgents.WebSessionHandlers.logout(facts("POST", "", "", "http://evil.example", "cross-site")) {
+    case Ok(_) -> assertTrue(false, "a cross-site logout with no session is refused too: no clearing cookie is sent")
+    case Err(e) -> assertEqualInt(e.status, 403, "refused")
+  }
+  match CloudAgents.WebSessionHandlers.logout(facts("POST", s.id, "", "", "cross-site")) {
+    case Ok(_) -> assertTrue(false, "refused without the token as well")
+    case Err(e) -> assertTrue(e.status == 403, "403")
+  }
+  assertEqualInt(statusOf(admit("GET", "/api/sessions", s, source, "", "", "")), 0, "the session is still live")
+  match CloudAgents.WebSessionHandlers.logout(facts("POST", s.id, s.csrf, "http://app.example.org", "same-origin")) {
+    case Ok(_) -> assertTrue(true, "same-origin logout works")
+    case Err(e) -> assertTrue(false, "same-origin logout refused: " + e.message)
+  }
+}
+
+test "GET /api/auth/session and logout charge an unknown session id to the source" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_AUTH_FAIL_PER_SOURCE_PER_MINUTE", "2")
+  val source = src()
+  CloudAgents.Auth.setRequestMeta(source, "websession-test/1.0")
+  val ghost = idFromUuids(uid(), uid(), uid())
+  var throttled = false
+  var tries = 0
+  while tries < 6 and not throttled {
+    match CloudAgents.WebSessionHandlers.currentSession(facts("GET", ghost, "", "", "")) {
+      case Ok(_) -> assertTrue(false, "an unknown id is never signed in")
+      case Err(e) -> {
+        throttled = e.status == 429
+      }
+    }
+    tries = tries + 1
+  }
+  assertTrue(throttled, "GET /api/auth/session is throttled past the budget")
+  // Same source: logout with an unknown id is throttled too (shared bucket).
+  match CloudAgents.WebSessionHandlers.logout(facts("POST", ghost, "x", "", "")) {
+    case Ok(_) -> assertTrue(false, "a guessed id on logout is not an OK")
+    case Err(e) -> assertEqualInt(e.status, 429, "logout of an unknown id from a throttled source")
+  }
+  // An ended session is not a guess: another source, charged nothing.
+  val other = src()
+  CloudAgents.Auth.setRequestMeta(other, "websession-test/1.0")
+  val u = ghUser()
+  val s = signIn(u, other)
+  match CloudAgents.PgStore.WebSessions.revoke(hashId(s.id), "logout") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  var i = 0
+  while i < 5 {
+    match CloudAgents.WebSessionHandlers.currentSession(facts("GET", s.id, "", "", "")) {
+      case Ok(_) -> assertTrue(false, "an ended session is not signed in")
+      case Err(e) -> assertEqualInt(e.status, 401, "ended: 401, never 429")
+    }
+    i = i + 1
+  }
+  match CloudAgents.WebSessionHandlers.currentSession(facts("GET", "", "", "", "")) {
+    case Ok(_) -> assertTrue(false, "no cookie is not signed in")
+    case Err(e) -> assertEqualInt(e.status, 401, "no cookie: 401, not charged")
+  }
+}
+
+test "an open stream ends when the session is revoked, expired, the user is off the whitelist, or the session is unknown" {
+  if not live() {
+    return
+  }
+  val u = ghUser()
+  val s = signIn(u, src())
+  val h = hashId(s.id)
+  assertTrue(CloudAgents.WebSessionHandlers.streamStillAdmitted(true, h, u), "live: admitted")
+  assertTrue(CloudAgents.WebSessionHandlers.streamStillAdmitted(false, "", u), "a stream not under a session is not touched")
+  assertFalse(CloudAgents.WebSessionHandlers.streamStillAdmitted(true, "", u), "a web-session stream with no hash fails CLOSED")
+  assertFalse(CloudAgents.WebSessionHandlers.streamStillAdmitted(true, hashId(idFromUuids(uid(), uid(), uid())), u), "an unknown session ends it")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_WHITELIST", "999999999999")
+  assertFalse(CloudAgents.WebSessionHandlers.streamStillAdmitted(true, h, u), "removed from the whitelist: the stream ends")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_WHITELIST", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
+  assertTrue(CloudAgents.WebSessionHandlers.streamStillAdmitted(true, h, u), "and admitted again once allowed")
+  match CloudAgents.PgStore.WebSessions.revoke(h, "logout") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertFalse(CloudAgents.WebSessionHandlers.streamStillAdmitted(true, h, u), "revoked: the stream ends")
+}
+
+test "a revoked session stays revoked after a late token refresh" {
+  if not live() {
+    return
+  }
+  val u = ghUser()
+  val s = signIn(u, src())
+  val h = hashId(s.id)
+  match CloudAgents.PgStore.WebSessions.revoke(h, "logout") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.PgStore.WebSessions.replaceGitHubToken(h, "gho_LATE_REFRESH_" + uid()) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.PgStore.WebSessions.githubToken(h) {
+    case Ok(Some(t)) -> assertEqual(t, s.githubToken, "the stored token was not replaced on a revoked session")
+    case _ -> assertTrue(true, "or it is not readable at all")
+  }
+  match CloudAgents.PgStore.WebSessions.lookup(h) {
+    case Ok(Some(row)) -> assertTrue(row.revoked, "still revoked")
+    case _ -> assertTrue(false, "the row remains")
+  }
+}
+
+test "a user holds at most the newest N live sessions; the oldest are revoked with reason session_cap" {
+  if not live() {
+    return
+  }
+  val u = ghUser()
+  var all: slice[Signed] = []
+  var i = 0
+  while i < 5 {
+    all = all.append(signIn(u, src()))
+    i = i + 1
+  }
+  val n = match CloudAgents.PgStore.WebSessions.enforceCap(u, 3) {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqualInt(n, 2, "two beyond the cap")
+  for k in [0, 1] {
+    match CloudAgents.PgStore.WebSessions.lookup(hashId(all[k].id)) {
+      case Ok(Some(row)) -> {
+        assertTrue(row.revoked, "the oldest are revoked")
+        assertEqual(row.revokedReason, "session_cap", "with the reason")
+      }
+      case _ -> assertTrue(false, "row present")
+    }
+  }
+  for k in [2, 3, 4] {
+    match CloudAgents.PgStore.WebSessions.lookup(hashId(all[k].id)) {
+      case Ok(Some(row)) -> assertFalse(row.revoked, "the newest are live")
+      case _ -> assertTrue(false, "row present")
+    }
+  }
+  assertEqualInt(CloudAgents.PgStore.WebSessions.maxLiveSessionsPerUser, 20, "the default cap")
+}
+
+test "creating the 21st session revokes the oldest and nothing else" {
+  if not live() {
+    return
+  }
+  val u = ghUser()
+  var all: slice[Signed] = []
+  var i = 0
+  while i < 21 {
+    all = all.append(signIn(u, src()))
+    i = i + 1
+  }
+  match CloudAgents.PgStore.WebSessions.lookup(hashId(all[0].id)) {
+    case Ok(Some(row)) -> assertTrue(row.revoked, "the first is revoked")
+    case _ -> assertTrue(false, "row present")
+  }
+  var live20 = 0
+  var k = 1
+  while k < 21 {
+    match CloudAgents.PgStore.WebSessions.lookup(hashId(all[k].id)) {
+      case Ok(Some(row)) -> {
+        if not row.revoked {
+          live20 = live20 + 1
+        }
+      }
+      case _ -> ()
+    }
+    k = k + 1
+  }
+  assertEqualInt(live20, 20, "the other twenty are live")
+}
+
+test "closing GitHub bearers also closes the bearer refresh and logout endpoints" {
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_ACCEPT_GITHUB_BEARER", "0")
+  assertFalse(CloudAgents.WebSessionHandlers.acceptGitHubBearer(), "closed")
+  assertFalse(isNone(CloudAgents.WebSessionHandlers.bearerEndpointRefusal()), "the refresh/logout gate refuses")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_ACCEPT_GITHUB_BEARER", "")
+  assertTrue(isNone(CloudAgents.WebSessionHandlers.bearerEndpointRefusal()), "open by default")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_COOKIE_SECURE", "")
+  assertTrue(CloudAgents.WebSessionHandlers.cookieModeBanner().contains("auto"), "the cookie mode is stated")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_COOKIE_SECURE", "1")
+  assertTrue(CloudAgents.WebSessionHandlers.cookieModeBanner().contains("__Host-cloud_agents_session"), "forced Secure names the __Host- cookie")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_COOKIE_SECURE", "0")
 }

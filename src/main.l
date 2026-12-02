@@ -174,7 +174,8 @@ pub func factsOf(req: in Web.Request): CloudAgents.WebSessionHandlers.RequestFac
   val proto = headerOf(req, "X-Forwarded-Proto")
   return CloudAgents.WebSessionHandlers.RequestFacts(
     method = req.method, path = req.path, cookieHeader = cookie, originHeader = origin, refererHeader = referer,
-    secFetchSite = site, csrfHeader = csrf, host = host, forwardedProto = proto
+    secFetchSite = site, csrfHeader = csrf, host = host, forwardedProto = proto,
+    contentType = headerOf(req, "Content-Type")
   )
 }
 
@@ -442,7 +443,7 @@ pub func unitResp(r: in Result[Unit, Web.ApiError]): Web.Response {
 
 pub func jsonResp(status: Int, body: String): Web.Response {
   val resp = Web.text(status, body)
-  return Web.withResponseHeader(resp, "Content-Type", "application/json")
+  return Web.withResponseHeader(Web.withResponseHeader(resp, "Content-Type", "application/json"), "X-Content-Type-Options", "nosniff")
 }
 
 // listSessions / reapContainers / getRunOutput already build a complete JSON
@@ -2597,6 +2598,13 @@ record RouteOAuthExchange {
 
 impl Web.Handler for RouteOAuthExchange {
   func handle(req: in Web.Request): Web.Response {
+    // Before the body is even parsed: a cross-site form must not reach the exchange
+    // (login CSRF: it would sign the victim in as the attacker; docs/browser-sessions.md).
+    CloudAgents.Auth.setRequestMeta(headerOf(req, "X-Forwarded-For"), headerOf(req, "User-Agent"))
+    match CloudAgents.WebSessionHandlers.guardAuthPost(factsOf(req), true) {
+      case Some(e) -> return noStore(Web.errorResponse(e))
+      case None -> ()
+    }
     val decoded = match ExchangeRequest.fromJson(req.body) { case Ok(d) -> d; case Err(_) -> return badBody() }
     // A browser session (docs/browser-sessions.md): the GitHub token stays on the
     // server; the response carries a cookie and a CSRF token, never the token.
@@ -2680,6 +2688,10 @@ record RouteOAuthLogout {
 
 impl Web.Handler for RouteOAuthLogout {
   func handle(req: in Web.Request): Web.Response {
+    match CloudAgents.WebSessionHandlers.bearerEndpointRefusal() {
+      case Some(e) -> return Web.errorResponse(e)
+      case None -> ()
+    }
     val authHeader = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
     return unitResp(CloudAgents.OAuth.logout(authHeader))
   }
@@ -2690,9 +2702,15 @@ record RouteOAuthRefresh {
 
 impl Web.Handler for RouteOAuthRefresh {
   func handle(req: in Web.Request): Web.Response {
+    // The one endpoint that returns a GitHub token: only to a bearer holder of that
+    // same token, and not at all once GitHub bearers are closed.
+    match CloudAgents.WebSessionHandlers.bearerEndpointRefusal() {
+      case Some(e) -> return noStore(Web.errorResponse(e))
+      case None -> ()
+    }
     val authHeader = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
     return match CloudAgents.OAuth.refreshOAuthToken(authHeader) {
-      case Ok(grant) -> jsonResp(200, grant.toJson())
+      case Ok(grant) -> noStore(jsonResp(200, grant.toJson()))
       case Err(e) -> Web.errorResponse(e)
     }
   }
@@ -2750,6 +2768,7 @@ pub func main(): Unit {
 
   println(CloudAgents.SourceThrottle.banner())
   println(CloudAgents.WebSessionHandlers.acceptBearerBanner())
+  println(CloudAgents.WebSessionHandlers.cookieModeBanner())
 
   // Maintenance routes: say whether the scoped credential is usable.
   val maintTokenEnv = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN")

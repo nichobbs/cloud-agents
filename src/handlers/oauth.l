@@ -648,20 +648,11 @@ pub func refreshOAuthToken(authHeaderValue: in String): Result[TokenGrant, Web.A
         case Ok(None) -> ()
         case Err(_) -> ()
       }
-      // 2. Historical (expired) cache hit for expired tokens
-      if userId.length == 0 {
-        match CloudAgents.Repository.lookupHistoricalGitHubToken(tokenHash) {
-          case Ok(Some(entry)) -> {
-            if entry.userId.length > 0 {
-              userId = entry.userId
-              cachedLogin = entry.login
-            }
-          }
-          case Ok(None) -> ()
-          case Err(_) -> ()
-        }
-      }
-      // 3. Live re-validation fallback for uncached token (using rate-limited authenticateGitHubBearer)
+      // (No lookup of EXPIRED cache rows: a token that is no longer validated, whether
+      // expired, revoked at GitHub or leaked and since replaced, must not be exchanged
+      // for the user's current token. An expired token is re-validated live below, and
+      // GitHub refuses it; the client signs in again.)
+      // 2. Live re-validation fallback for uncached token (using rate-limited authenticateGitHubBearer)
       if userId.length == 0 {
         match authenticateGitHubBearer(token) {
           case Allowed(uid) -> {

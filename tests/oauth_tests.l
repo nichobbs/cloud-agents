@@ -1057,14 +1057,12 @@ test "refreshOAuthToken returns refreshed token for authenticated user" {
     case Err(e) -> assertTrue(false, "refreshOAuthToken failed: " + e.message)
   }
 
-  // 2. Success path with expired token in cache (uses historical lookup)
+  // 2. An EXPIRED cache row is no longer a way to the user's current token: the bearer
+  //    is re-validated live and GitHub refuses it.
   expireCachedToken(tokenHash)
   match refreshOAuthToken("Bearer " + token) {
-    case Ok(grant) -> {
-      assertEqual(grant.token, token, "historical cache lookup recovers user ID and refreshes")
-      assertEqual(grant.userId, userId, "userId matches")
-    }
-    case Err(e) -> assertTrue(false, "historical refresh failed: " + e.message)
+    case Ok(_) -> assertTrue(false, "an expired validation row must not be exchanged for the current token")
+    case Err(e) -> assertEqualInt(e.status, 401, "expired bearer -> 401")
   }
 
   // 3. Unauthenticated (unknown bearer token) -> 401 Unauthorized

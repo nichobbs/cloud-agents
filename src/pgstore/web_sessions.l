@@ -122,7 +122,21 @@ pub func create(
     "INSERT INTO web_sessions (token_hash, public_id, user_id, login, github_token_encrypted, expires_at, created_source, created_user_agent) " + "VALUES (@p0, @p1, @p2, @p3, @p4, now() + @p5::bigint * interval '1 millisecond', @p6, @p7)",
     [tokenHash, publicId, userId, login, blob, toString(absoluteMs), source, userAgent]
   )?
+  enforceCap(userId, maxLiveSessionsPerUser)?
   return Ok(value = ())
+}
+
+/// The most live sessions one user may hold: the oldest beyond this are revoked when a
+/// new one is created (reason `session_cap`). Sign-in revokes nothing else.
+pub val maxLiveSessionsPerUser: Int = 20
+
+/// Keep only the newest `cap` live sessions of a user, revoking the rest (reason
+/// `session_cap`). How many were revoked.
+pub func enforceCap(userId: in String, cap: in Int): Result[Int, CloudAgents.Db.DbError] {
+  return unscopedExec(
+    "UPDATE web_sessions SET revoked_at = now(), revoked_reason = 'session_cap' WHERE user_id = @p0 AND revoked_at IS NULL AND token_hash IN (SELECT token_hash FROM web_sessions WHERE user_id = @p0 AND revoked_at IS NULL ORDER BY created_at DESC, token_hash OFFSET @p1::int)",
+    [userId, toString(cap)]
+  )
 }
 
 

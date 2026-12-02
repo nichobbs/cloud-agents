@@ -22,6 +22,7 @@ import CloudAgents.OAuth
 import CloudAgents.PgStore.WebSessions
 import CloudAgents.Scope
 import CloudAgents.SecurityEvents
+import CloudAgents.SourceThrottle
 import CloudAgents.Streaming
 import CloudAgents.WebSession
 import extern System.Environment as Env
@@ -39,12 +40,13 @@ pub record RequestFacts {
   pub csrfHeader: String
   pub host: String
   pub forwardedProto: String
+  pub contentType: String
 }
 
 pub func emptyFacts(): RequestFacts {
   return RequestFacts(
     method = "GET", path = "", cookieHeader = "", originHeader = "", refererHeader = "", secFetchSite = "",
-    csrfHeader = "", host = "", forwardedProto = ""
+    csrfHeader = "", host = "", forwardedProto = "", contentType = ""
   )
 }
 
@@ -68,11 +70,35 @@ pub func acceptGitHubBearer(): Bool {
   return envOr("CLOUD_AGENTS_ACCEPT_GITHUB_BEARER") != "0"
 }
 
+/// The refusal for the bearer-only `/api/auth/github/{refresh,logout}` endpoints while
+/// GitHub bearers are closed (`acceptGitHubBearer`): they are GitHub-bearer paths too.
+pub func bearerEndpointRefusal(): Option[Web.ApiError] {
+  if acceptGitHubBearer() {
+    return None
+  }
+  return Some(value = Web.unauthorized("GitHub bearer tokens are not accepted on this server"))
+}
+
 pub func acceptBearerBanner(): String {
   if acceptGitHubBearer() {
     return "GitHub bearer tokens: ACCEPTED on Authorization (CLOUD_AGENTS_ACCEPT_GITHUB_BEARER=0 closes it; the browser app uses sessions)"
   }
   return "GitHub bearer tokens: REFUSED on Authorization (CLOUD_AGENTS_ACCEPT_GITHUB_BEARER=0); browser sessions, the operator token, import and maintenance tokens only"
+}
+
+/// How cookies are issued, for the startup log: forced Secure, forced plain, or decided
+/// per request from `X-Forwarded-Proto` (the default).
+pub func cookieModeBanner(): String {
+  val setting = envOr("CLOUD_AGENTS_COOKIE_SECURE")
+  if setting == "1" {
+    return "Browser session cookie: Secure forced (CLOUD_AGENTS_COOKIE_SECURE=1), name " + CloudAgents.WebSession.cookieName(true)
+  }
+  if setting == "0" {
+    return "Browser session cookie: NOT Secure forced (CLOUD_AGENTS_COOKIE_SECURE=0), name " + CloudAgents.WebSession.cookieName(false) +
+      ": for plain-HTTP development only; set CLOUD_AGENTS_COOKIE_SECURE=1 behind TLS"
+  }
+  return "Browser session cookie: Secure decided per request from X-Forwarded-Proto (auto), names " + CloudAgents.WebSession.cookieName(true) +
+    " over https, " + CloudAgents.WebSession.cookieName(false) + " otherwise; set CLOUD_AGENTS_COOKIE_SECURE=1 behind TLS"
 }
 
 func secureFor(facts: in RequestFacts): Bool {
@@ -88,6 +114,40 @@ func dbFailure(e: in CloudAgents.Db.DbError): Web.ApiError {
   return Web.internalError("database unavailable")
 }
 
+/// The cross-site rule for the `/api/auth/*` POSTs that set or clear the session cookie
+/// (the sign-in exchange, logout): they run before any session exists, so no CSRF token
+/// can be demanded, and the origin rule (and, for a JSON body, the JSON content type)
+/// is all that stands between a hostile page and a cookie change in the victim's
+/// browser. None when the request may proceed; a refusal is recorded and is a 403.
+pub func guardAuthPost(facts: in RequestFacts, requireJson: in Bool): Option[Web.ApiError] {
+  val d = CloudAgents.WebSession.authPostDecision(
+    requireJson, facts.contentType, facts.secFetchSite, facts.originHeader, facts.refererHeader, facts.host, facts.forwardedProto,
+    envOr("CLOUD_AGENTS_ALLOWED_ORIGINS")
+  )
+  if d.ok {
+    return None
+  }
+  val _ = CloudAgents.SecurityEvents.recordAuthFailure(
+    CloudAgents.Audit.MechWebSession, CloudAgents.Audit.RsNotAllowed, "", "", "cross-site:" + facts.path
+  )
+  return Some(value = Web.forbidden("cross-site request refused: " + d.reason))
+}
+
+/// The refusal for a session cookie that does not authenticate, on the routes that
+/// answer it themselves (`/api/auth/session*`): the same rule as the middleware's. An
+/// unknown or malformed id is a guess, charged to the source (429 past its budget); an
+/// ended session or a policy refusal is not.
+func denialRefusal(e: in CloudAgents.Auth.AuthError, actor: in String, path: in String): Web.ApiError {
+  if CloudAgents.SourceThrottle.isGuessFailure(e) and CloudAgents.SourceThrottle.onAuthFailure() > 0 {
+    CloudAgents.SecurityEvents.recordAuthThrottled(CloudAgents.Audit.MechWebSession, path)
+    return Web.tooManyRequests(CloudAgents.Auth.authErrorMessage(CloudAgents.Auth.Throttled))
+  }
+  val _ = CloudAgents.SecurityEvents.recordAuthFailure(
+    CloudAgents.Audit.MechWebSession, CloudAgents.SecurityEvents.reasonOfAuthError(e, true), actor, "", path
+  )
+  return Web.unauthorized(CloudAgents.Auth.authErrorMessage(e))
+}
+
 // ─── Sign-in ─────────────────────────────────────────────────────────────────
 /// What a successful exchange hands the route: the JSON body (no token) and the
 /// `Set-Cookie` value.
@@ -100,6 +160,10 @@ pub record SignInResult {
 /// GitHub exchange, identity check and whitelist are exactly `CloudAgents.OAuth`'s; the
 /// token it returns goes into the session row and no further.
 pub func exchange(req: in CloudAgents.OAuth.ExchangeRequest, facts: in RequestFacts): Result[SignInResult, Web.ApiError] {
+  match guardAuthPost(facts, true) {
+    case Some(e) -> return Err(error = e)
+    case None -> ()
+  }
   val grant = CloudAgents.OAuth.exchangeCode(req)?
   return startSession(grant.token, grant.login, grant.userId, facts)
 }
@@ -335,7 +399,7 @@ pub func currentSession(facts: in RequestFacts): Result[String, Web.ApiError] {
       return Ok(value = "{\"login\":" + str(login) + ",\"userId\":" + str(userId) + ",\"csrfToken\":" + str(CloudAgents.WebSession.csrfTokenOf(id)) + "}")
     }
     case WebNone -> return Err(error = Web.unauthorized("not signed in"))
-    case WebDenied(e, _) -> return Err(error = Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
+    case WebDenied(e, actor) -> return Err(error = denialRefusal(e, actor, facts.path))
     case WebCsrf(reason, _) -> return Err(error = Web.forbidden(reason))
     case WebUnavailable(m) -> return Err(error = Web.internalError(m))
   }
@@ -345,6 +409,10 @@ pub func currentSession(facts: in RequestFacts): Result[String, Web.ApiError] {
 /// cookie, or one that is not (or no longer) a live session, still answers OK and
 /// clears the cookie. A live session needs the CSRF header like any unsafe request.
 pub func logout(facts: in RequestFacts): Result[String, Web.ApiError] {
+  match guardAuthPost(facts, false) {
+    case Some(e) -> return Err(error = e)
+    case None -> ()
+  }
   match authenticate(facts) {
     case WebAllowed(userId, hash) -> {
       val publicId = match CloudAgents.PgStore.WebSessions.lookup(hash) {
@@ -366,6 +434,14 @@ pub func logout(facts: in RequestFacts): Result[String, Web.ApiError] {
     }
     case WebCsrf(reason, _) -> return Err(error = Web.forbidden(reason))
     case WebUnavailable(m) -> return Err(error = Web.internalError(m))
+    case WebDenied(e, actor) -> {
+      // An unknown or malformed id is a guess like any other; an ended session is
+      // simply already logged out.
+      if CloudAgents.SourceThrottle.isGuessFailure(e) {
+        return Err(error = denialRefusal(e, actor, facts.path))
+      }
+      return Ok(value = "{\"ok\":true}")
+    }
     case _ -> return Ok(value = "{\"ok\":true}")
   }
 }
@@ -457,4 +533,26 @@ pub func revokeUserHandler(req: in RevokeUserRequest): Result[String, Web.ApiErr
     CloudAgents.Audit.OutSuccess, CloudAgents.Audit.RsNone
   )
   return Ok(value = "{\"revoked\":" + toString(n) + "}")
+}
+
+// ─── Open streams ────────────────────────────────────────────────────────────
+/// Is an open stream's request still admitted? Called every few seconds while a run
+/// streams. A request that was not admitted by a browser session is not re-checked here.
+/// A web-session stream ends (false) when its session is revoked or past its absolute
+/// lifetime, when its user is no longer on the sign-in whitelist, when the session
+/// cannot be identified, or when its state cannot be read: it fails CLOSED.
+pub func streamStillAdmitted(isWebSession: in Bool, sessionHash: in String, userId: in String): Bool {
+  match CloudAgents.WebSession.streamCheckFor(isWebSession, sessionHash) {
+    case StreamNotSession -> return true
+    case StreamCannotTell -> return false
+    case StreamRecheck -> {
+      if not CloudAgents.PgStore.WebSessions.isLiveForStream(sessionHash) {
+        return false
+      }
+      match CloudAgents.OAuth.authorizeIdentity(CloudAgents.Auth.githubIdFromUserId(userId)) {
+        case Allowed(_) -> return true
+        case Denied(_) -> return false
+      }
+    }
+  }
 }

@@ -12,6 +12,8 @@ import CloudAgents.DockerPolicy
 import CloudAgents.NetworkPolicy
 import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.WebSessions
+import CloudAgents.WebSessionHandlers
+import CloudAgents.Audit
 import CloudAgents.Repository
 import CloudAgents.RunnerEnv
 import CloudAgents.SessionStore
@@ -1094,6 +1096,7 @@ pub func streamSessionMessage(
   // open: a session revoked (logout, the operator, GitHub rejecting its token) or past
   // its absolute lifetime ends the stream, and the run is terminated exactly as for a
   // client that went away, within `sessionCheckIntervalMs` of the change.
+  val streamIsWebSession = CloudAgents.Auth.currentMechanism() == CloudAgents.Audit.mechanismName(CloudAgents.Audit.MechWebSession)
   val streamSessionHash = CloudAgents.Auth.currentWebSessionHash()
   var sessionCheckMs = 0
   var sessionEnded = false
@@ -1374,11 +1377,11 @@ pub func streamSessionMessage(
       heartbeatMs = 0
       renewRunHeartbeat(sessionId, userId)
     }
-    if streamSessionHash.length > 0 {
+    if streamIsWebSession {
       sessionCheckMs = sessionCheckMs + ticked
       if sessionCheckMs >= sessionCheckIntervalMs {
         sessionCheckMs = 0
-        if not CloudAgents.PgStore.WebSessions.isLiveForStream(streamSessionHash) {
+        if not CloudAgents.WebSessionHandlers.streamStillAdmitted(streamIsWebSession, streamSessionHash, userId) {
           sessionEnded = true
           clientGone = true
         }
