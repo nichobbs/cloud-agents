@@ -75,10 +75,17 @@ Set your domain in `Caddyfile` (replace `agent.example.com`) before starting.
 | View logs | `docker compose logs -f api` |
 | Restart API | `docker compose restart api` |
 | Health check | `curl -f https://<domain>/api/health` |
+| Security audit lines | `docker compose logs api \| grep 'AUDIT security_event'` (also `GET /api/security-events`, `docs/security-events.md`) |
 | List runner containers | `docker ps --filter name=session-` |
 | Prune stale runners | `docker container prune -f` |
 | Disk usage | `docker system df` |
 | Reclaim space | `docker image prune -f && docker volume prune -f` (⚠ see below) |
+
+The security audit trail records the `X-Forwarded-For` header the proxy sends as an
+**unverified** source (`docs/security-events.md` §6). Caddy replaces an incoming
+`X-Forwarded-For` with the connecting address; when Caddy itself sits behind another
+proxy, declare that proxy in Caddy's `trusted_proxies` so the real client address reaches
+the API instead of the front proxy's.
 
 ⚠ **Never** prune `user-*-home` volumes — they hold user credentials. Only
 prune `session-*` workspace volumes for deleted sessions.

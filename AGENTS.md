@@ -216,6 +216,20 @@ operator token or it is ignored, never an OAuth identity or open mode. While it 
 accepted there unless `CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN=1`. Both Caddyfiles answer 404 for the prefix on
 the public listener; the poller holds no other credential. See `deploy/COOLIFY.md` "Credential and exposure".
 
+**Security events** (`docs/security-events.md`) are an append-only audit trail:
+`security_events` (migration `0007`) records successful and failed authentication
+for every mechanism, import-token, credential, secret, organisation and
+graph-ingest-token changes, and the reserved `freeze`/`unfreeze` actions, with a
+one-line `AUDIT security_event ...` stdout copy. The service role holds `INSERT`
+and `SELECT` only (the startup self-check enforces it), writes go through
+`CloudAgents.SecurityEvents` (best-effort, own unit, never changes a response;
+failure rows are capped at 600 a minute), and every string is sanitised
+(`CloudAgents.Audit.sanitize`). The source is the unverified `X-Forwarded-For`.
+Add an action by extending `CloudAgents.Audit.Action`, its name and `allActions`,
+and call a `record*` function after the real action; never record a value, a
+bearer or a body. Read it at `GET /api/security-events` (operator: all; org
+owner or admin: their org) and `/api/security-events/detections`.
+
 Source files use `.l` extension. Entry point is `func main(): Unit` in the appropriate package.
 
 ## Before writing any Lyric code
