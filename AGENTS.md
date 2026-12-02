@@ -227,7 +227,8 @@ set the flag explicitly.
 
 **Failed authentication is throttled per source** (`docs/auth-throttle.md`):
 `CloudAgents.Throttle` (pure) and `CloudAgents.SourceThrottle` (bounded table) charge
-each failure to the unverified `X-Forwarded-For` source, answer 429 with
+each credential-guessing failure (not a missing bearer or a policy refusal) to the
+unverified `X-Forwarded-For` source, atomically, answer 429 with
 `Retry-After` once a source passes `CLOUD_AGENTS_AUTH_FAIL_PER_SOURCE_PER_MINUTE`
 (default 10; exactly `0` disables), and record `auth_throttled`. An unidentifiable
 source has no bucket (only the global backstop applies); the table is bounded and

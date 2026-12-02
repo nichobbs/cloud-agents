@@ -300,8 +300,10 @@ pub func recordAuthSuccessWith(
 /// suppressed. Never the credential.
 pub func recordAuthThrottled(mechanism: in CloudAgents.Audit.Mechanism, target: in String): String {
   val key = CloudAgents.SourceThrottle.currentKey()
-  val first = throttleLatch.reserve("throttle:" + key, CloudAgents.KeyCache.nowMillis(), 60000.toLong(), 1024)
-  if first != 1 {
+  val first = throttleLatch.reserve(
+    "throttle:" + key, CloudAgents.KeyCache.nowMillis(), 60000.toLong(), CloudAgents.Audit.successDedupeMaxKeys()
+  )
+  if first == 0 {
     return ""
   }
   val ev = CloudAgents.Audit.newEvent(
@@ -315,6 +317,12 @@ pub func recordAuthThrottled(mechanism: in CloudAgents.Audit.Mechanism, target: 
     CloudAgents.Auth.currentSource(),
     CloudAgents.Auth.currentUserAgent()
   )
+  if first == 2 {
+    // The latch is full of live sources: refuse new ones rather than clear it, and
+    // still emit the line (the complete copy) without a row.
+    println(CloudAgents.Audit.eventLine(ev, "dedupe_full"))
+    return "dedupe_full"
+  }
   return recordEvent(ev)
 }
 

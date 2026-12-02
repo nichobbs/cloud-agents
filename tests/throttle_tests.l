@@ -5,6 +5,7 @@ package CloudAgents.ThrottleTests
 
 import Std.Core
 import Std.Testing
+import CloudAgents.Auth
 import CloudAgents.SourceThrottle
 import CloudAgents.Throttle
 
@@ -120,34 +121,150 @@ test "buckets round-trip through their text form and garbage decodes to nothing"
 }
 
 // ─── The bounded table ───────────────────────────────────────────────────────
-test "the table keeps one bucket per source and sources do not affect each other" {
+test "the atomic step counts failures up to the budget, then refuses with a wait and counts no more" {
   val t = CloudAgents.SourceThrottle.newBuckets()
   val t0 = 9000000.toLong()
-  assertEqualInt(t.charge("10.0.0.1", t0, 8), 1, "first failure of A")
-  assertEqualInt(t.charge("10.0.0.1", t0 + 10.toLong(), 8), 2, "second failure of A")
-  assertEqualInt(t.charge("10.0.0.2", t0 + 20.toLong(), 8), 1, "B starts at its own count")
-  assertEqualInt(t.bucketOf("10.0.0.1", t0 + 30.toLong()).count, 2, "A is unchanged by B")
-  assertEqualInt(t.bucketOf("10.0.0.3", t0 + 30.toLong()).count, 0, "an untracked source is fresh")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.1", t0, 3, 8), 0, "1st failure admitted")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.1", t0 + 10.toLong(), 3, 8), 0, "2nd admitted")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.1", t0 + 20.toLong(), 3, 8), 0, "3rd admitted (the budget)")
+  assertTrue(t.chargeOrRefuse("10.0.0.1", t0 + 30.toLong(), 3, 8) > 0, "4th is refused with a wait")
+  assertTrue(t.chargeOrRefuse("10.0.0.1", t0 + 40.toLong(), 3, 8) > 0, "and so is the 5th")
+  assertEqualInt(t.bucketOf("10.0.0.1", t0 + 50.toLong()).count, 3, "refusals are not charged")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.2", t0 + 60.toLong(), 3, 8), 0, "another source has its own budget")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.1", t0 + 61000.toLong(), 3, 8), 0, "a new window admits again")
+}
+
+test "a refund gives one charge back and never goes below zero" {
+  val t = CloudAgents.SourceThrottle.newBuckets()
+  val t0 = 9000000.toLong()
+  t.chargeOrRefuse("10.0.0.1", t0, 5, 8)
+  t.chargeOrRefuse("10.0.0.1", t0, 5, 8)
+  t.refund("10.0.0.1", t0 + 1.toLong())
+  assertEqualInt(t.bucketOf("10.0.0.1", t0 + 2.toLong()).count, 1, "one charge back")
+  t.refund("10.0.0.1", t0 + 3.toLong())
+  t.refund("10.0.0.1", t0 + 4.toLong())
+  assertEqualInt(t.bucketOf("10.0.0.1", t0 + 5.toLong()).count, 0, "floored at zero")
+  t.refund("10.9.9.9", t0)
+  assertEqualInt(t.bucketOf("10.9.9.9", t0 + 1.toLong()).count, 0, "refunding an untracked source is a no-op")
 }
 
 test "a full table refuses new sources instead of clearing existing buckets" {
   val t = CloudAgents.SourceThrottle.newBuckets()
   val t0 = 9000000.toLong()
-  assertEqualInt(t.charge("10.0.0.1", t0, 2), 1, "A tracked")
-  assertEqualInt(t.charge("10.0.0.2", t0, 2), 1, "B tracked")
-  assertEqualInt(t.charge("10.0.0.3", t0, 2), -1, "C refused: the table is full")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.1", t0, 9, 2), 0, "A tracked")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.2", t0, 9, 2), 0, "B tracked")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.3", t0, 9, 2), 0, "C is admitted but not tracked: the table is full")
   assertEqualInt(t.size(), 2, "the table did not grow")
-  assertEqualInt(t.charge("10.0.0.1", t0 + 5.toLong(), 2), 2, "A keeps counting")
-  assertEqualInt(t.bucketOf("10.0.0.2", t0 + 5.toLong()).count, 1, "B was not reset by the refused C")
+  assertEqualInt(t.bucketOf("10.0.0.3", t0 + 1.toLong()).count, 0, "C left no bucket")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.1", t0 + 5.toLong(), 9, 2), 0, "A keeps counting")
+  assertEqualInt(t.bucketOf("10.0.0.1", t0 + 6.toLong()).count, 2, "A counted twice")
+  assertEqualInt(t.bucketOf("10.0.0.2", t0 + 6.toLong()).count, 1, "B was not reset by the refused C")
 }
 
-test "buckets survive a generation change and expire with their window" {
+test "a bucket survives a generation change, read through bucketOf and carried forward by charging" {
   val t = CloudAgents.SourceThrottle.newBuckets()
   val t0 = 9000000.toLong()
-  assertEqualInt(t.charge("10.0.0.1", t0, 8), 1, "charged in the first window")
-  // Still inside the window: nothing rotated, nothing lost.
-  assertEqualInt(t.bucketOf("10.0.0.1", t0 + 59000.toLong()).count, 1, "kept inside the window")
-  // After the window the old bucket no longer counts, and a new failure starts a new one.
-  assertEqualInt(t.bucketOf("10.0.0.1", t0 + 61000.toLong()).count, 0, "expired after the window")
-  assertEqualInt(t.charge("10.0.0.1", t0 + 61000.toLong(), 8), 1, "a new window starts at 1")
+  // Generation 1 starts at t0 with X; Y's bucket starts late in it, at t0 + 50s.
+  assertEqualInt(t.chargeOrRefuse("10.0.0.1", t0, 9, 8), 0, "X starts generation 1")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.2", t0 + 50000.toLong(), 9, 8), 0, "Y charged late in generation 1")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.2", t0 + 51000.toLong(), 9, 8), 0, "Y charged again")
+  // At t0 + 65s the generation has rotated, but Y's window (t0+50s .. t0+110s) is still open:
+  // Y is found in the PREVIOUS generation with its count.
+  assertEqualInt(t.bucketOf("10.0.0.2", t0 + 65000.toLong()).count, 2, "Y survives the rotation (bucketOf)")
+  // Charging carries it forward into the new generation.
+  assertEqualInt(t.chargeOrRefuse("10.0.0.2", t0 + 66000.toLong(), 9, 8), 0, "Y charged in generation 2")
+  assertEqualInt(t.bucketOf("10.0.0.2", t0 + 67000.toLong()).count, 3, "the count continued: 2 + 1")
+  // X's window ended at t0 + 60s: it is gone after the rotation.
+  assertEqualInt(t.bucketOf("10.0.0.1", t0 + 65000.toLong()).count, 0, "X's expired bucket does not count")
+}
+
+test "a heavy source found only in the previous generation keeps being charged even when the current one is full" {
+  val t = CloudAgents.SourceThrottle.newBuckets()
+  val t0 = 9000000.toLong()
+  assertEqualInt(t.chargeOrRefuse("10.0.0.5", t0, 3, 2), 0, "a starter opens generation 1 at t0")
+  // H's bucket starts at t0 + 50s and holds 2 failures.
+  assertEqualInt(t.chargeOrRefuse("10.0.0.9", t0 + 50000.toLong(), 3, 2), 0, "H 1")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.9", t0 + 51000.toLong(), 3, 2), 0, "H 2")
+  // Generation 2 (from t0 + 60s) is filled with two other sources: it is full.
+  assertEqualInt(t.chargeOrRefuse("10.0.0.1", t0 + 61000.toLong(), 3, 2), 0, "X tracked")
+  assertEqualInt(t.chargeOrRefuse("10.0.0.2", t0 + 61000.toLong(), 3, 2), 0, "Y tracked")
+  assertEqualInt(t.size(), 2, "generation 2 is full")
+  // H is only in generation 1; its window is open until t0 + 110s. It is still charged ...
+  assertEqualInt(t.chargeOrRefuse("10.0.0.9", t0 + 62000.toLong(), 3, 2), 0, "H 3 is admitted and counted")
+  // ... so its budget of 3 is spent and the next failure is refused.
+  assertTrue(t.chargeOrRefuse("10.0.0.9", t0 + 63000.toLong(), 3, 2) > 0, "H 4 is refused: it was not forgotten when the table filled")
+}
+
+test "the table is safe under concurrent charging: at most the budget is admitted" {
+  val t = CloudAgents.SourceThrottle.newBuckets()
+  val tally = newTally()
+  val now = 9000000.toLong()
+  var tasks: slice[RunTask] = []
+  var i = 0
+  while i < 16 {
+    tasks = tasks.append(taskRun({ -> hammer(t, tally, now) }))
+    i = i + 1
+  }
+  for task in tasks {
+    assertTrue(taskWaitMs(task, 30000), "a worker finished")
+  }
+  assertEqualInt(tally.admittedCount(), 10, "exactly the budget was admitted across 16 threads x 20 attempts")
+  assertEqualInt(tally.refusedCount(), 310, "the rest were refused")
+}
+
+test "only credential guessing is charged to a source" {
+  assertTrue(CloudAgents.SourceThrottle.isGuessFailure(CloudAgents.Auth.InvalidToken), "a bad credential is a guess")
+  assertTrue(CloudAgents.SourceThrottle.isGuessFailure(CloudAgents.Auth.Throttled), "an already throttled source stays on the throttled path")
+  assertFalse(CloudAgents.SourceThrottle.isGuessFailure(CloudAgents.Auth.MissingToken), "no bearer is not a guess")
+  assertFalse(CloudAgents.SourceThrottle.isGuessFailure(CloudAgents.Auth.NotWhitelisted), "a valid identity refused by policy is not a guess")
+  assertFalse(CloudAgents.SourceThrottle.isGuessFailure(CloudAgents.Auth.AuthNotConfigured), "an unconfigured deployment is not a guess")
+}
+
+test "the startup banner states the throttle's configuration" {
+  assertTrue(CloudAgents.SourceThrottle.bannerFor(10, 1).contains("10 guessed credentials per source per minute"), "enabled")
+  assertTrue(CloudAgents.SourceThrottle.bannerFor(10, 1).contains("entry 1 from the right"), "names the hop")
+  assertTrue(CloudAgents.SourceThrottle.bannerFor(0, 1).contains("disabled"), "disabled")
+  assertTrue(CloudAgents.SourceThrottle.bannerFor(10, 0).contains("ignored"), "header ignored")
+}
+
+// ─── Concurrency helpers ─────────────────────────────────────────────────────
+extern type RunTask = "System.Threading.Tasks.Task"
+
+@externStatic
+@externTarget("System.Threading.Tasks.Task.Run")
+func taskRun(work: in () -> Unit): RunTask = ()
+
+@externInstance
+@externTarget("System.Threading.Tasks.Task.Wait")
+func taskWaitMs(t: in RunTask, timeoutMs: in Int): Bool = false
+
+protected type Tally {
+  var admitted: Int = 0
+  var refused: Int = 0
+  entry add(wait: in Int): Unit {
+    if wait > 0 {
+      refused = refused + 1
+    } else {
+      admitted = admitted + 1
+    }
+  }
+  entry admittedCount(): Int {
+    return admitted
+  }
+  entry refusedCount(): Int {
+    return refused
+  }
+}
+
+func newTally(): Tally {
+  return Tally()
+}
+
+func hammer(t: in CloudAgents.SourceThrottle.Buckets, tally: in Tally, now: in Long): Unit {
+  var i = 0
+  while i < 20 {
+    tally.add(t.chargeOrRefuse("10.0.0.1", now, 10, 8))
+    i = i + 1
+  }
+  return ()
 }

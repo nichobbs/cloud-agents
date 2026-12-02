@@ -862,3 +862,96 @@ test "the throttle settings are strict: garbage keeps the default limit, only 0 
   }
   clearAuthEnv()
 }
+
+// ─── Only credential guessing is charged; Retry-After ────────────────────────
+func cachedFor(userId: in String): String {
+  val token = "ghp_CACHED_FIXTURE_" + uid()
+  match CloudAgents.Repository.cacheGitHubToken(CloudAgents.Crypto.sha256Base64(token), userId, "fixture") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  return token
+}
+
+test "a non-whitelisted but valid user polling never gets throttled and does not affect a whitelisted user on the same address" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "fixture-client-id")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "fixture-client-secret")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_WHITELIST", "92468013")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_AUTH_FAIL_PER_SOURCE_PER_MINUTE", "3")
+  val src = "2001:db8:1::" + hex4()
+  val stranger = cachedFor("gh-55500001")
+  val member = cachedFor("gh-92468013")
+  var i = 0
+  while i < 30 {
+    assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + stranger, "", src, "ua")), 401, "poll " + toString(i) + " is a plain 401, never a 429")
+    i = i + 1
+  }
+  assertTrue(admitted(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + member, "", src, "ua")), "the whitelisted user on the same address is admitted")
+  // The polling charged nothing: the full budget of real guesses is still available.
+  var j = 0
+  while j < 3 {
+    assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + deniedBearer(), "", src, "ua")), 401, "guess " + toString(j + 1) + " is a 401")
+    j = j + 1
+  }
+  assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + deniedBearer(), "", src, "ua")), 429, "only then is the guesser throttled")
+  assertTrue(admitted(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer " + member, "", src, "ua")), "and the whitelisted user still works")
+  // The refusals are still in the trail as failures (reason not_allowed).
+  assertTrue(countOf(rowsBySource(src), "auth_failure|failure|not_allowed|github_oauth") >= 1, "policy refusals are recorded: " + rowsBySource(src))
+  clearAuthEnv()
+}
+
+test "a flood of requests with no bearer does not throttle its source" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", "OP-MISSING-FIXTURE-" + uid())
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_AUTH_FAIL_PER_SOURCE_PER_MINUTE", "3")
+  val src = "2001:db8:2::" + hex4()
+  var i = 0
+  while i < 30 {
+    assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "", "", src, "ua")), 401, "missing bearer " + toString(i))
+    i = i + 1
+  }
+  var j = 0
+  while j < 3 {
+    assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer nope", "", src, "ua")), 401, "guess " + toString(j + 1) + " still has its whole budget")
+    j = j + 1
+  }
+  assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer nope", "", src, "ua")), 429, "the guesses are what throttle")
+  clearAuthEnv()
+}
+
+test "a 429 carries Retry-After equal to the stamped seconds, and the next 401 on the same thread carries none" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", "OP-RETRY-FIXTURE-" + uid())
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_AUTH_FAIL_PER_SOURCE_PER_MINUTE", "1")
+  val src = "2001:db8:3::" + hex4()
+  assertEqualInt(refusedWith(CloudAgents.admitRequest("GET", "/api/orgs", "Bearer nope", "", src, "ua")), 401, "the one allowed guess")
+  val throttled = CloudAgents.admitRequest("GET", "/api/orgs", "Bearer nope", "", src, "ua")
+  assertEqualInt(refusedWith(throttled), 429, "throttled")
+  val stamped = CloudAgents.Auth.currentRetryAfterText()
+  assertTrue(stamped.length.toInt() > 0, "seconds were stamped")
+  match throttled {
+    case Some(e) -> {
+      val resp = CloudAgents.refusalResponse(e)
+      assertEqualInt(resp.status, 429, "429 response")
+      assertEqual(CloudAgents.retryAfterValue(e.status, stamped), stamped, "the header value is the stamped seconds")
+    }
+    case None -> assertTrue(false, "must be refused")
+  }
+  // A different, unthrottled request on the same thread: a plain 401 with no Retry-After.
+  val src2 = "2001:db8:4::" + hex4()
+  val plain = CloudAgents.admitRequest("GET", "/api/orgs", "Bearer nope", "", src2, "ua")
+  assertEqualInt(refusedWith(plain), 401, "a different source's first guess is a 401")
+  assertEqual(CloudAgents.Auth.currentRetryAfterText(), "", "the stamp was reset for the new request")
+  match plain {
+    case Some(e) -> assertEqual(CloudAgents.retryAfterValue(e.status, CloudAgents.Auth.currentRetryAfterText()), "", "a 401 has no Retry-After")
+    case None -> assertTrue(false, "must be refused")
+  }
+  clearAuthEnv()
+}

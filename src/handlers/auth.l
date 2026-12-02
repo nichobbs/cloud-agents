@@ -313,6 +313,17 @@ pub func setRequestMeta(source: in String, userAgent: in String): Unit {
   threadSetData(getNamedDataSlot("cloud-agents-request-user-agent"), userAgent)
   threadSetData(getNamedDataSlot("cloud-agents-request-mechanism"), "")
   threadSetData(getNamedDataSlot("cloud-agents-retry-after"), "")
+  threadSetData(getNamedDataSlot("cloud-agents-throttle-charged"), "")
+}
+
+/// Mark that the current request's source was already charged a failed attempt
+/// (before an outbound validation), so the failure path must not charge it again.
+pub func setThrottleCharged(charged: in Bool): Unit {
+  threadSetData(getNamedDataSlot("cloud-agents-throttle-charged"), if charged { "1" } else { "" })
+}
+
+pub func currentThrottleCharged(): Bool {
+  return slotText("cloud-agents-throttle-charged") == "1"
 }
 
 /// Stamp how many seconds a throttled (429) answer should say to wait.

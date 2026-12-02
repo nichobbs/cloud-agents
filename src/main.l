@@ -103,16 +103,32 @@ impl Web.Middleware for AuthMiddleware {
 /// `Retry-After` (seconds, stamped on the request thread by the throttle).
 pub func refusalResponse(e: in Web.ApiError): Web.Response {
   val resp = Web.errorResponse(e)
-  if e.status == 429 {
-    val wait = CloudAgents.Auth.currentRetryAfterText()
-    return Web.withResponseHeader(resp, "Retry-After", if wait.length > 0 { wait } else { "60" })
+  val wait = retryAfterValue(e.status, CloudAgents.Auth.currentRetryAfterText())
+  if wait.length > 0 {
+    return Web.withResponseHeader(resp, "Retry-After", wait)
   }
   return resp
 }
 
-/// The refusal for a failed authentication from `mechanism`: counted against the
-/// request's source and answered 401 with `unauthorizedMessage`, or, once that
-/// source has used its failed-attempt budget, answered 429 (and recorded once per
+/// The `Retry-After` value for a refusal with `status` when the throttle stamped
+/// `stamped` seconds on the request thread: the stamp for a 429 (60 if somehow
+/// missing), nothing for any other status.
+pub func retryAfterValue(status: in Int, stamped: in String): String {
+  if status != 429 {
+    return ""
+  }
+  if stamped.length > 0 {
+    return stamped
+  }
+  return "60"
+}
+
+/// The refusal for a failed authentication from `mechanism`. Only credential GUESSING
+/// (`guess`: a bad, unknown or revoked credential, see `SourceThrottle.isGuessFailure`)
+/// is counted against the request's source and answered 429 once that source has used
+/// its failed-attempt budget; a missing bearer, a policy refusal of a valid identity
+/// or an unconfigured deployment is only recorded and answered 401. Otherwise 401
+/// with `unauthorizedMessage`; the 429 (and recorded once per
 /// minute as `auth_throttled`). The failure event itself is recorded only on the 401 path,
 /// so a hammering source writes one row a minute, not one per request.
 func failedAuthRefusal(
@@ -120,9 +136,10 @@ func failedAuthRefusal(
   reason: in CloudAgents.Audit.Reason,
   actor: in String,
   path: in String,
-  unauthorizedMessage: in String
+  unauthorizedMessage: in String,
+  guess: in Bool
 ): Option[Web.ApiError] {
-  if CloudAgents.SourceThrottle.onAuthFailure() > 0 {
+  if guess and CloudAgents.SourceThrottle.onAuthFailure() > 0 {
     CloudAgents.SecurityEvents.recordAuthThrottled(mechanism, path)
     return Some(value = Web.tooManyRequests(CloudAgents.Auth.authErrorMessage(CloudAgents.Auth.Throttled)))
   }
@@ -198,7 +215,8 @@ pub func admitRequest(
           CloudAgents.SecurityEvents.reasonOfAuthError(e, authHeader.length > 0),
           "",
           path,
-          CloudAgents.Auth.authErrorMessage(e)
+          CloudAgents.Auth.authErrorMessage(e),
+          CloudAgents.SourceThrottle.isGuessFailure(e)
         )
       }
     }
@@ -225,7 +243,7 @@ pub func admitRequest(
       }
       case Ok(None) -> {
         return failedAuthRefusal(
-          CloudAgents.Audit.MechImportToken, CloudAgents.Audit.RsInvalid, "", path, "unknown or revoked import token"
+          CloudAgents.Audit.MechImportToken, CloudAgents.Audit.RsInvalid, "", path, "unknown or revoked import token", true
         )
       }
       case Err(e) -> {
@@ -294,7 +312,8 @@ pub func admitRequest(
         CloudAgents.SecurityEvents.reasonOfAuthError(e, authHeader.length > 0),
         "",
         path,
-        CloudAgents.Auth.authErrorMessage(e)
+        CloudAgents.Auth.authErrorMessage(e),
+        CloudAgents.SourceThrottle.isGuessFailure(e)
       )
     }
   }
@@ -2514,6 +2533,8 @@ pub func main(): Unit {
   if signupLine.length > 0 {
     println(signupLine)
   }
+
+  println(CloudAgents.SourceThrottle.banner())
 
   // Maintenance routes: say whether the scoped credential is usable.
   val maintTokenEnv = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN")
