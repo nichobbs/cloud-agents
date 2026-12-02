@@ -83,15 +83,38 @@ __Host-cloud_agents_session=<id>; Path=/; Max-Age=<remaining>; HttpOnly; Secure;
   development), default `auto`. Without Secure the name is `cloud_agents_session` (the
   `__Host-` prefix is not allowed without it). The server reads **only the name its
   own Secure decision calls for**, so a planted lookalike cookie is ignored.
+- **Production behind TLS should set `CLOUD_AGENTS_COOKIE_SECURE=1`.** `auto` trusts
+  `X-Forwarded-Proto`, which is right only while every request really arrives through
+  the proxy that sets it; forcing Secure makes the `__Host-` cookie independent of that
+  header. The shipped compose files set it (the shipped Caddyfiles terminate TLS); a
+  plain-HTTP development setup leaves it out or sets `0`. The startup log states the
+  effective cookie mode next to the bearer-acceptance line.
 - **SameSite=Strict, not Lax.** The OAuth round trip is GitHub redirecting the
   browser to the SPA's `/auth/callback`; that page then calls the exchange with a
   same-origin `fetch`, and the cookie is set by *that response*. No cookie has to
   travel on the cross-site navigation, so Strict costs nothing. A user following an
   external link into the app lands on the static shell (no cookie needed) and its
-  API calls are same-site `fetch`es that carry the cookie.
+  API calls are same-site `fetch`es that carry the cookie. **Strict governs when a
+  cookie is *sent*, not whether a response may *set* one:** a cross-site page that makes
+  the browser POST to this site (a form submission is enough) can have the response's
+  `Set-Cookie` accepted. That is why the cookie-setting routes carry their own
+  cross-site rule below ("Login CSRF").
 - **Max-Age** is the remaining absolute lifetime, so the browser drops it with the
   session. The API is same-origin with the SPA (Caddy serves both); a separate API
   origin is not supported (the server has no CORS, as it did not before).
+
+### Session count and fixation
+
+- **At most 20 live sessions per user** (`maxLiveSessionsPerUser`). Creating one beyond
+  that revokes the user's oldest (reason `session_cap`), so a stolen-then-forgotten
+  sign-in cannot pile up indefinitely and the sessions list stays reviewable. Signing in
+  revokes **nothing else**.
+- **No id rotation is needed.** The id is minted by the server at sign-in from fresh
+  randomness and is never accepted from the client, and there is no pre-login session
+  whose id could be fixated. The one way to *plant* a session in a victim's browser is
+  the login-CSRF path above, which is closed by the origin and content-type rules.
+- A **per-session JSON response** (and every JSON response the API builds with
+  `jsonResp`) carries `X-Content-Type-Options: nosniff`.
 
 ### CSRF
 
@@ -108,12 +131,58 @@ by cookie must prove it came from the app:
    and **`Origin`** (else the `Referer`'s origin) must equal this deployment's origin
    (`<scheme from X-Forwarded-Proto>://<Host>`, plus any in
    `CLOUD_AGENTS_ALLOWED_ORIGINS`); `Origin: null` is refused;
-3. `SameSite=Strict` as the first line of defence.
+3. `SameSite=Strict` so the cookie is not even sent on a cross-site request.
 
-Safe methods (`GET`, `HEAD`, `OPTIONS`) need none of this, because **no GET route
-changes state**. That is a rule of the codebase, not something a test proves:
-`AGENTS.md` states it and every new GET route is reviewed against it (the routes that
-mint or end a session are POSTs, and the only GETs under `/api/auth/` read state).
+Safe methods (`GET`, `HEAD`, `OPTIONS`) need none of this. **The rule for the codebase
+is: do not add a state-changing GET route**, and do not rely on a cookie-authenticated
+GET being safe to call from anywhere. That is a convention, not something a test
+proves (`AGENTS.md` states it and every new GET route is reviewed against it). Some
+existing GETs have side effects short of changing user data, and their exposure is
+same-site only (with `SameSite=Strict` a cross-site page cannot make the browser send
+the cookie with them at all):
+`GET /api/sessions/{id}/workspace/{diff,files,file}` start a short-lived read-only
+inspection container; `GET /api/models/{harness}` writes a model-listing cache row;
+`GET /api/github/*` makes an outbound read with the user's vault token;
+`GET /api/sessions/{id}/output` and `.../events` read a run's log (and may touch the
+container); the `callbacks/*` GETs authenticate with the container's own bearer, not the
+cookie. None of them create, delete or change a user's sessions, credentials, runs or
+settings. If one of them is ever made to do more, it becomes a POST.
+
+### Login CSRF and the cookie-setting routes
+
+`POST /api/auth/github/exchange` and `POST /api/auth/session/logout` set or clear the
+cookie, run before any session exists (so there is no CSRF token to demand), and live
+under the middleware-exempt `/api/auth/` prefix. A hostile page could otherwise use
+them: **login CSRF** (the page auto-submits a form to the exchange carrying the
+*attacker's* own OAuth code; the victim's browser is silently signed in as the
+attacker and the victim's later work, such as sessions and pasted secrets, lands in the
+attacker's account) and **logout CSRF** (clearing the victim's cookie). `SameSite=Strict` does not
+stop either, because it does not govern setting a cookie from a response, and a plain
+`<form enctype="text/plain">` can carry a JSON-looking body (`{"code":"...","x":"="}`)
+cross-site with no preflight. Both routes therefore enforce, before the body is parsed
+or any cookie is touched:
+
+- the **origin rule** (`CloudAgents.WebSession.originDecision`): a browser-supplied
+  `Sec-Fetch-Site` must be `same-origin` or `none`, and `Origin` (else `Referer`) must
+  be this deployment's origin or an allowed one. A client that volunteers none of them
+  (a script) is not refused on that account;
+- on the exchange, **`Content-Type: application/json`**: the only content types a
+  cross-site HTML form can send are `text/plain`, `application/x-www-form-urlencoded`
+  and `multipart/form-data`, and a cross-site `fetch` with `application/json` needs a
+  CORS preflight the server never grants;
+- logout additionally needs the CSRF token whenever it carries a live session, and
+  sends the clearing `Set-Cookie` only when the origin rule passed.
+
+A refusal is a 403, is recorded as a failed authentication of mechanism `web_session`
+(`not_allowed`), and is not charged to the source's throttle (no credential was guessed).
+
+The SPA's **OAuth `state` check** (`AuthCallback`) is a separate defence of the
+*callback page*: a link `/auth/callback?code=<attacker's>&state=<anything>` is
+refused because the page compares `state` with the value it stored in the victim's own
+`sessionStorage` when *that* browser started the login, which a cross-site attacker
+cannot read or set. It does not protect the exchange endpoint (a forged POST skips the
+page entirely), which is what the rules above are for.
+
 Requests that carry an `Authorization` bearer (the operator token, import tokens,
 maintenance, callback tokens, GitHub bearers, CLI and API clients) are not ambient and
 are exempt from CSRF; they never involve the cookie. If a request carries both, the
@@ -158,7 +227,15 @@ Every 10 minutes of use, the stored token is presented to `GET /user`:
 
 Because the session never exposes the token, the PWA no longer calls
 `/api/auth/github/refresh`; the server refreshes expiring tokens itself. The endpoint
-stays for bearer clients.
+stays for bearer clients, under these rules: it is the **only** endpoint that returns a
+GitHub token, it returns it only to a caller authenticated as that user by a GitHub
+bearer that is **currently valid** (a fresh validation-cache hit, or a live
+GitHub check), it is closed by `CLOUD_AGENTS_ACCEPT_GITHUB_BEARER=0` (as is
+`/api/auth/github/logout`), its response is `Cache-Control: no-store`, and a token that
+is no longer validated (expired, revoked at GitHub, replaced) is **not** exchanged for
+the current one: the historical-cache path that once allowed that was removed, since
+nothing in the app uses it and it handed the current token to any holder of an old one.
+A browser session never receives the token from any route.
 
 ### Logout, listing, revocation, the kill switch
 
@@ -232,6 +309,11 @@ nothing here may add one. Concretely:
   past its absolute lifetime; the idle clock is ignored because the stream is the
   activity). A revoked or expired session ends the stream exactly as a client that went
   away does: the run's container is terminated and the handler returns "session ended".
+  The same check also re-applies the sign-in whitelist (a user removed from it ends
+  their open streams, as a new request would be refused), and **fails closed**: a
+  stream that was admitted by a session but whose session cannot be identified, or whose
+  state cannot be read, ends. Streams not admitted by a session (operator token, bearer)
+  are not re-checked here.
   Revoking a session therefore also stops the run its page was watching; the kill switch
   is the control for stopping runs without ending sessions. An unreadable session state
   ends the stream too (fail closed);
@@ -323,7 +405,7 @@ not `__Host-`).
 
 Pure core (`CloudAgents.WebSession`): id generation shape, the hash, expiry/idle/
 revalidation arithmetic, the CSRF/Origin decision, cookie building and parsing.
-Live Postgres (`tests/web_session_tests.l`, 24 tests): hash-only storage, the token encrypted at rest, create/lookup/expire/
+Live Postgres (`tests/web_session_tests.l`, 32 tests): hash-only storage, the token encrypted at rest, create/lookup/expire/
 idle/revoke, revocation by user, the whole auth path through `admitRequest` (cookie
 admits, unknown/expired/revoked refuse, only unknown charges the throttle, CSRF
 required on POST and not on GET, bearer paths unchanged, the org header still checked,
