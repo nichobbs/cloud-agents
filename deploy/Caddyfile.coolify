@@ -18,6 +18,20 @@
 
 {
 	auto_https off
+
+	# Coolify's own proxy is the only peer that reaches this container, so without
+	# this every client would arrive from the front proxy's address and the API's
+	# per-source throttle (docs/auth-throttle.md) would put all of them in ONE
+	# bucket. Trust the private ranges the front proxy lives in, and (strict) take
+	# the client from the RIGHT of X-Forwarded-For, skipping trusted hops, so a
+	# value a client prepends cannot become its address. The /api/* block below
+	# then hands the API exactly that one address. Adjust trusted_proxies if the
+	# front proxy is not on a private address.
+	servers {
+		trusted_proxies static private_ranges
+		trusted_proxies_strict
+		client_ip_headers X-Forwarded-For
+	}
 }
 
 :80 {
@@ -43,6 +57,10 @@
 	# connection open long enough to stream the full response.
 	handle /api/* {
 		reverse_proxy api:8080 {
+			# The API reads the client address from X-Forwarded-For (its
+			# per-source throttle and the security events trail): replace
+			# whatever arrived with the address Caddy resolved above.
+			header_up X-Forwarded-For {client_ip}
 			flush_interval -1
 			transport http {
 				read_timeout 15m
