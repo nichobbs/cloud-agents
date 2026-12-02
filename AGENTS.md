@@ -216,6 +216,26 @@ operator token or it is ignored, never an OAuth identity or open mode. While it 
 accepted there unless `CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN=1`. Both Caddyfiles answer 404 for the prefix on
 the public listener; the poller holds no other credential. See `deploy/COOLIFY.md` "Credential and exposure".
 
+**GitHub sign-in is closed by default.** An empty `CLOUD_AGENTS_WHITELIST` admits
+no GitHub user (the operator token and all org-membership paths are unchanged);
+`CLOUD_AGENTS_OPEN_SIGNUP=1` (exactly `1`, parsed by `CloudAgents.Auth.isOpenSignupValue`)
+opts in to letting any authenticated GitHub user in, and never widens a non-empty
+list. A deployment that relied on the old "empty list is open" behaviour must now
+set the flag. The startup log states the mode (`CloudAgents.OAuth.signupBanner`);
+see `docs/credentials.md`. Test fixtures that sign in an arbitrary GitHub identity
+set the flag explicitly.
+
+**Failed authentication is throttled per source** (`docs/auth-throttle.md`):
+`CloudAgents.Throttle` (pure) and `CloudAgents.SourceThrottle` (bounded table) charge
+each credential-guessing failure (not a missing bearer or a policy refusal) to the
+unverified `X-Forwarded-For` source, atomically, answer 429 with
+`Retry-After` once a source passes `CLOUD_AGENTS_AUTH_FAIL_PER_SOURCE_PER_MINUTE`
+(default 10; exactly `0` disables), and record `auth_throttled`. An unidentifiable
+source has no bucket (only the global backstop applies); the table is bounded and
+never cleared early. `CLOUD_AGENTS_TRUSTED_PROXY_HOPS` (default 1) says which
+`X-Forwarded-For` entry from the right is the client. Stock Caddy has no
+`rate_limit`, so the limit lives in the app.
+
 **Security events** (`docs/security-events.md`) are an append-only audit trail:
 `security_events` (migration `0007`) records successful and failed authentication
 for every mechanism, import-token, credential, secret, organisation and

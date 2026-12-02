@@ -96,6 +96,27 @@ pub func rememberIn(table: in Hashtable, key: in String, expiresAtMs: in Long, m
   htSet(table, key, stamp(expiresAtMs))
 }
 
+/// Whether `key` is in `table`, expiry ignored (for tables whose values are not
+/// expiry stamps: see `putTextIn`).
+pub func hasIn(table: in Hashtable, key: in String): Bool {
+  return htContains(table, key)
+}
+
+/// The text stored under `key`, "" when absent.
+pub func textIn(table: in Hashtable, key: in String): String {
+  if not htContains(table, key) {
+    return ""
+  }
+  return htGet(table, key)
+}
+
+/// Store `text` under `key` with no expiry, for callers that manage lifetimes
+/// themselves (the per-source throttle). Does not bound the table: the caller checks
+/// `countIn` first.
+pub func putTextIn(table: in Hashtable, key: in String, text: in String): Unit {
+  htSet(table, key, text)
+}
+
 pub func forgetIn(table: in Hashtable, key: in String): Unit {
   htRemove(table, key)
 }

@@ -30,7 +30,13 @@ compose file for what differs and why.
      on `/api/maintenance/*` (see "Maintenance poller" below).
    - `MAINTENANCE_*_SECONDS` (optional — poller intervals, see
      "Maintenance poller" below)
-   - `CLOUD_AGENTS_WHITELIST` (optional)
+   - `CLOUD_AGENTS_WHITELIST` (comma-separated GitHub numeric user ids allowed
+     to sign in) and `CLOUD_AGENTS_OPEN_SIGNUP` (optional). **An empty
+     whitelist admits no GitHub user** (the operator token still works); set
+     `CLOUD_AGENTS_OPEN_SIGNUP=1` (exactly `1`) to let any authenticated
+     GitHub user in. A deployment that previously ran with an empty whitelist
+     and relied on that being open must now set the flag. The API logs the
+     active mode at startup.
    - `CLOUD_AGENTS_GITHUB_CLIENT_ID`, `CLOUD_AGENTS_GITHUB_CLIENT_SECRET`
      (optional — from a GitHub OAuth App with its callback URL set to
      `https://<your-domain>/auth/callback`; leave both empty to run with no
@@ -41,8 +47,8 @@ compose file for what differs and why.
      `config` block, D046) — these take priority over the `CLOUD_AGENTS_*`
      names above when set. If you use the `LYRIC_CONFIG_*` names for client
      id/secret, also set the whitelist one (or keep `CLOUD_AGENTS_WHITELIST`
-     set): an empty whitelist on either path means open access to any
-     authenticated GitHub user, not "no one".
+     set): an empty whitelist on either path admits no one unless
+     `CLOUD_AGENTS_OPEN_SIGNUP=1`.
    - `CLOUD_AGENTS_RESTRICTED_NETWORK`, `CLOUD_AGENTS_EGRESS_PROXY` (optional,
      only needed for the `restricted` network policy)
    - `CLOUD_AGENTS_RUNNER_DNS` (optional; see `.env.example` — the default

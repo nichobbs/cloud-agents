@@ -128,6 +128,8 @@ func clearOAuthEnv(): Unit {
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_ALLOW_UNAUTHENTICATED", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_WHITELIST", "")
 }
 
 func outcomeLabel(o: in AuthOutcome): String {
@@ -431,6 +433,8 @@ test "cached bearer authenticates without a network round trip" {
   if not live() {
     return
   }
+  // This fixture signs in an arbitrary GitHub user, which needs the explicit opt-in.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
   val me = freshOAuthUser("oauth-cache")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "cid")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "sec")
@@ -521,6 +525,8 @@ test "a validated OAuth bearer satisfies secret routes without a static token (#
   if not live() {
     return
   }
+  // This fixture signs in an arbitrary GitHub user, which needs the explicit opt-in.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
   val me = freshOAuthUser("oauth-secret-route")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "cid")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "sec")
@@ -543,10 +549,122 @@ test "a validated OAuth bearer satisfies secret routes without a static token (#
   clearOAuthEnv()
 }
 
+// (These run before the flood-backstop test: its negative rows would trip the global backstop for a minute.)
+// ── Every admission site applies the open-sign-up decision ───────────────────
+@externStatic
+@externTarget("System.Threading.Thread.Sleep")
+func sleepMs(ms: in Int): Unit = ()
+
+/// The global flood backstop counts rejected bearers cached in the last minute, so a
+/// suite re-run within a minute of the flood test would see it tripped. Wait it out.
+func waitForBackstopToDrain(): Unit {
+  var tries = 0
+  while tries < 80 {
+    val n = match CloudAgents.Repository.activeNegativeGitHubTokens() { case Ok(v) -> v; case Err(_) -> 0 }
+    if n < 25 {
+      return
+    }
+    sleepMs(1000)
+    tries = tries + 1
+  }
+  return ()
+}
+
+record FakeIdentity {
+  githubId: String
+}
+
+impl IdentityFetcher for FakeIdentity {
+  func fetch(token: in String): Result[GitHubIdentity, String] {
+    return Ok(value = GitHubIdentity(githubId = githubId, login = "fake-login"))
+  }
+}
+
+func signupEnv(whitelist: in String, open: in String): Unit {
+  clearOAuthEnv()
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "cid")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "sec")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_WHITELIST", whitelist)
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", open)
+}
+
+test "authorizeIdentity is the one admission decision: whitelist, explicit opt-in, nothing else" {
+  signupEnv("", "")
+  assertEqual(outcomeLabel(authorizeIdentity("77001")), "deny:user is not on the access whitelist", "closed")
+  signupEnv("", "1")
+  assertEqual(outcomeLabel(authorizeIdentity("77001")), "allow:gh-77001", "open")
+  signupEnv("5", "1")
+  assertEqual(outcomeLabel(authorizeIdentity("77001")), "deny:user is not on the access whitelist", "a list is not widened")
+  signupEnv("77001", "")
+  assertEqual(outcomeLabel(authorizeIdentity("77001")), "allow:gh-77001", "listed")
+  clearOAuthEnv()
+}
+
+test "the freshly-validated bearer site applies open sign-up (fake GitHub identity)" {
+  if not live() {
+    return
+  }
+  val fake = FakeIdentity(githubId = "77002")
+  freshOAuthUser("oauth-site-fresh")
+  waitForBackstopToDrain()
+  signupEnv("", "")
+  assertEqual(outcomeLabel(authenticateGitHubBearerWith(fake, uniq("gho_fresh_closed"))), "deny:user is not on the access whitelist", "closed refuses a validated stranger")
+  signupEnv("", "1")
+  assertEqual(outcomeLabel(authenticateGitHubBearerWith(fake, uniq("gho_fresh_open"))), "allow:gh-77002", "open admits the validated user")
+  clearOAuthEnv()
+}
+
+test "the sign-in exchange site applies open sign-up (fake GitHub identity)" {
+  if not live() {
+    return
+  }
+  freshOAuthUser("oauth-site-exchange")
+  Env.SetEnvironmentVariable("ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+  signupEnv("", "")
+  match completeSignIn(FakeIdentity(githubId = "77003"), "{}", uniq("gho_exchange_closed")) {
+    case Ok(_) -> assertTrue(false, "a closed deployment must refuse the sign-in")
+    case Err(e) -> {
+      assertEqualInt(e.status, 401, "401")
+      assertTrue(e.message.contains("whitelist"), "not on the whitelist: " + e.message)
+    }
+  }
+  signupEnv("", "1")
+  match completeSignIn(FakeIdentity(githubId = "77003"), "{}", uniq("gho_exchange_open")) {
+    case Ok(g) -> assertEqual(g.userId, "gh-77003", "open sign-up completes the sign-in")
+    case Err(e) -> assertTrue(false, "an open deployment must admit: " + e.message)
+  }
+  clearOAuthEnv()
+}
+
+test "the token refresh site applies open sign-up" {
+  if not live() {
+    return
+  }
+  freshOAuthUser("oauth-site-refresh")
+  val token = uniq("gho_refresh_site")
+  match CloudAgents.Repository.cacheGitHubToken(CloudAgents.Crypto.sha256Base64(token), "gh-77004", "refresher") {
+    case Ok(_) -> ()
+    case Err(e) -> assertTrue(false, "cache write failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  signupEnv("", "")
+  match refreshOAuthToken("Bearer " + token) {
+    case Ok(_) -> assertTrue(false, "closed must refuse a refresh")
+    case Err(e) -> assertTrue(e.message.contains("whitelist"), "refused as not whitelisted: " + e.message)
+  }
+  signupEnv("", "1")
+  match refreshOAuthToken("Bearer " + token) {
+    case Ok(_) -> ()
+    case Err(e) -> assertFalse(e.message.contains("whitelist"), "open gets past the whitelist check (and fails later, with no vaulted token): " + e.message)
+  }
+  clearOAuthEnv()
+}
+
 test "the flood backstop stops validating unrecognised bearers (#425)" {
   if not live() {
     return
   }
+  // This fixture signs in an arbitrary GitHub user, which needs the explicit opt-in.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
   val me = freshOAuthUser("oauth-flood")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "cid")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "sec")
@@ -661,6 +779,8 @@ test "logout invalidates the token-validation cache row" {
   if not live() {
     return
   }
+  // This fixture signs in an arbitrary GitHub user, which needs the explicit opt-in.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
   val me = freshOAuthUser("oauth-logout")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "cid")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "sec")
@@ -895,6 +1015,8 @@ test "refreshOAuthToken returns refreshed token for authenticated user" {
   if not live() {
     return
   }
+  // This fixture signs in an arbitrary GitHub user, which needs the explicit opt-in.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
   val me = freshOAuthUser("oauth-refresh-configured")
   defer {
     clearOAuthEnv()
@@ -957,3 +1079,45 @@ test "refreshOAuthToken returns refreshed token for authenticated user" {
     case Err(e) -> assertEqualInt(e.status, 401, "missing auth header -> 401")
   }
 }
+
+// ── Sign-up gating (an empty whitelist admits no one) ─────────────────────────
+test "the startup banner states how GitHub sign-in is gated" {
+  assertEqual(signupBannerFor(false, "", false), "", "no banner when OAuth is off")
+  assertTrue(signupBannerFor(true, "", false).contains("CLOSED"), "closed by default")
+  assertTrue(signupBannerFor(true, "", false).contains("CLOUD_AGENTS_OPEN_SIGNUP"), "and says how to open it")
+  assertTrue(signupBannerFor(true, "", true).contains("ANY GitHub user"), "explicitly open is a loud warning")
+  assertTrue(signupBannerFor(true, "1,2,3", false).contains("3 user id(s)"), "a list says how long it is")
+  assertTrue(signupBannerFor(true, "1,2", true).contains("restricted"), "a list wins over the opt-in")
+}
+
+test "a fresh deployment with no whitelist rejects an arbitrary GitHub user, and only the explicit opt-in admits one" {
+  if not live() {
+    return
+  }
+  val me = freshOAuthUser("oauth-closed")
+  clearOAuthEnv()
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "cid")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "sec")
+  assertFalse(openSignupConfigured(), "closed by default")
+  val token = uniq("gho_arbitrary")
+  val stranger = "gh-424242" + toString(uniq("x").length)
+  match CloudAgents.Repository.cacheGitHubToken(CloudAgents.Crypto.sha256Base64(token), stranger, "stranger") {
+    case Ok(_) -> ()
+    case Err(e) -> assertTrue(false, "cache write failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  // No whitelist, no opt-in: refused as not whitelisted.
+  assertEqual(outcomeLabel(authenticateRequest("/api/sessions", "Bearer " + token, "")), "deny:user is not on the access whitelist", "a stranger is refused")
+  // The operator token is unaffected.
+  assertEqual(outcomeLabel(authenticateRequest("/api/sessions", "Bearer opsecret", "opsecret")), "allow:default", "the operator token still works")
+  // Anything but exactly 1 stays closed.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "true")
+  assertEqual(outcomeLabel(authenticateRequest("/api/sessions", "Bearer " + token, "")), "deny:user is not on the access whitelist", "true is not the opt-in")
+  // The explicit opt-in admits.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
+  assertEqual(outcomeLabel(authenticateRequest("/api/sessions", "Bearer " + token, "")), "allow:" + stranger, "explicit open sign-up admits")
+  // A non-empty whitelist decides alone, opt-in or not.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_WHITELIST", "1,2")
+  assertEqual(outcomeLabel(authenticateRequest("/api/sessions", "Bearer " + token, "")), "deny:user is not on the access whitelist", "a list is not widened by the opt-in")
+  clearOAuthEnv()
+}
+

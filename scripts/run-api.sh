@@ -29,7 +29,8 @@
 #   CLOUD_AGENTS_PORT        HTTP listen port (default: 8080)
 #   CLOUD_AGENTS_BIND        interface to bind (default: 127.0.0.1; set 0.0.0.0 for LAN)
 #   ENCRYPTION_KEY           (secret) key for session data encryption — read from env by .NET
-#   CLOUD_AGENTS_WHITELIST   (secret) comma-separated GitHub user IDs allowed access
+#   CLOUD_AGENTS_WHITELIST   (secret) comma-separated GitHub user IDs allowed access;
+#                            empty admits no GitHub user unless CLOUD_AGENTS_OPEN_SIGNUP=1
 
 set -euo pipefail
 

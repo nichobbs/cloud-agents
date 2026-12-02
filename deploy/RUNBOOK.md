@@ -87,6 +87,13 @@ The security audit trail records the `X-Forwarded-For` header the proxy sends as
 proxy, declare that proxy in Caddy's `trusted_proxies` so the real client address reaches
 the API instead of the front proxy's.
 
+Credential guessing is throttled per source address (429 with `Retry-After`; see
+`docs/auth-throttle.md`). Stock `caddy:2` has no `rate_limit` directive, so the limit
+lives in the API and keys on the `X-Forwarded-For` the Caddyfile sets from the real
+client address. Behind Coolify use `Caddyfile.coolify`, which trusts the front proxy's
+private range so the real client survives; with a proxy that does not pass the client
+address every client would share one bucket.
+
 ⚠ **Never** prune `user-*-home` volumes — they hold user credentials. Only
 prune `session-*` workspace volumes for deleted sessions.
 

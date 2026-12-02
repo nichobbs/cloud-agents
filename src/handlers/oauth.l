@@ -34,6 +34,7 @@ import CloudAgents.PgStore.Orgs
 import CloudAgents.OrgSync
 import CloudAgents.Scope
 import CloudAgents.SecurityEvents
+import CloudAgents.SourceThrottle
 import CloudAgents.SessionStore
 import CloudAgents.Db
 import extern System.Environment as Env
@@ -99,13 +100,11 @@ pub func configOrEnv(configValue: in String, envVarName: in String): String {
 /// only (no runtime redaction in v1) but documents intent for `lyric doc`
 /// and future tooling.
 ///
-/// WHITELIST CAUTION: an empty whitelist means "open access to any
-/// authenticated GitHub user" (CloudAgents.Auth.isWhitelisted) — this is
-/// pre-existing, documented behaviour, not new. But if you migrate clientId
-/// and clientSecret to the `LYRIC_CONFIG_*` names, remember to migrate
-/// whitelist too (or keep `CLOUD_AGENTS_WHITELIST` set): setting only the
-/// first two and leaving whitelist on neither path opens access with no
-/// warning.
+/// WHITELIST: an empty whitelist admits NO GitHub user (the operator token is
+/// unaffected); open sign-up needs the explicit CLOUD_AGENTS_OPEN_SIGNUP=1
+/// (`openSignupConfigured`). If you migrate clientId and clientSecret to the
+/// `LYRIC_CONFIG_*` names, migrate the whitelist too (or keep
+/// `CLOUD_AGENTS_WHITELIST` set), or sign-in stays closed.
 config Github {
   clientId: String = ""
   @sensitive
@@ -123,6 +122,43 @@ func oauthClientSecret(): String {
 
 func whitelistCsv(): String {
   return configOrEnv(Github.whitelist, "CLOUD_AGENTS_WHITELIST")
+}
+
+/// Whether the operator explicitly opted in to open sign-up
+/// (CLOUD_AGENTS_OPEN_SIGNUP=1, exactly). Only consulted when the whitelist is
+/// empty: with no list and no opt-in, no GitHub user is admitted (the operator
+/// token still works), so a missing variable can never silently open sign-in.
+pub func openSignupConfigured(): Bool {
+  return CloudAgents.Auth.isOpenSignupValue(envOr("CLOUD_AGENTS_OPEN_SIGNUP"))
+}
+
+/// THE sign-in admission decision, used by every site that admits a GitHub identity
+/// (sign-in exchange, token refresh, a cached bearer, a freshly validated bearer): the
+/// whitelist and the explicit open-sign-up opt-in, read from the environment.
+pub func authorizeIdentity(githubId: in String): AuthOutcome {
+  return CloudAgents.Auth.authorizeGitHub(githubId, whitelistCsv(), openSignupConfigured())
+}
+
+/// The startup log line stating how GitHub sign-in is gated, or "" when OAuth is
+/// not configured (the gate is then irrelevant). Pure: the configuration is passed in.
+pub func signupBannerFor(oauthOn: in Bool, csv: in String, openSignup: in Bool): String {
+  if not oauthOn {
+    return ""
+  }
+  val mode = CloudAgents.Auth.signupMode(csv, openSignup)
+  if mode == "whitelist" {
+    return "NOTE: GitHub sign-in is restricted to the " + toString(CloudAgents.Auth.whitelistSize(csv)) +
+      " user id(s) in CLOUD_AGENTS_WHITELIST"
+  }
+  if mode == "open" {
+    return "WARNING: CLOUD_AGENTS_OPEN_SIGNUP=1 and the whitelist is empty — ANY GitHub user can sign in and use this deployment"
+  }
+  return "NOTE: GitHub sign-in is CLOSED: CLOUD_AGENTS_WHITELIST is empty and CLOUD_AGENTS_OPEN_SIGNUP is not 1, so only the operator token is admitted (set a whitelist, or CLOUD_AGENTS_OPEN_SIGNUP=1 to allow any GitHub user)"
+}
+
+/// `signupBannerFor` for the running configuration.
+pub func signupBanner(): String {
+  return signupBannerFor(oauthConfigured(), whitelistCsv(), openSignupConfigured())
 }
 
 /// OAuth is usable only when both halves of the app registration are set.
@@ -245,6 +281,22 @@ func fetchIdentity(token: in String): Result[GitHubIdentity, String] {
   return Ok(value = GitHubIdentity(githubId = githubId, login = CloudAgents.Auth.githubLoginFromJson(json)))
 }
 
+/// Resolves a GitHub token to its identity (a call to api.github.com). A seam so the
+/// sign-in and validation paths can be exercised without the network.
+pub interface IdentityFetcher {
+  func fetch(token: in String): Result[GitHubIdentity, String]
+}
+
+/// The real fetcher: `GET /user` on GitHub.
+pub record RealIdentityFetcher {
+}
+
+impl IdentityFetcher for RealIdentityFetcher {
+  func fetch(token: in String): Result[GitHubIdentity, String] {
+    return fetchIdentity(token)
+  }
+}
+
 /// Keep the user's GitHub login current (invitations are matched against it,
 /// docs/phase11-postgres-tenancy.md §6.3). Best-effort: a store failure must
 /// not fail a sign-in.
@@ -314,14 +366,21 @@ pub func exchangeCode(req: in ExchangeRequest): Result[TokenGrant, Web.ApiError]
     val reason = if detail.length > 0 { detail } else { "no access token in GitHub's response" }
     return Err(Web.badRequest("GitHub rejected the authorization code: " + reason))
   }
-  val identity = match fetchIdentity(token) {
+  return completeSignIn(RealIdentityFetcher(), body, token)
+}
+
+/// The second half of the sign-in exchange, from a token GitHub has issued: validate
+/// its identity, apply the sign-in admission decision, and set the user up. Split from
+/// `exchangeCode` so it can be run with a fake `IdentityFetcher`.
+pub func completeSignIn(fetcher: in IdentityFetcher, body: in String, token: in String): Result[TokenGrant, Web.ApiError] {
+  val identity = match fetcher.fetch(token) {
     case Ok(idn) -> idn
     case Err(e) -> {
       println("WARNING: validating a freshly exchanged GitHub token failed: " + e)
       return Err(Web.internalError("validating the new token with GitHub failed"))
     }
   }
-  match CloudAgents.Auth.authorizeGitHub(identity.githubId, whitelistCsv()) {
+  match authorizeIdentity(identity.githubId) {
     case Allowed(userId) -> {
       val vault = CloudAgents.Scope.userScope(userId)
       recordLogin(userId, identity)
@@ -602,7 +661,7 @@ pub func refreshOAuthToken(authHeaderValue: in String): Result[TokenGrant, Web.A
     return Err(Web.unauthorized("Authentication required to refresh token"))
   }
   // Enforce whitelist check on every refresh request
-  match CloudAgents.Auth.authorizeGitHub(CloudAgents.Auth.githubIdFromUserId(userId), whitelistCsv()) {
+  match authorizeIdentity(CloudAgents.Auth.githubIdFromUserId(userId)) {
     case Allowed(_) -> ()
     case Denied(e) -> return Err(Web.unauthorized(CloudAgents.Auth.authErrorMessage(e)))
   }
@@ -651,13 +710,18 @@ pub func logout(authHeaderValue: in String): Result[Unit, Web.ApiError] {
 ///    latency (≤10 min) is inherent to caching and documented in
 ///    docs/credentials.md.
 pub func authenticateGitHubBearer(token: in String): AuthOutcome {
+  return authenticateGitHubBearerWith(RealIdentityFetcher(), token)
+}
+
+/// `authenticateGitHubBearer` with the identity lookup injected.
+pub func authenticateGitHubBearerWith(fetcher: in IdentityFetcher, token: in String): AuthOutcome {
   val tokenHash = CloudAgents.Crypto.sha256Base64(token)
   match CloudAgents.Repository.cachedGitHubToken(tokenHash) {
     case Ok(Some(entry)) -> {
       if entry.userId.length == 0 {
         return CloudAgents.Auth.deniedOutcome(CloudAgents.Auth.invalidTokenError())
       }
-      return match CloudAgents.Auth.authorizeGitHub(CloudAgents.Auth.githubIdFromUserId(entry.userId), whitelistCsv()) {
+      return match authorizeIdentity(CloudAgents.Auth.githubIdFromUserId(entry.userId)) {
         case Allowed(userId) -> CloudAgents.Auth.allowedOutcome(userId)
         case Denied(e) -> CloudAgents.Auth.deniedOutcome(e)
       }
@@ -666,6 +730,16 @@ pub func authenticateGitHubBearer(token: in String): AuthOutcome {
     // A cache-read failure falls through to live validation — the cache is
     // an optimisation, not an authority.
     case Err(_) -> ()
+  }
+  // Per-source throttle (docs/auth-throttle.md). Atomically: a source that has used its
+  // budget of failed attempts is refused here (no outbound validation, no negative-cache
+  // row, so it can neither cost round trips nor feed the global backstop below); any
+  // other attempt is COUNTED NOW, before it can reach GitHub, so at most `budget`
+  // validations per window start from one source however many run in parallel. A
+  // validation that succeeds gives the charge back. (A bearer the cache above already
+  // knows never gets here.)
+  if CloudAgents.SourceThrottle.reserveValidation() > 0 {
+    return CloudAgents.Auth.deniedOutcome(CloudAgents.Auth.Throttled)
   }
   // Flood backstop (#425): the negative cache only blunts REPEATS of the
   // same bad bearer — a flood of distinct garbage tokens would still cost
@@ -693,7 +767,7 @@ pub func authenticateGitHubBearer(token: in String): AuthOutcome {
     return CloudAgents.Auth.deniedOutcome(CloudAgents.Auth.invalidTokenError())
   }
 
-  val identity = match fetchIdentity(token) {
+  val identity = match fetcher.fetch(token) {
     case Ok(idn) -> idn
     case Err(e) -> {
       // Negatively cache only CONFIRMED rejections — GitHub answered with an
@@ -710,6 +784,8 @@ pub func authenticateGitHubBearer(token: in String): AuthOutcome {
       return CloudAgents.Auth.deniedOutcome(CloudAgents.Auth.invalidTokenError())
     }
   }
+  // A valid token was not a failed attempt: give the reserved charge back.
+  CloudAgents.SourceThrottle.refundValidation()
   // The token is genuinely valid at this point — cache the IDENTITY
   // regardless of the whitelist verdict, and let the per-hit whitelist check
   // above enforce access. That makes whitelist changes symmetric and instant
@@ -723,7 +799,7 @@ pub func authenticateGitHubBearer(token: in String): AuthOutcome {
     case Ok(_) -> ()
     case Err(_) -> ()
   }
-  match CloudAgents.Auth.authorizeGitHub(identity.githubId, whitelistCsv()) {
+  match authorizeIdentity(identity.githubId) {
     case Allowed(userId) -> {
       recordLogin(userId, identity)
       return CloudAgents.Auth.allowedOutcome(userId)

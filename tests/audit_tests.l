@@ -26,7 +26,7 @@ func hostileEvent(): SecurityEvent {
 // ─── The action set ──────────────────────────────────────────────────────────
 test "the action set is closed, named uniquely and round-trips through parseAction" {
   val all = allActions()
-  assertEqualInt(all.length.toInt(), 22, "every action is listed (update this count with the set)")
+  assertEqualInt(all.length.toInt(), 23, "every action is listed (update this count with the set)")
   var i = 0
   while i < all.length.toInt() {
     val name = actionName(all[i])
@@ -72,6 +72,8 @@ test "outcomes, reasons and mechanisms have fixed names" {
   assertEqual(reasonName(RsMalformed), "malformed", "malformed")
   assertEqual(reasonName(RsInvalid), "invalid", "invalid")
   assertEqual(reasonName(RsNotAllowed), "not_allowed", "not_allowed")
+  assertEqual(reasonName(RsThrottled), "throttled", "throttled")
+  assertEqual(actionName(ActAuthThrottled), "auth_throttled", "auth_throttled")
   assertEqual(reasonName(RsNone), "", "no reason")
   assertEqual(mechanismName(parseMechanism("operator_token")), "operator_token", "operator_token")
   assertEqual(mechanismName(parseMechanism("github_oauth")), "github_oauth", "github_oauth")

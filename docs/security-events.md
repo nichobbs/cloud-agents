@@ -88,6 +88,7 @@ turn text into one). A write names an action by constant, never by string.
 | `auth_success` | `admitRequest` (`src/main.l`) for OAuth, import-token and maintenance-token requests and open mode; `exchangeCode` (`src/handlers/oauth.l`) at sign-in | de-duplicated, section 5 |
 | `operator_token_use` | `admitRequest` | operator static token, also on maintenance routes where it is allowed; no tenant |
 | `auth_failure` | `admitRequest` (missing, malformed, invalid, not allowed; import token on a non-import route; non-member `X-CloudAgents-Org`); `exchangeCode` (rejected code, whitelist refusal); `authorizeCallbackToken` (`src/handlers/callbacks.l`, container callback bearer) | capped, section 5. Never the credential |
+| `auth_throttled` | `failedAuthRefusal` (`src/main.l`) | a failed authentication answered 429 because the source is over its failed-attempt budget (`docs/auth-throttle.md`); `reason = throttled`; once per source per minute. Never the credential |
 | `import_token_create`, `import_token_revoke` | `createImportTokenHandler`, `revokeImportTokenHandler` (`src/handlers/imports.l`) | target is the token id and label, never the secret |
 | `credential_create`, `credential_update`, `credential_delete` | `putCredentialHandler`, `deleteCredentialHandler` (`src/handlers/credentials.l`) | target is the credential name. A write to an existing name is an update |
 | `secret_delivery` | `getSecretRequestHandler` (`src/handlers/callbacks.l`) | when the container is handed the value, once; failure if the credential is gone |
