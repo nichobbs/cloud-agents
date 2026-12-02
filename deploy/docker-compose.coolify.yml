@@ -80,9 +80,10 @@ services:
       - CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=${CLOUD_AGENTS_DEFAULT_NETWORK_POLICY:-restricted}
       # Extra hosts restricted containers reach directly instead of through the proxy.
       - CLOUD_AGENTS_EGRESS_NO_PROXY=${CLOUD_AGENTS_EGRESS_NO_PROXY:-}
-      # Where the runner containers (on the internal network) reach this API for the
-      # MCP callbacks: the service name resolves because api also joins that network.
-      - CLOUD_AGENTS_CALLBACK_API_URL=${CLOUD_AGENTS_CALLBACK_API_URL:-http://api:8080}
+      # Where the runner containers (on the internal network) reach the API for the MCP
+      # callbacks: the callback-only gateway below, NOT the API itself (which is not on
+      # that network). It also goes into the containers' NO_PROXY.
+      - CLOUD_AGENTS_CALLBACK_API_URL=${CLOUD_AGENTS_CALLBACK_API_URL:-http://callback-gateway:8080}
       - CLOUD_AGENTS_RUNNER_DNS=${CLOUD_AGENTS_RUNNER_DNS:-}
       # Corporate-proxy TLS interception (#648): docker_manager.l's
       # createRunnerContainer reads these from the api PROCESS's own
@@ -146,9 +147,6 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - user_data:/user-home
       - /var/lib/cloud-agents:/var/lib/cloud-agents
-    networks:
-      - default
-      - agent_egress
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -347,11 +345,12 @@ services:
   # allowlisting by domain, and writes the per-request access log required for
   # egress recording. The image tag is pinned: bump it deliberately.
   egress-proxy:
-    image: ubuntu/squid:6.6-24.04_beta
-    entrypoint:
-      - sh
-      - -c
-      - touch /var/log/squid/egress.log && chown proxy:proxy /var/log/squid/egress.log && { tail -F /var/log/squid/egress.log & } && exec squid -N -f /etc/squid/squid.conf
+    # The tag is pinned here; scripts/check-egress.sh reads the default from this file.
+    image: ${CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-ubuntu/squid:6.6-24.04_beta}
+    # squid drops to the unprivileged `proxy` user, which cannot open the container's
+    # stdout pipe: hand the pipe to it first, then run squid in the foreground. The
+    # access log goes to stdout (docker compose logs egress-proxy).
+    entrypoint: ["sh", "-c", "chown proxy /dev/stdout && exec squid -N -f /etc/squid/squid.conf"]
     volumes:
       - ./deploy/egress/squid.conf:/etc/squid/squid.conf:ro
       - ./deploy/egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
@@ -363,12 +362,36 @@ services:
       interval: 15s
       timeout: 5s
       retries: 3
+    # The access log is one line per request: bound the Docker log so it cannot fill the disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    restart: unless-stopped
+
+  # Callback-only gateway (docs/egress-policy.md). Restricted agent containers must reach
+  # the API for the MCP callbacks and nothing else on it, and the API is not on their
+  # network: this stock caddy:2 container is, and forwards only
+  # /api/sessions/{id}/callbacks/... to api:8080 (everything else is 404, the
+  # X-Forwarded-For an agent sends is replaced). It is the only service on both the
+  # agent network and the default one: agents cannot reach the API directly, postgres, the
+  # frontend or anything else in the stack.
+  callback-gateway:
+    image: caddy:2
+    volumes:
+      - ./deploy/egress/callback-gateway.Caddyfile:/etc/caddy/Caddyfile:ro
+    networks:
+      - default
+      - agent_egress
+    depends_on:
+      - api
     restart: unless-stopped
 
 networks:
   # INTERNAL: no route to the internet. Agent containers with the restricted
   # policy join it (the API names it in CLOUD_AGENTS_RESTRICTED_NETWORK); the proxy
-  # and the API are the only other members. The name is pinned because Docker
+  # and the callback gateway are the only other members. The name is pinned because Docker
   # Compose otherwise prefixes it with the project name, and the API must pass the
   # REAL name to the Docker API when it creates a container. Override both
   # together with CLOUD_AGENTS_RESTRICTED_NETWORK.

@@ -26,12 +26,12 @@ agent.example.com {
 	#
 	# The API reads the client address from X-Forwarded-For (its per-source
 	# throttle and the security events trail). Caddy is the edge here and trusts
-	# no proxy, so {client_ip} is the connecting address: replace whatever the
+	# no proxy, so the remote host is the connecting address: replace whatever the
 	# client sent. If another proxy sits in front of this Caddy, declare it with
 	# trusted_proxies (see Caddyfile.coolify) or every client shares one address.
 	handle /api/* {
 		reverse_proxy api:8080 {
-			header_up X-Forwarded-For {client_ip}
+			header_up X-Forwarded-For {http.request.remote.host}
 		}
 	}
 
