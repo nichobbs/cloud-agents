@@ -57,12 +57,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0004_profile_delegate_allow", statements = profileDelegateAllowStatements()),
     PgMigration(version = "0005_claude_session_import", statements = claudeSessionImportStatements()),
     PgMigration(version = "0006_graph_ingest_tokens", statements = graphIngestTokenStatements()),
-    PgMigration(version = "0007_security_events", statements = securityEventStatements())
+    PgMigration(version = "0007_security_events", statements = securityEventStatements()),
+    PgMigration(version = "0008_kill_switch", statements = killSwitchStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0007_security_events"
+  return "0008_kill_switch"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1048,4 +1049,75 @@ func securityEventStatements(): slice[String] {
     "REVOKE ALL ON public.security_events FROM PUBLIC",
     "GRANT SELECT, INSERT ON public.security_events TO cloudagents_app"
   ]
+}
+
+/// 0008: the kill switch (docs/kill-switch.md). `freezes` is the CURRENT state, one
+/// row per scope (`global`, `tenant`, `user`); `freeze_history` is its append-only
+/// trail. Both are GLOBAL tables like `security_events`: a global freeze has no
+/// tenant, and the operator reads across tenants, so `CloudAgents.PgStore.Freezes`
+/// authorises each read itself. The service role may INSERT and UPDATE `freezes`
+/// (a row is never deleted: an unfreeze flips `active`) and may only INSERT and
+/// SELECT `freeze_history`; the startup self-check refuses to serve if it can
+/// change or remove a history row.
+///
+/// `sessions.cancel_requested` is the cancel marker a run's start path checks
+/// (a cancel that arrives before the container exists); `tryBeginRun` clears it.
+///
+/// `list_container_sessions` finds the sessions a freeze must stop, in any tenant:
+/// every RUNNING session (a container may not exist yet) and every WARM one
+/// holding a container, scope keys and container ids only. Like the claim
+/// functions it is SECURITY DEFINER, owned by the claimer role, with a fixed
+/// search_path, EXECUTE for the service role only and a bounded limit.
+func killSwitchStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.freezes (" + "scope_kind text NOT NULL CHECK (scope_kind IN ('global', 'tenant', 'user')), " +
+      "tenant_id text NOT NULL DEFAULT '', " +
+      "user_id text NOT NULL DEFAULT '', " +
+      "active boolean NOT NULL, " +
+      "reason text NOT NULL DEFAULT '', " +
+      "frozen_by text NOT NULL DEFAULT '', " +
+      "frozen_by_operator boolean NOT NULL DEFAULT false, " +
+      "frozen_at timestamptz NOT NULL DEFAULT now(), " +
+      "unfrozen_by text NOT NULL DEFAULT '', " +
+      "unfrozen_at timestamptz, " +
+      "PRIMARY KEY (scope_kind, tenant_id, user_id), " +
+      "CHECK ((scope_kind = 'global' AND tenant_id = '' AND user_id = '') " +
+      "OR (scope_kind = 'tenant' AND tenant_id <> '' AND user_id = '') " +
+      "OR (scope_kind = 'user' AND user_id <> '')))",
+    "CREATE INDEX freezes_active ON public.freezes (scope_kind) WHERE active",
+    "REVOKE ALL ON public.freezes FROM PUBLIC",
+    "GRANT SELECT, INSERT, UPDATE ON public.freezes TO cloudagents_app",
+    "CREATE TABLE public.freeze_history (" + "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " +
+      "occurred_at timestamptz NOT NULL DEFAULT now(), " +
+      "scope_kind text NOT NULL, " +
+      "tenant_id text NOT NULL DEFAULT '', " +
+      "user_id text NOT NULL DEFAULT '', " +
+      "action text NOT NULL CHECK (action IN ('freeze', 'unfreeze')), " +
+      "actor text NOT NULL DEFAULT '', " +
+      "by_operator boolean NOT NULL DEFAULT false, " +
+      "reason text NOT NULL DEFAULT '')",
+    "CREATE INDEX freeze_history_scope ON public.freeze_history (scope_kind, tenant_id, user_id, id DESC)",
+    "REVOKE ALL ON public.freeze_history FROM PUBLIC",
+    "GRANT SELECT, INSERT ON public.freeze_history TO cloudagents_app",
+    "ALTER TABLE public.sessions ADD COLUMN cancel_requested boolean NOT NULL DEFAULT false",
+    "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
+    "SET ROLE cloudagents_claimer",
+    listContainerSessionsFn(),
+    "REVOKE ALL ON FUNCTION public.list_container_sessions(text, text, text, integer) FROM PUBLIC",
+    "GRANT EXECUTE ON FUNCTION public.list_container_sessions(text, text, text, integer) TO cloudagents_app",
+    "RESET ROLE",
+    "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
+  ]
+}
+
+func listContainerSessionsFn(): String {
+  return "CREATE FUNCTION public.list_container_sessions(p_kind text, p_tenant text, p_user text, p_limit integer) " +
+    "RETURNS TABLE (tenant_id text, id text, user_id text, container_id text, status text) " +
+    "LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
+    "SELECT s.tenant_id, s.id, s.user_id, s.container_id, s.status FROM public.sessions AS s " +
+    "WHERE (s.status = 'RUNNING' OR (s.status = 'WARM' AND s.container_id <> '')) " +
+    "AND (p_kind = 'global' " +
+    "OR (p_kind = 'tenant' AND s.tenant_id = p_tenant) " +
+    "OR (p_kind = 'user' AND s.user_id = p_user AND (p_tenant = '' OR s.tenant_id = p_tenant))) " +
+    "ORDER BY s.tenant_id, s.id LIMIT LEAST(GREATEST(p_limit, 0), 5000) $fn$"
 }
