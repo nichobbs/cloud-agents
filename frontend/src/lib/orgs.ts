@@ -34,6 +34,27 @@ export interface OrgInvitation {
   expiresAt: string;
 }
 
+export interface FreezeEntry {
+  scope: 'global' | 'tenant' | 'user';
+  tenantId: string;
+  userId: string;
+  reason: string;
+  frozenBy: string;
+  frozenAt: string;
+  byOperator: boolean;
+}
+
+/** The kill switch as the active organisation sees it (docs/kill-switch.md). */
+export interface FreezeStatus {
+  frozen: boolean;
+  /** Which freeze applies to the caller: global, tenant, user or ''. */
+  effectiveScope: string;
+  canManage: boolean;
+  tenantId: string;
+  globalActive: boolean;
+  freezes: FreezeEntry[];
+}
+
 /** Shown for a GitHub membership the hourly sync suspended. */
 export const SUSPENDED_REASON = 'GitHub membership suspended until you sign in again';
 
@@ -81,6 +102,15 @@ export const orgsApi = {
     }),
   revokeInvitation: (orgId: string, invitationId: string) =>
     call<{ ok: boolean }>('DELETE', `/api/orgs/${enc(orgId)}/invitations/${enc(invitationId)}`),
+  freezeStatus: () => call<FreezeStatus>('GET', '/api/admin/freeze'),
+  /** Freeze the ACTIVE organisation and stop everything running in it. */
+  freeze: (reason: string) =>
+    call<{ frozen: boolean; sweep: { stopped: number; failed: number; noContainer: number; skipped: number } }>(
+      'POST',
+      '/api/admin/freeze',
+      { scope: 'tenant', tenantId: '', userId: '', reason },
+    ),
+  unfreeze: () => call<{ unfrozen: boolean }>('POST', '/api/admin/unfreeze', { scope: 'tenant', tenantId: '', userId: '', reason: '' }),
   acceptInvitation: async (token: string): Promise<Org> =>
     (await call<{ org: Org }>('POST', '/api/invitations/accept', { token })).org,
 };
