@@ -323,7 +323,7 @@ pub func deleteSessionRecord(
 /// progress (or the session is not the caller's). The claim records this
 /// instance and the run's first heartbeat (spec §5.3a).
 pub func tryBeginRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
-  val n = updateOwnedWhen(sc, "status = 'RUNNING', cancel_requested = false, last_message_at = " + CloudAgents.Pg.msIn(2) + ", run_instance = @p3, run_heartbeat_at = now()", " AND status <> 'RUNNING'", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
+  val n = updateOwnedWhen(sc, "status = 'RUNNING', cancel_requested = false, run_seq = run_seq + 1, last_message_at = " + CloudAgents.Pg.msIn(2) + ", run_instance = @p3, run_heartbeat_at = now()", " AND status <> 'RUNNING'", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
   return Ok(value = n > 0)
 }
 
@@ -369,10 +369,47 @@ pub func invalidateCallbackToken(
   return Ok(value = ())
 }
 
-/// Ask the run in progress on one of the caller's sessions to stop: sets the
-/// cancel marker the run's start path checks. False when no run is in progress.
+/// Ask whatever run is in progress on one of the caller's sessions to stop: sets
+/// the cancel marker the run's start path checks. False when no run is in progress.
+/// For a sweep that means to stop every run (a freeze); a cancel aimed at ONE run
+/// uses `requestCancelRun`.
 pub func requestCancel(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
   val n = updateOwnedWhen(sc, "cancel_requested = true", " AND status = 'RUNNING'", [sessionId, sc.userId])?
+  return Ok(value = n > 0)
+}
+
+/// The number of the run now in progress on one of the caller's sessions (bumped by
+/// every `tryBeginRun`), or None when it is not running or not the caller's.
+pub func currentRunSeq(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Option[Int], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT run_seq::text AS v FROM sessions" + ownedWhere() + " AND status = 'RUNNING'", [sessionId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  val t = CloudAgents.PgStore.col(rows[0], "v")
+  var n = 0
+  var i = 0
+  while i < t.length.toInt() and i < 9 {
+    val c = t.codeUnitAt(i)
+    if c >= 48 and c <= 57 {
+      n = n * 10 + (c - 48)
+    }
+    i = i + 1
+  }
+  return Ok(value = Some(value = n))
+}
+
+/// Cancel run number `runSeq` only: a cancel that observed run A and lands after run
+/// B began matches nothing (B's number differs), so it cannot cancel B. False when
+/// that run is no longer the one in progress.
+pub func requestCancelRun(
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope, runSeq: in Int
+): Result[Bool, CloudAgents.Db.DbError] {
+  val n = updateOwnedWhen(sc, "cancel_requested = true", " AND status = 'RUNNING' AND run_seq = @p2::integer", [sessionId, sc.userId, toString(runSeq)])?
   return Ok(value = n > 0)
 }
 

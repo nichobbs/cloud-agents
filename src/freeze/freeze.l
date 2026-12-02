@@ -47,6 +47,8 @@ pub record ActiveFreeze {
   pub frozenBy: String
   pub frozenAt: String
   pub byOperator: Bool
+  /// Who placed it: `operator`, `owner` or `admin` ("" for none recorded).
+  pub placedByRole: String
 }
 
 pub func isKnownKind(kind: in String): Bool {
@@ -171,24 +173,60 @@ func forbid(message: in String): Authz {
   return Authz(allowed = false, kind = "forbidden", message = message)
 }
 
+/// The rank of a placer's role: the operator above an owner above an admin.
+pub func roleRank(role: in String): Int {
+  if role == "operator" {
+    return 3
+  }
+  if role == "owner" {
+    return 2
+  }
+  if role == "admin" {
+    return 1
+  }
+  return 0
+}
+
+/// The role recorded on a freeze a caller places: `operator` for the operator
+/// token, else their organisation role.
+pub func placerRole(isOperator: in Bool, callerRole: in String): String {
+  if isOperator {
+    return "operator"
+  }
+  return callerRole
+}
+
+/// May a caller of `callerRole` (`operator`, `owner` or `admin`) lift a freeze placed
+/// by `placedByRole`? Only the same role or a higher one: an operator freeze only by
+/// the operator, an owner's by an owner or the operator, an admin's by an admin, an
+/// owner or the operator.
+pub func mayLift(callerRole: in String, placedByRole: in String): Bool {
+  return roleRank(callerRole) >= roleRank(placedByRole)
+}
+
 /// May the caller freeze (or, with `lifting`, unfreeze) `key`?
-/// - the operator token may touch any scope;
-/// - an organisation owner or admin may touch their own tenant, and a user who is
-///   an active member of it, in that tenant only; an admin may not touch an owner;
+/// - the operator token may touch any scope and lift any freeze;
+/// - an organisation owner or admin may touch their own tenant's USERS, and an
+///   owner also the tenant as a whole, in that tenant only. A tenant-wide freeze
+///   stops the owners' own runs, so an admin may neither place nor lift one;
+/// - an admin may not freeze an owner;
 /// - a plain member, or a caller with no active role, may touch nothing;
 /// - nobody but the operator may touch `global`, or a user across all tenants;
-/// - a freeze the operator placed can be lifted only by the operator.
+/// - a freeze is lifted only by the role that placed it or a higher one;
+/// - a caller who is currently frozen (`callerFrozen`) may not unfreeze anything
+///   unless they are the operator, so a frozen account cannot lift its own freeze.
 /// `callerRole` is the caller's active role in `callerTenantId` (`""` when none);
 /// `targetRole` is the target user's active role in `key.tenantId` (`""` when
-/// not a member); `placedByOperator` is the stored freeze's flag, when lifting.
+/// not a member); `placedByRole` is the stored freeze's placer, when lifting.
 pub func authorize(
   isOperator: in Bool,
   callerRole: in String,
   callerTenantId: in String,
   key: in FreezeKey,
   targetRole: in String,
-  placedByOperator: in Bool,
-  lifting: in Bool
+  placedByRole: in String,
+  lifting: in Bool,
+  callerFrozen: in Bool
 ): Authz {
   if isOperator {
     return allow()
@@ -205,6 +243,12 @@ pub func authorize(
   if key.tenantId != callerTenantId {
     return forbid("an owner or admin can only use the kill switch for their own organisation")
   }
+  if lifting and callerFrozen {
+    return forbid("you are frozen; only the operator or another owner can lift it")
+  }
+  if key.kind == scopeTenant and callerRole != "owner" {
+    return forbid("only an owner can freeze or unfreeze the whole organisation")
+  }
   if key.kind == scopeUser {
     if targetRole.length == 0 {
       return forbid("that user is not an active member of this organisation")
@@ -213,49 +257,71 @@ pub func authorize(
       return forbid("only an owner can freeze an owner")
     }
   }
-  if lifting and placedByOperator {
-    return forbid("this freeze was placed by the operator; only the operator can lift it")
+  if lifting and not mayLift(callerRole, placedByRole) {
+    return forbid("this freeze was placed by a higher role; only that role or the operator can lift it")
   }
   return allow()
 }
 
 // ─── Stopping running containers: the summary ────────────────────────────────
-/// What a freeze's stop sweep did. `listed` is how many sessions it found with a
-/// run or a container in scope; `stopped` how many containers it stopped,
-/// `failed` how many it could not, `noContainer` how many were mid-start with no
-/// container yet (they are cancelled, and the start path refuses them) and
-/// `skipped` how many it left for another call because the sweep's time budget
-/// ran out (calling freeze again continues; the scope is already frozen).
+/// What a freeze's stop sweep did. `listed` is how many sessions it handled with a
+/// run or a container in scope; `stopped` how many containers it stopped, `failed`
+/// how many it could not, `noContainer` how many were mid-start with no container
+/// yet (they are cancelled, and the start path refuses them), `unknown` how many
+/// have been running for longer than the start grace with NO container id on
+/// record (the sweep cannot find their container: look on the Docker host) and
+/// `skipped` how many it left for another call because the time budget ran out.
 pub record StopSummary {
   pub listed: Int
   pub stopped: Int
   pub failed: Int
   pub noContainer: Int
+  pub unknown: Int
   pub skipped: Int
 }
 
 pub func emptySummary(): StopSummary {
-  return StopSummary(listed = 0, stopped = 0, failed = 0, noContainer = 0, skipped = 0)
+  return StopSummary(listed = 0, stopped = 0, failed = 0, noContainer = 0, unknown = 0, skipped = 0)
 }
 
 pub func addStopped(s: in StopSummary): StopSummary {
-  return StopSummary(listed = s.listed + 1, stopped = s.stopped + 1, failed = s.failed, noContainer = s.noContainer, skipped = s.skipped)
+  return StopSummary(listed = s.listed + 1, stopped = s.stopped + 1, failed = s.failed, noContainer = s.noContainer, unknown = s.unknown, skipped = s.skipped)
 }
 
 pub func addFailed(s: in StopSummary): StopSummary {
-  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed + 1, noContainer = s.noContainer, skipped = s.skipped)
+  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed + 1, noContainer = s.noContainer, unknown = s.unknown, skipped = s.skipped)
 }
 
 pub func addNoContainer(s: in StopSummary): StopSummary {
-  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed, noContainer = s.noContainer + 1, skipped = s.skipped)
+  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed, noContainer = s.noContainer + 1, unknown = s.unknown, skipped = s.skipped)
+}
+
+pub func addUnknown(s: in StopSummary): StopSummary {
+  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed, noContainer = s.noContainer, unknown = s.unknown + 1, skipped = s.skipped)
 }
 
 pub func addSkipped(s: in StopSummary): StopSummary {
-  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed, noContainer = s.noContainer, skipped = s.skipped + 1)
+  return StopSummary(listed = s.listed + 1, stopped = s.stopped, failed = s.failed, noContainer = s.noContainer, unknown = s.unknown, skipped = s.skipped + 1)
 }
 
 /// The sweep's time budget, in milliseconds: past it the rest are skipped.
 pub val stopBudgetMs: Long = 240000.toLong()
 
-/// How many sessions one sweep lists at most.
+/// How many sessions one sweep handles at most (the store is asked for one more, to
+/// know whether anything was left).
 pub val maxSweep: Int = 5000
+
+/// A run with no container id on record is "mid-start" for this long (seconds); a
+/// run that has been RUNNING longer than this and still has no container id is one
+/// the sweep cannot find a container for.
+pub val startGraceSeconds: Int = 120
+
+/// Whether a listing of `returned` rows, asked for `cap + 1`, left sessions behind.
+pub func batchTruncated(returned: in Int, cap: in Int): Bool {
+  return returned > cap
+}
+
+/// Whether a session with no container id is past the start grace.
+pub func isUnknownNoContainer(containerId: in String, ageSeconds: in Int): Bool {
+  return containerId.length == 0 and ageSeconds > startGraceSeconds
+}

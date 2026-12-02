@@ -574,7 +574,7 @@ pub func createSecretRequestHandler(
 /// tenant and owner (docs/kill-switch.md). Recorded as a failed `secret_delivery`
 /// with the credential NAME as the target, never a value. Fails closed when the
 /// kill-switch state cannot be read.
-func refuseSecretWhileFrozen(
+pub func refuseSecretWhileFrozen(
   sc: in CloudAgents.Pg.TenantScope, sessionId: in String, name: in String
 ): Result[Unit, Web.ApiError] {
   val g = CloudAgents.PgStore.Freezes.gate(sc.tenantId, sc.userId)
@@ -603,18 +603,20 @@ pub func getSecretRequestHandler(
     return Err(Web.badRequest("request id is required"))
   }
   val sc = authorizeCallbackToken(id, authHeaderValue)?
-  // The kill switch (docs/kill-switch.md): checked BEFORE the one-time delivery slot
-  // is consumed, so a request approved before a freeze is not lost, and is
-  // deliverable after the unfreeze if the run is still alive (it will not be: a
-  // freeze stops it).
+  // The kill switch (docs/kill-switch.md): checked FIRST and unconditionally, on the
+  // session's own tenant and owner, before anything about the request is read and
+  // before the one-time delivery slot is consumed. A transient failure reading the
+  // request cannot skip it, and an unreadable kill-switch state refuses (the gate
+  // fails closed). The credential name is for the audit row only, "" when the
+  // request cannot be read.
+  var pendingName = ""
   match CloudAgents.Repository.getSecretRequest(rid, sc) {
     case Ok(Some(pending)) -> {
-      if pending.sessionId == id {
-        refuseSecretWhileFrozen(sc, id, pending.name)?
-      }
+      pendingName = pending.name
     }
     case _ -> ()
   }
+  refuseSecretWhileFrozen(sc, id, pendingName)?
   match CloudAgents.Repository.timeoutPendingSecretRequest(rid, sc, callbackTimeoutMillis()) {
     case Ok(_) -> ()
     case Err(_) -> ()

@@ -10,7 +10,7 @@ func keyOf(kind: in String, tenantId: in String, userId: in String): FreezeKey {
 }
 
 func freezeOf(kind: in String, tenantId: in String, userId: in String): ActiveFreeze {
-  return ActiveFreeze(kind = kind, tenantId = tenantId, userId = userId, reason = "r", frozenBy = "op", frozenAt = "t", byOperator = true)
+  return ActiveFreeze(kind = kind, tenantId = tenantId, userId = userId, reason = "r", frozenBy = "op", frozenAt = "t", byOperator = true, placedByRole = "operator")
 }
 
 // ─── Scope validation ────────────────────────────────────────────────────────
@@ -112,7 +112,7 @@ test "firstMatch finds the widest applicable freeze, or none" {
 }
 
 test "refusal messages name the scope only and the unreadable state is a refusal too" {
-  val f = ActiveFreeze(kind = "tenant", tenantId = "org-1", userId = "", reason = "secret incident detail", frozenBy = "alice", frozenAt = "t", byOperator = false)
+  val f = ActiveFreeze(kind = "tenant", tenantId = "org-1", userId = "", reason = "secret incident detail", frozenBy = "alice", frozenAt = "t", byOperator = false, placedByRole = "owner")
   val m = refusalMessage(f)
   assertTrue(m.startsWith("frozen:"), "starts with frozen:")
   assertFalse(m.contains("secret incident detail"), "no reason text")
@@ -121,44 +121,75 @@ test "refusal messages name the scope only and the unreadable state is a refusal
 }
 
 // ─── Authorisation ───────────────────────────────────────────────────────────
-test "the operator may use every scope and lift any freeze" {
-  assertTrue(authorize(true, "", "", keyOf("global", "", ""), "", true, true).allowed, "global")
-  assertTrue(authorize(true, "", "", keyOf("tenant", "org-1", ""), "", false, false).allowed, "any tenant")
-  assertTrue(authorize(true, "", "", keyOf("user", "", "u1"), "", true, true).allowed, "a user everywhere")
+// authorize(isOperator, callerRole, callerTenant, key, targetRole, placedByRole, lifting, callerFrozen)
+func may(
+  callerRole: in String, key: in FreezeKey, targetRole: in String, placedBy: in String, lifting: in Bool, frozen: in Bool
+): Bool {
+  return authorize(false, callerRole, "org-1", key, targetRole, placedBy, lifting, frozen).allowed
 }
 
-test "an owner or admin may freeze their own tenant and its members" {
-  assertTrue(authorize(false, "owner", "org-1", keyOf("tenant", "org-1", ""), "", false, false).allowed, "owner, own tenant")
-  assertTrue(authorize(false, "admin", "org-1", keyOf("tenant", "org-1", ""), "", false, false).allowed, "admin, own tenant")
-  assertTrue(authorize(false, "admin", "org-1", keyOf("user", "org-1", "u2"), "member", false, false).allowed, "admin, a member")
-  assertTrue(authorize(false, "owner", "org-1", keyOf("user", "org-1", "u3"), "owner", false, false).allowed, "owner, another owner")
+test "the operator may use every scope and lift any freeze" {
+  assertTrue(authorize(true, "", "", keyOf("global", "", ""), "", "operator", true, true).allowed, "global, even frozen")
+  assertTrue(authorize(true, "", "", keyOf("tenant", "org-1", ""), "", "", false, false).allowed, "any tenant")
+  assertTrue(authorize(true, "", "", keyOf("user", "", "u1"), "", "operator", true, false).allowed, "a user everywhere")
+}
+
+test "an owner may freeze their own tenant and its members; an admin may freeze members but not the tenant" {
+  assertTrue(may("owner", keyOf("tenant", "org-1", ""), "", "", false, false), "owner, own tenant")
+  assertFalse(may("admin", keyOf("tenant", "org-1", ""), "", "", false, false), "an admin may not freeze the whole organisation")
+  assertFalse(may("admin", keyOf("tenant", "org-1", ""), "", "admin", true, false), "nor lift a tenant-wide freeze")
+  assertTrue(may("admin", keyOf("user", "org-1", "u2"), "member", "", false, false), "admin, a member")
+  assertTrue(may("owner", keyOf("user", "org-1", "u3"), "owner", "", false, false), "owner, another owner")
+  assertTrue(may("admin", keyOf("user", "org-1", "u2"), "admin", "", false, false), "admin, another admin")
 }
 
 test "a plain member or a stranger may use nothing, and a stranger learns nothing" {
-  val m = authorize(false, "member", "org-1", keyOf("tenant", "org-1", ""), "", false, false)
+  val m = authorize(false, "member", "org-1", keyOf("tenant", "org-1", ""), "", "", false, false)
   assertFalse(m.allowed, "member refused")
   assertEqual(m.kind, "forbidden", "member gets forbidden")
-  val s = authorize(false, "", "org-1", keyOf("tenant", "org-1", ""), "", false, false)
+  val s = authorize(false, "", "org-1", keyOf("tenant", "org-1", ""), "", "", false, false)
   assertFalse(s.allowed, "stranger refused")
   assertEqual(s.kind, "not_found", "stranger gets not_found")
 }
 
 test "an owner or admin cannot reach another tenant, the whole deployment, or a user everywhere" {
-  assertFalse(authorize(false, "owner", "org-1", keyOf("tenant", "org-2", ""), "", false, false).allowed, "another tenant")
-  assertFalse(authorize(false, "owner", "org-1", keyOf("global", "", ""), "", false, false).allowed, "global")
-  assertFalse(authorize(false, "owner", "org-1", keyOf("user", "", "u1"), "owner", false, false).allowed, "a user in every tenant")
-  assertFalse(authorize(false, "owner", "org-1", keyOf("user", "org-2", "u1"), "owner", false, false).allowed, "a user in another tenant")
+  assertFalse(may("owner", keyOf("tenant", "org-2", ""), "", "", false, false), "another tenant")
+  assertFalse(may("owner", keyOf("global", "", ""), "", "", false, false), "global")
+  assertFalse(may("owner", keyOf("user", "", "u1"), "owner", "", false, false), "a user in every tenant")
+  assertFalse(may("owner", keyOf("user", "org-2", "u1"), "owner", "", false, false), "a user in another tenant")
 }
 
 test "a user freeze needs an active member, and only an owner may freeze an owner" {
-  assertFalse(authorize(false, "owner", "org-1", keyOf("user", "org-1", "ghost"), "", false, false).allowed, "not a member")
-  assertFalse(authorize(false, "admin", "org-1", keyOf("user", "org-1", "boss"), "owner", false, false).allowed, "admin cannot freeze an owner")
+  assertFalse(may("owner", keyOf("user", "org-1", "ghost"), "", "", false, false), "not a member")
+  assertFalse(may("admin", keyOf("user", "org-1", "boss"), "owner", "", false, false), "admin cannot freeze an owner")
 }
 
-test "a freeze the operator placed can be lifted only by the operator" {
-  assertFalse(authorize(false, "owner", "org-1", keyOf("tenant", "org-1", ""), "", true, true).allowed, "owner cannot lift an operator freeze")
-  assertTrue(authorize(false, "owner", "org-1", keyOf("tenant", "org-1", ""), "", false, true).allowed, "owner can lift their own")
-  assertTrue(authorize(false, "owner", "org-1", keyOf("tenant", "org-1", ""), "", true, false).allowed, "freezing again is fine")
+test "a freeze is lifted only by the role that placed it or a higher one" {
+  assertFalse(may("owner", keyOf("user", "org-1", "u2"), "member", "operator", true, false), "an owner cannot lift an operator freeze")
+  assertFalse(may("admin", keyOf("user", "org-1", "u2"), "member", "owner", true, false), "an admin cannot lift an owner's freeze")
+  assertTrue(may("owner", keyOf("user", "org-1", "u2"), "member", "owner", true, false), "an owner lifts an owner's")
+  assertTrue(may("owner", keyOf("user", "org-1", "u2"), "member", "admin", true, false), "an owner lifts an admin's")
+  assertTrue(may("admin", keyOf("user", "org-1", "u2"), "member", "admin", true, false), "an admin lifts an admin's")
+  assertTrue(may("admin", keyOf("user", "org-1", "u2"), "member", "", true, false), "a freeze with no placer recorded is liftable")
+  assertTrue(may("owner", keyOf("tenant", "org-1", ""), "", "operator", false, false), "freezing again over an operator freeze is fine")
+}
+
+test "a caller who is frozen may not unfreeze anything, but the operator may" {
+  assertFalse(may("owner", keyOf("tenant", "org-1", ""), "", "owner", true, true), "a frozen owner cannot lift their own tenant freeze")
+  assertFalse(may("admin", keyOf("user", "org-1", "me"), "admin", "owner", true, true), "a frozen admin cannot lift the freeze on themselves")
+  assertFalse(may("owner", keyOf("user", "org-1", "u2"), "member", "owner", true, true), "nor anyone else's")
+  assertTrue(may("owner", keyOf("user", "org-1", "u2"), "member", "", false, true), "a frozen caller may still freeze others")
+  assertTrue(authorize(true, "", "", keyOf("tenant", "org-1", ""), "", "owner", true, true).allowed, "the operator is never blocked")
+}
+
+test "roles rank operator over owner over admin, and placerRole names the operator" {
+  assertTrue(roleRank("operator") > roleRank("owner"), "operator above owner")
+  assertTrue(roleRank("owner") > roleRank("admin"), "owner above admin")
+  assertTrue(roleRank("admin") > roleRank(""), "admin above none")
+  assertEqual(placerRole(true, ""), "operator", "operator token")
+  assertEqual(placerRole(false, "admin"), "admin", "an admin")
+  assertTrue(mayLift("owner", "owner"), "equal rank lifts")
+  assertFalse(mayLift("admin", "owner"), "lower rank does not")
 }
 
 // ─── The stop summary ────────────────────────────────────────────────────────
@@ -169,9 +200,25 @@ test "the stop summary counts each outcome and the total" {
   s = addFailed(s)
   s = addNoContainer(s)
   s = addSkipped(s)
-  assertEqualInt(s.listed, 5, "listed")
+  s = addUnknown(s)
+  assertEqualInt(s.listed, 6, "listed")
   assertEqualInt(s.skipped, 1, "skipped")
+  assertEqualInt(s.unknown, 1, "unknown")
   assertEqualInt(s.stopped, 2, "stopped")
   assertEqualInt(s.failed, 1, "failed")
   assertEqualInt(s.noContainer, 1, "no container")
+}
+
+test "a batch is truncated when the store returned more than the cap" {
+  assertFalse(batchTruncated(5000, 5000), "exactly the cap is complete")
+  assertTrue(batchTruncated(5001, 5000), "one more means something was left")
+  assertFalse(batchTruncated(0, 5000), "nothing")
+  assertTrue(batchTruncated(3, 2), "a small cap")
+}
+
+test "a session with no container is unknown only after the start grace" {
+  assertFalse(isUnknownNoContainer("", 10), "recently started: mid-start")
+  assertFalse(isUnknownNoContainer("", startGraceSeconds), "at the grace: still mid-start")
+  assertTrue(isUnknownNoContainer("", startGraceSeconds + 1), "past the grace with no container")
+  assertFalse(isUnknownNoContainer("ctr-1", 100000), "a known container is never unknown")
 }

@@ -41,6 +41,36 @@ pub record SessionRef {
   pub userId: String
   pub containerId: String
   pub status: String
+  pub cancelRequested: Bool
+  /// Seconds since the session's last activity (a run's claim sets it): how long a
+  /// RUNNING session has been running.
+  pub ageSeconds: Int
+}
+
+/// What `clearFreeze` did: `lifted` when it was active and is now lifted; `refused`
+/// when it is active but was placed by a higher role than the caller's (nothing
+/// changed); both false when there was nothing to lift.
+pub record LiftResult {
+  pub lifted: Bool
+  pub refused: Bool
+}
+
+func parseCount(s: in String): Int {
+  var n = 0
+  var i = 0
+  while i < s.length.toInt() and i < 9 {
+    val c = s.codeUnitAt(i)
+    if c >= 48 and c <= 57 {
+      n = n * 10 + (c - 48)
+    }
+    i = i + 1
+  }
+  return n
+}
+
+/// The SQL form of `CloudAgents.Freeze.roleRank` for a column or parameter.
+func rankSql(expr: in String): String {
+  return "(CASE " + expr + " WHEN 'operator' THEN 3 WHEN 'owner' THEN 2 WHEN 'admin' THEN 1 ELSE 0 END)"
 }
 
 func col(r: in DbRow, name: in String): String {
@@ -52,7 +82,7 @@ func isoOf(column: in String): String {
 }
 
 func activeCols(): String {
-  return "scope_kind, tenant_id, user_id, reason, frozen_by, frozen_by_operator::text AS by_op, " +
+  return "scope_kind, tenant_id, user_id, reason, frozen_by, frozen_by_role AS placed_by, " +
     isoOf("frozen_at") +
     " AS frozen_at"
 }
@@ -65,7 +95,8 @@ func toActive(r: in DbRow): CloudAgents.Freeze.ActiveFreeze {
     reason = col(r, "reason"),
     frozenBy = col(r, "frozen_by"),
     frozenAt = col(r, "frozen_at"),
-    byOperator = col(r, "by_op") == "true"
+    byOperator = col(r, "placed_by") == "operator",
+    placedByRole = col(r, "placed_by")
   )
 }
 
@@ -114,16 +145,26 @@ pub func gateFrom(actives: in slice[CloudAgents.Freeze.ActiveFreeze], tenantId: 
   }
 }
 
-/// THE choke point: may a run start, or a credential be delivered, for `tenantId`
-/// and `userId`? Fails closed on a read error.
-pub func gate(tenantId: in String, userId: in String): Gate {
-  return match activeFor(tenantId, userId) {
+/// The decision from a read of the active freezes: allowed when none applies,
+/// refused when one does, and REFUSED when the read failed (`frozen` is false then:
+/// the state is unknown, not known frozen). Pure; exposed so the fail-closed branch
+/// is tested.
+pub func gateOutcome(
+  read: in Result[slice[CloudAgents.Freeze.ActiveFreeze], CloudAgents.Db.DbError], tenantId: in String, userId: in String
+): Gate {
+  return match read {
     case Ok(actives) -> gateFrom(actives, tenantId, userId)
     case Err(e) -> {
       println("ERROR: kill switch state unreadable, refusing: " + CloudAgents.Db.dbErrorMessage(e))
       Gate(allowed = false, frozen = false, message = CloudAgents.Freeze.unknownStateMessage())
     }
   }
+}
+
+/// THE choke point: may a run start, or a credential be delivered, for `tenantId`
+/// and `userId`? Fails closed on a read error.
+pub func gate(tenantId: in String, userId: in String): Gate {
+  return gateOutcome(activeFor(tenantId, userId), tenantId, userId)
 }
 
 /// Why a run must not start (or must not go on to start its container): "" when it
@@ -169,7 +210,8 @@ pub func currentState(
   return Ok(value = Some(value = toActive(rows[0])))
 }
 
-/// The sessions a freeze in `key`'s scope must stop (any tenant), at most `limit`.
+/// The sessions a freeze in `key`'s scope must stop (any tenant), at most `limit`,
+/// those not yet handled by a freeze first (so a repeated call makes progress).
 pub func sessionsInScope(
   key: in CloudAgents.Freeze.FreezeKey, limit: in Int
 ): Result[slice[SessionRef], CloudAgents.Db.DbError] {
@@ -177,7 +219,7 @@ pub func sessionsInScope(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val rows = CloudAgents.PgStore.q(u, "SELECT tenant_id, id, user_id, container_id, status FROM public.list_container_sessions(@p0, @p1, @p2, @p3::integer)", [key.kind, key.tenantId, key.userId, toString(limit)])?
+  val rows = CloudAgents.PgStore.q(u, "SELECT tenant_id, id, user_id, container_id, status, cancel_requested::text AS cancel_requested, age_seconds::text AS age_seconds " + "FROM public.list_container_sessions(@p0, @p1, @p2, @p3::integer)", [key.kind, key.tenantId, key.userId, toString(limit)])?
   CloudAgents.PgStore.commit(u)?
   var acc: slice[SessionRef] = []
   for r in rows {
@@ -187,7 +229,9 @@ pub func sessionsInScope(
         id = col(r, "id"),
         userId = col(r, "user_id"),
         containerId = col(r, "container_id"),
-        status = col(r, "status")
+        status = col(r, "status"),
+        cancelRequested = col(r, "cancel_requested") == "true",
+        ageSeconds = parseCount(col(r, "age_seconds"))
       )
     )
   }
@@ -195,25 +239,15 @@ pub func sessionsInScope(
 }
 
 // ─── Writes ──────────────────────────────────────────────────────────────────
-func writeHistory(
-  u: in CloudAgents.PgStore.PgUnit,
-  key: in CloudAgents.Freeze.FreezeKey,
-  action: in String,
-  actor: in String,
-  byOperator: in Bool,
-  reason: in String,
-): Result[Unit, CloudAgents.Db.DbError] {
-  CloudAgents.PgStore.ex(u, "INSERT INTO freeze_history (scope_kind, tenant_id, user_id, action, actor, by_operator, reason) " + "VALUES (@p0, @p1, @p2, @p3, @p4, @p5::boolean, @p6)", [key.kind, key.tenantId, key.userId, action, actor, if byOperator { "true" } else { "false" }, reason])?
-  return Ok(value = ())
-}
-
-/// Record the freeze, durably, in one transaction with its history row. `Ok(true)`
-/// when the scope was already frozen (nothing changes but an operator re-freeze
-/// marks it operator-placed), `Ok(false)` when this call froze it. The state is
-/// written BEFORE any container is stopped (docs/kill-switch.md): a failure to
-/// stop one never leaves the scope unfrozen.
+/// Record the freeze, durably, in one transaction (the history row is written by a
+/// trigger on `freezes`). `placerRole` is `operator`, `owner` or `admin`. `Ok(true)`
+/// when the scope was already frozen (nothing changes but a higher role re-freezing
+/// takes over as the placer, so only that role or the operator can lift it),
+/// `Ok(false)` when this call froze it. The state is written BEFORE any container is
+/// stopped (docs/kill-switch.md): a failure to stop one never leaves the scope
+/// unfrozen.
 pub func setFreeze(
-  key: in CloudAgents.Freeze.FreezeKey, actor: in String, byOperator: in Bool, reason: in String
+  key: in CloudAgents.Freeze.FreezeKey, actor: in String, placerRole: in String, reason: in String
 ): Result[Bool, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
@@ -222,24 +256,23 @@ pub func setFreeze(
   val cur = CloudAgents.PgStore.q(u, "SELECT active::text AS a FROM freezes WHERE scope_kind = @p0 AND tenant_id = @p1 AND user_id = @p2 FOR UPDATE", keyParams(key))?
   val wasActive = cur.length > 0 and col(cur[0], "a") == "true"
   if wasActive {
-    if byOperator {
-      CloudAgents.PgStore.ex(u, "UPDATE freezes SET frozen_by_operator = true WHERE scope_kind = @p0 AND tenant_id = @p1 AND user_id = @p2", keyParams(key))?
-    }
+    CloudAgents.PgStore.ex(u, "UPDATE freezes SET frozen_by_role = @p3 WHERE scope_kind = @p0 AND tenant_id = @p1 AND user_id = @p2 " + "AND " + rankSql("frozen_by_role") + " < " + rankSql("@p3::text"), [key.kind, key.tenantId, key.userId, placerRole])?
     CloudAgents.PgStore.commit(u)?
     return Ok(value = true)
   }
-  val by = if byOperator { "true" } else { "false" }
-  CloudAgents.PgStore.ex(u, "INSERT INTO freezes (scope_kind, tenant_id, user_id, active, reason, frozen_by, frozen_by_operator, frozen_at, unfrozen_by, unfrozen_at) " + "VALUES (@p0, @p1, @p2, true, @p3, @p4, @p5::boolean, now(), '', NULL) " + "ON CONFLICT (scope_kind, tenant_id, user_id) DO UPDATE SET active = true, reason = EXCLUDED.reason, " + "frozen_by = EXCLUDED.frozen_by, frozen_by_operator = EXCLUDED.frozen_by_operator, frozen_at = now(), " + "unfrozen_by = '', unfrozen_at = NULL", [key.kind, key.tenantId, key.userId, reason, actor, by])?
-  writeHistory(u, key, "freeze", actor, byOperator, reason)?
+  CloudAgents.PgStore.ex(u, "INSERT INTO freezes (scope_kind, tenant_id, user_id, active, reason, frozen_by, frozen_by_role, frozen_at, unfrozen_by, unfrozen_at) " + "VALUES (@p0, @p1, @p2, true, @p3, @p4, @p5, now(), '', NULL) " + "ON CONFLICT (scope_kind, tenant_id, user_id) DO UPDATE SET active = true, reason = EXCLUDED.reason, " + "frozen_by = EXCLUDED.frozen_by, frozen_by_role = EXCLUDED.frozen_by_role, frozen_at = now(), " + "unfrozen_by = '', unfrozen_at = NULL", [key.kind, key.tenantId, key.userId, reason, actor, placerRole])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = false)
 }
 
-/// Lift the freeze on `key`. `Ok(true)` when it was active and is now lifted,
-/// `Ok(false)` when there was nothing to lift (safe to call twice).
+/// Lift the freeze on `key` as `callerRole` (`operator`, `owner` or `admin`). The
+/// rule "only the placer's role or a higher one" is part of the UPDATE itself, in
+/// the same transaction as the row lock, so it cannot be raced by a concurrent
+/// re-freeze: when the caller outranks nobody the UPDATE matches no row and the
+/// result is `refused`.
 pub func clearFreeze(
-  key: in CloudAgents.Freeze.FreezeKey, actor: in String, byOperator: in Bool
-): Result[Bool, CloudAgents.Db.DbError] {
+  key: in CloudAgents.Freeze.FreezeKey, actor: in String, callerRole: in String
+): Result[LiftResult, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
@@ -247,12 +280,11 @@ pub func clearFreeze(
   val cur = CloudAgents.PgStore.q(u, "SELECT active::text AS a FROM freezes WHERE scope_kind = @p0 AND tenant_id = @p1 AND user_id = @p2 FOR UPDATE", keyParams(key))?
   if cur.length == 0 or col(cur[0], "a") != "true" {
     CloudAgents.PgStore.commit(u)?
-    return Ok(value = false)
+    return Ok(value = LiftResult(lifted = false, refused = false))
   }
-  CloudAgents.PgStore.ex(u, "UPDATE freezes SET active = false, unfrozen_by = @p3, unfrozen_at = now() WHERE scope_kind = @p0 AND tenant_id = @p1 AND user_id = @p2", [key.kind, key.tenantId, key.userId, actor])?
-  writeHistory(u, key, "unfreeze", actor, byOperator, "")?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE freezes SET active = false, unfrozen_by = @p3, unfrozen_at = now() " + "WHERE scope_kind = @p0 AND tenant_id = @p1 AND user_id = @p2 AND active " + "AND " + rankSql("frozen_by_role") + " <= " + rankSql("@p4::text"), [key.kind, key.tenantId, key.userId, actor, callerRole])?
   CloudAgents.PgStore.commit(u)?
-  return Ok(value = true)
+  return Ok(value = LiftResult(lifted = n > 0, refused = n == 0))
 }
 
 /// Invalidate every callback token in `key`'s scope (a freeze stops the agents'

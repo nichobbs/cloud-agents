@@ -18,6 +18,7 @@ import CloudAgents.Audit
 import CloudAgents.Auth
 import CloudAgents.Callbacks
 import CloudAgents.Db
+import CloudAgents.Handlers
 import CloudAgents.Freeze
 import CloudAgents.FreezeHandlers
 import CloudAgents.Jobs
@@ -29,6 +30,7 @@ import CloudAgents.PgStore.SecurityEvents
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.Repository
 import CloudAgents.Scope
+import CloudAgents.SecurityEvents
 import CloudAgents.SessionStore
 
 func live(): Bool {
@@ -287,7 +289,9 @@ test "an organisation owner freezes their own organisation, defaulting to the ac
   assertTrue(body.contains("\"tenantId\":\"" + org + "\""), "the active organisation was used: " + body)
   assertFalse(open(org, owner), "frozen")
   assertTrue(open("personal:" + owner, owner), "their personal tenant is not touched")
-  assertEqualInt(unfreezeCode(req("tenant", "", "")), 200, "they lift it")
+  assertEqualInt(unfreezeCode(req("tenant", "", "")), 403, "a frozen owner cannot lift a freeze that covers them")
+  actAsOperator()
+  assertEqualInt(unfreezeCode(req("tenant", org, "")), 200, "the operator lifts it")
   assertTrue(open(org, owner), "open again")
 }
 
@@ -515,14 +519,14 @@ test "the start path refuses a frozen tenant and a cancelled run, and allows nei
     case Ok(v) -> v
     case Err(e) -> panic(e)
   }
-  match CloudAgents.PgStore.Freezes.setFreeze(k, "tester", false, "t") {
+  match CloudAgents.PgStore.Freezes.setFreeze(k, "tester", "owner", "t") {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
   assertTrue(CloudAgents.PgStore.Freezes.startRefusal(id2, sc).startsWith("frozen:"), "a frozen tenant refuses")
   assertTrue(CloudAgents.PgStore.Freezes.startRefusalFor(id2).startsWith("frozen:"), "also by id")
   assertTrue(CloudAgents.PgStore.Freezes.startRefusalFor("no-such-" + uid()).contains("refusing"), "an unknown session is refused, not allowed")
-  match CloudAgents.PgStore.Freezes.clearFreeze(k, "tester", false) {
+  match CloudAgents.PgStore.Freezes.clearFreeze(k, "tester", "operator") {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
@@ -538,12 +542,12 @@ test "a scheduled job in a frozen tenant is skipped, not run" {
     case Ok(v) -> v
     case Err(e) -> panic(e)
   }
-  match CloudAgents.PgStore.Freezes.setFreeze(k, "tester", false, "t") {
+  match CloudAgents.PgStore.Freezes.setFreeze(k, "tester", "owner", "t") {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
   defer {
-    val _ = CloudAgents.PgStore.Freezes.clearFreeze(k, "tester", false)
+    val _ = CloudAgents.PgStore.Freezes.clearFreeze(k, "tester", "operator")
   }
   val job = CloudAgents.Repository.ScheduledJob(
     id = "job-" + uid(), userId = sc.userId, name = "n", prompt = "p", profileId = "", repoUrl = "https://github.com/a/b",
@@ -570,7 +574,7 @@ test "a secret request is refused while frozen, audited, and works again after t
     case Ok(v) -> v
     case Err(e) -> panic(e)
   }
-  match CloudAgents.PgStore.Freezes.setFreeze(k, "tester", false, "t") {
+  match CloudAgents.PgStore.Freezes.setFreeze(k, "tester", "owner", "t") {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
@@ -597,7 +601,7 @@ test "a secret request is refused while frozen, audited, and works again after t
     case Ok(_) -> assertTrue(false, "delivery must be refused while frozen")
     case Err(e) -> assertEqualInt(e.status, 403, "delivery refused with 403")
   }
-  match CloudAgents.PgStore.Freezes.clearFreeze(k, "tester", false) {
+  match CloudAgents.PgStore.Freezes.clearFreeze(k, "tester", "operator") {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
@@ -605,4 +609,278 @@ test "a secret request is refused while frozen, audited, and works again after t
     case Ok(d) -> assertEqual(d.status, "pending", "after the unfreeze the request is simply still pending")
     case Err(e) -> assertTrue(false, "must work after the unfreeze: " + e.message)
   }
+}
+
+// ─── Role-ranked lifting, frozen callers, tenant-wide freezes ────────────────
+test "a frozen owner or admin cannot lift their own freeze, and an admin cannot lift an owner's" {
+  if not live() {
+    return
+  }
+  val owner = newUser("rk-o")
+  val admin = newUser("rk-a")
+  val member = newUser("rk-m")
+  val org = newOrg(owner)
+  addMember(org, admin, "admin")
+  addMember(org, member, "member")
+  actAs(owner, org, "github_oauth")
+  assertEqualInt(freezeCode(req("user", "", admin)), 200, "an owner freezes the admin")
+  actAs(admin, org, "github_oauth")
+  assertFalse(open(org, admin), "the admin is frozen")
+  assertEqualInt(unfreezeCode(req("user", "", admin)), 403, "a frozen admin cannot lift their own freeze")
+  assertFalse(open(org, admin), "still frozen")
+  actAs(owner, org, "github_oauth")
+  assertEqualInt(freezeCode(req("user", "", member)), 200, "an owner freezes a member")
+  actAs(admin, org, "github_oauth")
+  assertEqualInt(unfreezeCode(req("user", "", member)), 403, "and even if the admin were not frozen, an owner's freeze is not theirs to lift")
+  actAs(owner, org, "github_oauth")
+  assertEqualInt(unfreezeCode(req("user", "", member)), 200, "the owner lifts it")
+  assertEqualInt(unfreezeCode(req("user", "", admin)), 200, "and the admin's")
+  assertTrue(open(org, admin), "the admin is free again")
+}
+
+test "an admin cannot freeze or unfreeze the whole organisation, but an owner can; a frozen owner cannot lift it" {
+  if not live() {
+    return
+  }
+  val owner = newUser("tw-o")
+  val admin = newUser("tw-a")
+  val org = newOrg(owner)
+  addMember(org, admin, "admin")
+  actAs(admin, org, "github_oauth")
+  assertEqualInt(freezeCode(req("tenant", "", "")), 403, "an admin may not freeze the organisation")
+  assertTrue(open(org, owner), "the owners' runs are not killed by an admin")
+  actAs(owner, org, "github_oauth")
+  assertEqualInt(freezeCode(req("tenant", "", "")), 200, "an owner may")
+  assertEqualInt(unfreezeCode(req("tenant", "", "")), 403, "but a frozen owner cannot lift a freeze that covers them")
+  actAsOperator()
+  assertEqualInt(unfreezeCode(req("tenant", org, "")), 200, "the operator does")
+  assertTrue(open(org, owner), "open again")
+}
+
+test "refusal events are capped per actor, so one looping account cannot blind everyone else" {
+  if not live() {
+    return
+  }
+  val owner = newUser("cap-o")
+  val looper = newUser("cap-l")
+  val other = newUser("cap-x")
+  val org = newOrg(owner)
+  addMember(org, looper, "member")
+  addMember(org, other, "member")
+  actAs(looper, org, "github_oauth")
+  var i = 0
+  while i < 14 {
+    val _ = freezeCode(req("tenant", "", ""))
+    i = i + 1
+  }
+  var rows = 0
+  for e in eventsFor(looper, "freeze") {
+    if e.outcome == "failure" {
+      rows = rows + 1
+    }
+  }
+  assertTrue(rows <= CloudAgents.FreezeHandlers.refusalRowsPerActorPerMinute, "at most the per-actor cap of rows: " + toString(rows))
+  assertTrue(rows >= 1, "but the first refusals are recorded")
+  actAs(other, org, "github_oauth")
+  val _ = freezeCode(req("tenant", "", ""))
+  var otherRows = 0
+  for e in eventsFor(other, "freeze") {
+    if e.outcome == "failure" {
+      otherRows = otherRows + 1
+    }
+  }
+  assertEqualInt(otherRows, 1, "another account's refusal is still recorded")
+}
+
+test "isOperatorRequest needs the operator mechanism AND the operator identity" {
+  CloudAgents.Auth.setCurrentUserId(CloudAgents.Auth.operatorUserId())
+  CloudAgents.Auth.setCurrentMechanism("github_oauth")
+  assertFalse(CloudAgents.SecurityEvents.isOperatorRequest(), "the operator's user id under another mechanism is not the operator")
+  CloudAgents.Auth.setCurrentMechanism("open_mode")
+  assertFalse(CloudAgents.SecurityEvents.isOperatorRequest(), "open mode is not the operator token")
+  CloudAgents.Auth.setCurrentMechanism("operator_token")
+  assertTrue(CloudAgents.SecurityEvents.isOperatorRequest(), "the operator token with the operator identity is")
+  CloudAgents.Auth.setCurrentUserId("someone-else")
+  assertFalse(CloudAgents.SecurityEvents.isOperatorRequest(), "the operator mechanism with another identity is not")
+}
+
+// ─── The sweep on organisation sessions, paging and unknown containers ──────
+test "an organisation session's container id is recorded in its own tenant and the sweep stops it" {
+  if not live() {
+    return
+  }
+  val owner = newUser("orgc")
+  val org = newOrg(owner)
+  val sc = CloudAgents.Scope.TenantScope(tenantId = org, userId = owner)
+  val id = "orgc-" + uid()
+  runWith(sc, id, "")
+  // What the runner used to do: update through the owner's PERSONAL scope.
+  match CloudAgents.SessionStore.updateSessionContainerFor(id, CloudAgents.Pg.personalScope(owner), "ctr-wrong-scope") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(containerOf(sc, id), "", "a personal-scope update matches no row of an organisation session")
+  // What the runner does now: the scope on the session's route.
+  val route = match CloudAgents.SessionStore.sessionRouteScope(id) {
+    case Ok(Some(r)) -> r
+    case _ -> panic("the session has a route")
+  }
+  assertEqual(route.tenantId, org, "the route names the organisation")
+  match CloudAgents.SessionStore.updateSessionContainerFor(id, route, "ctr-org-" + id) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(containerOf(sc, id), "ctr-org-" + id, "recorded through the route's scope")
+  val key = match validateKey("tenant", org, "") {
+    case Ok(k) -> k
+    case Err(e) -> panic(e)
+  }
+  val stopped = CloudAgents.FreezeHandlers.sweep(key, FakeStopper(failOn = ""))
+  assertEqualInt(stopped.summary.stopped, 1, "the organisation's container is found and stopped")
+  assertEqualInt(stopped.summary.noContainer, 0, "not mistaken for a run with no container")
+  val failing = CloudAgents.FreezeHandlers.sweep(key, FakeStopper(failOn = "ctr-org-" + id))
+  assertEqualInt(failing.summary.failed, 1, "and a failure to stop it is a failure, not a quiet cancel")
+}
+
+func containerOf(sc: in CloudAgents.Pg.TenantScope, id: in String): String {
+  return match CloudAgents.SessionStore.getSession(id, sc) {
+    case Ok(Some(s)) -> s.containerId
+    case _ -> "<none>"
+  }
+}
+
+func ageSession(sc: in CloudAgents.Pg.TenantScope, id: in String, interval: in String): Unit {
+  val conn = match CloudAgents.Pg.connectService() {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  defer {
+    conn.close()
+  }
+  val tx = match CloudAgents.Pg.beginTenantUnit(conn, sc) {
+    case Ok(t) -> t
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  match CloudAgents.Pg.execIn(tx, "UPDATE sessions SET last_message_at = now() - @p1::interval WHERE id = @p0", [id, interval]) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  match CloudAgents.Pg.commitUnit(tx) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+}
+
+test "a session running long with no container on record is reported unknown, not stopped or cancelled" {
+  if not live() {
+    return
+  }
+  val sc = CloudAgents.Pg.personalScope(newUser("unk"))
+  val lost = "unk-lost-" + uid()
+  val young = "unk-young-" + uid()
+  runWith(sc, lost, "")
+  runWith(sc, young, "")
+  record(sc, lost)
+  record(sc, young)
+  ageSession(sc, lost, "1 hour")
+  val key = match validateKey("tenant", sc.tenantId, "") {
+    case Ok(k) -> k
+    case Err(e) -> panic(e)
+  }
+  val r = CloudAgents.FreezeHandlers.sweep(key, FakeStopper(failOn = ""))
+  assertEqualInt(r.summary.unknown, 1, "the long-running one with no container is unknown")
+  assertEqualInt(r.summary.noContainer, 1, "the young one is mid-start")
+  assertEqualInt(r.summary.stopped, 0, "nothing was stopped")
+  assertTrue(r.unknownSessions.length.toInt() == 1 and r.unknownSessions[0] == lost, "the unknown session is named")
+  assertEqual(runStatus(sc, lost), "running", "its history is NOT claimed cancelled")
+  assertTrue(cancelled(sc, lost), "but its cancel marker is set, so it cannot start a container")
+  assertEqual(runStatus(sc, young), "cancelled", "the mid-start one is cancelled")
+}
+
+test "the sweep pages: a capped call reports truncated and the next call reaches the rest" {
+  if not live() {
+    return
+  }
+  val sc = CloudAgents.Pg.personalScope(newUser("page"))
+  val a = "pg-a-" + uid()
+  val b = "pg-b-" + uid()
+  val c = "pg-c-" + uid()
+  runWith(sc, a, "ctr-" + uid())
+  runWith(sc, b, "ctr-" + uid())
+  runWith(sc, c, "ctr-" + uid())
+  val key = match validateKey("tenant", sc.tenantId, "") {
+    case Ok(k) -> k
+    case Err(e) -> panic(e)
+  }
+  val first = CloudAgents.FreezeHandlers.sweepWith(key, FakeStopper(failOn = ""), 2, CloudAgents.Freeze.stopBudgetMs)
+  assertEqualInt(first.summary.listed, 2, "a cap of two handles two")
+  assertTrue(first.truncated, "and says something was left")
+  val second = CloudAgents.FreezeHandlers.sweepWith(key, FakeStopper(failOn = ""), 2, CloudAgents.Freeze.stopBudgetMs)
+  assertTrue(cancelled(sc, a) and cancelled(sc, b) and cancelled(sc, c), "two calls reach all three: the unhandled one sorts first")
+  assertTrue(second.truncated, "still three matches for a cap of two")
+  val all = CloudAgents.FreezeHandlers.sweepWith(key, FakeStopper(failOn = ""), 3, CloudAgents.Freeze.stopBudgetMs)
+  assertFalse(all.truncated, "a cap that fits everything is not truncated")
+  assertEqualInt(all.summary.listed, 3, "and handles all three")
+}
+
+test "a sweep out of time budget skips the rest and says so" {
+  if not live() {
+    return
+  }
+  val sc = CloudAgents.Pg.personalScope(newUser("budget"))
+  runWith(sc, "bd-" + uid(), "ctr-" + uid())
+  val key = match validateKey("tenant", sc.tenantId, "") {
+    case Ok(k) -> k
+    case Err(e) -> panic(e)
+  }
+  val r = CloudAgents.FreezeHandlers.sweepWith(key, FakeStopper(failOn = ""), 10, (-1).toLong())
+  assertEqualInt(r.summary.skipped, 1, "skipped, not stopped")
+  assertEqualInt(r.summary.stopped, 0, "nothing stopped")
+}
+
+// ─── Enforcement and cancel, from the real handlers ──────────────────────────
+test "a secret delivery poll is refused while frozen even when the request cannot be read" {
+  if not live() {
+    return
+  }
+  val sc = CloudAgents.Pg.personalScope(newUser("sec2"))
+  val id = "sec2-" + uid()
+  runWith(sc, id, "ctr-" + uid())
+  val t = token(sc, id)
+  val k = match validateKey("tenant", sc.tenantId, "") {
+    case Ok(v) -> v
+    case Err(e) -> panic(e)
+  }
+  match CloudAgents.PgStore.Freezes.setFreeze(k, "tester", "owner", "t") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  defer {
+    val _ = CloudAgents.PgStore.Freezes.clearFreeze(k, "tester", "operator")
+  }
+  match CloudAgents.Callbacks.getSecretRequestHandler(id, "no-such-request-" + uid(), "Bearer " + t) {
+    case Ok(_) -> assertTrue(false, "must not deliver")
+    case Err(e) -> assertEqualInt(e.status, 403, "403 from the gate, not a 404 from the missing request")
+  }
+}
+
+test "cancelling a run before its container exists marks it, clears its token and cancels its history" {
+  if not live() {
+    return
+  }
+  val owner = newUser("cx")
+  val sc = CloudAgents.Pg.personalScope(owner)
+  val id = "cx-" + uid()
+  runWith(sc, id, "")
+  record(sc, id)
+  val t = token(sc, id)
+  actAs(owner, sc.tenantId, "github_oauth")
+  match CloudAgents.Handlers.cancelRun(id) {
+    case Ok(_) -> assertTrue(true, "cancel works with no container")
+    case Err(e) -> assertTrue(false, "cancel refused: " + e.message)
+  }
+  assertTrue(cancelled(sc, id), "the cancel marker is set")
+  assertFalse(tokenLive(id, t), "the callback token is dead")
+  assertEqual(runStatus(sc, id), "cancelled", "the run history says cancelled")
+  assertTrue(CloudAgents.PgStore.Freezes.startRefusal(id, sc).contains("cancelled"), "and the start path refuses to start it")
 }

@@ -18,6 +18,6 @@ pub func dockerStopper(): DockerStopper {
 
 impl ContainerStopper for DockerStopper {
   func stopContainer(containerId: in String): Result[Unit, String] {
-    return CloudAgents.Docker.terminateSessionContainer(containerId)
+    return CloudAgents.Docker.terminateSessionContainerFast(containerId)
   }
 }

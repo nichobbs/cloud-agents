@@ -1060,14 +1060,24 @@ func securityEventStatements(): slice[String] {
 /// SELECT `freeze_history`; the startup self-check refuses to serve if it can
 /// change or remove a history row.
 ///
-/// `sessions.cancel_requested` is the cancel marker a run's start path checks
-/// (a cancel that arrives before the container exists); `tryBeginRun` clears it.
+/// The history is written by a TRIGGER on `freezes`, not by application code, so a
+/// direct UPDATE as the service role (which the grant allows) still leaves a row
+/// naming who did it. `frozen_by_role` (`operator`, `owner`, `admin`) is who placed
+/// the freeze; a freeze is lifted only by the same role or a higher one.
+///
+/// `sessions.cancel_requested` is the cancel marker a run's start path checks;
+/// `sessions.run_seq` counts the session's runs (bumped by `tryBeginRun`) so a
+/// cancel aimed at one run cannot cancel the next.
 ///
 /// `list_container_sessions` finds the sessions a freeze must stop, in any tenant:
 /// every RUNNING session (a container may not exist yet) and every WARM one
-/// holding a container, scope keys and container ids only. Like the claim
+/// holding a container, scope keys, container ids and ages only, sessions not yet
+/// handled by a freeze first so a repeated call makes progress. Like the claim
 /// functions it is SECURITY DEFINER, owned by the claimer role, with a fixed
-/// search_path, EXECUTE for the service role only and a bounded limit.
+/// search_path, EXECUTE for the service role only and a bounded limit. It bypasses
+/// row-level security by design (the same risk class as the claim functions): it
+/// takes no caller-supplied tenant to trust, returns no content, and only the
+/// service role can call it.
 func killSwitchStatements(): slice[String] {
   return [
     "CREATE TABLE public.freezes (" + "scope_kind text NOT NULL CHECK (scope_kind IN ('global', 'tenant', 'user')), " +
@@ -1076,7 +1086,7 @@ func killSwitchStatements(): slice[String] {
       "active boolean NOT NULL, " +
       "reason text NOT NULL DEFAULT '', " +
       "frozen_by text NOT NULL DEFAULT '', " +
-      "frozen_by_operator boolean NOT NULL DEFAULT false, " +
+      "frozen_by_role text NOT NULL DEFAULT '' CHECK (frozen_by_role IN ('', 'operator', 'owner', 'admin')), " +
       "frozen_at timestamptz NOT NULL DEFAULT now(), " +
       "unfrozen_by text NOT NULL DEFAULT '', " +
       "unfrozen_at timestamptz, " +
@@ -1094,13 +1104,18 @@ func killSwitchStatements(): slice[String] {
       "user_id text NOT NULL DEFAULT '', " +
       "action text NOT NULL CHECK (action IN ('freeze', 'unfreeze')), " +
       "actor text NOT NULL DEFAULT '', " +
-      "by_operator boolean NOT NULL DEFAULT false, " +
+      "by_role text NOT NULL DEFAULT '', " +
       "reason text NOT NULL DEFAULT '')",
     "CREATE INDEX freeze_history_scope ON public.freeze_history (scope_kind, tenant_id, user_id, id DESC)",
     "REVOKE ALL ON public.freeze_history FROM PUBLIC",
     "GRANT SELECT, INSERT ON public.freeze_history TO cloudagents_app",
+    freezeHistoryTriggerFn(),
+    "CREATE TRIGGER freezes_history AFTER INSERT OR UPDATE ON public.freezes FOR EACH ROW " +
+      "EXECUTE FUNCTION public.freezes_write_history()",
     "ALTER TABLE public.sessions ADD COLUMN cancel_requested boolean NOT NULL DEFAULT false",
+    "ALTER TABLE public.sessions ADD COLUMN run_seq integer NOT NULL DEFAULT 0",
     "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
+    "GRANT SELECT (cancel_requested) ON public.sessions TO cloudagents_claimer",
     "SET ROLE cloudagents_claimer",
     listContainerSessionsFn(),
     "REVOKE ALL ON FUNCTION public.list_container_sessions(text, text, text, integer) FROM PUBLIC",
@@ -1110,14 +1125,39 @@ func killSwitchStatements(): slice[String] {
   ]
 }
 
+/// The history trigger: a row for every freeze (a new active row, or an inactive
+/// one turned active, or a stronger placer role) and every unfreeze. It runs as the
+/// caller (the service role may INSERT into the history), so it adds no privilege.
+func freezeHistoryTriggerFn(): String {
+  return "CREATE FUNCTION public.freezes_write_history() RETURNS trigger LANGUAGE plpgsql " +
+    "SET search_path = pg_catalog, public AS $fn$ BEGIN " +
+    "IF TG_OP = 'INSERT' THEN " +
+    "IF NEW.active THEN INSERT INTO public.freeze_history (scope_kind, tenant_id, user_id, action, actor, by_role, reason) " +
+    "VALUES (NEW.scope_kind, NEW.tenant_id, NEW.user_id, 'freeze', NEW.frozen_by, NEW.frozen_by_role, NEW.reason); END IF; " +
+    "ELSIF NEW.active AND (NOT OLD.active OR NEW.frozen_by_role IS DISTINCT FROM OLD.frozen_by_role) THEN " +
+    "INSERT INTO public.freeze_history (scope_kind, tenant_id, user_id, action, actor, by_role, reason) " +
+    "VALUES (NEW.scope_kind, NEW.tenant_id, NEW.user_id, 'freeze', NEW.frozen_by, NEW.frozen_by_role, NEW.reason); " +
+    "ELSIF OLD.active AND NOT NEW.active THEN " +
+    "INSERT INTO public.freeze_history (scope_kind, tenant_id, user_id, action, actor, by_role, reason) " +
+    "VALUES (NEW.scope_kind, NEW.tenant_id, NEW.user_id, 'unfreeze', NEW.unfrozen_by, NEW.frozen_by_role, ''); " +
+    "ELSIF (NEW.scope_kind, NEW.tenant_id, NEW.user_id) IS DISTINCT FROM (OLD.scope_kind, OLD.tenant_id, OLD.user_id) THEN " +
+    "INSERT INTO public.freeze_history (scope_kind, tenant_id, user_id, action, actor, by_role, reason) " +
+    "VALUES (NEW.scope_kind, NEW.tenant_id, NEW.user_id, CASE WHEN NEW.active THEN 'freeze' ELSE 'unfreeze' END, " +
+    "NEW.frozen_by, NEW.frozen_by_role, 'scope changed'); " +
+    "END IF; RETURN NEW; END $fn$"
+}
+
 func listContainerSessionsFn(): String {
   return "CREATE FUNCTION public.list_container_sessions(p_kind text, p_tenant text, p_user text, p_limit integer) " +
-    "RETURNS TABLE (tenant_id text, id text, user_id text, container_id text, status text) " +
+    "RETURNS TABLE (tenant_id text, id text, user_id text, container_id text, status text, cancel_requested boolean, " +
+    "age_seconds integer) " +
     "LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
-    "SELECT s.tenant_id, s.id, s.user_id, s.container_id, s.status FROM public.sessions AS s " +
+    "SELECT s.tenant_id, s.id, s.user_id, s.container_id, s.status, s.cancel_requested, " +
+    "LEAST(GREATEST(pg_catalog.date_part('epoch', pg_catalog.now() - s.last_message_at), 0), 2000000000)::integer " +
+    "FROM public.sessions AS s " +
     "WHERE (s.status = 'RUNNING' OR (s.status = 'WARM' AND s.container_id <> '')) " +
     "AND (p_kind = 'global' " +
     "OR (p_kind = 'tenant' AND s.tenant_id = p_tenant) " +
     "OR (p_kind = 'user' AND s.user_id = p_user AND (p_tenant = '' OR s.tenant_id = p_tenant))) " +
-    "ORDER BY s.tenant_id, s.id LIMIT LEAST(GREATEST(p_limit, 0), 5000) $fn$"
+    "ORDER BY s.cancel_requested, s.tenant_id, s.id LIMIT LEAST(GREATEST(p_limit, 0), 5001) $fn$"
 }

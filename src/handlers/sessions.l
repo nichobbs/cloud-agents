@@ -1368,7 +1368,7 @@ pub func streamSendMessage(
       }
 
       // Record the run (best-effort bookkeeping; proceed with an empty id).
-      val runId = match CloudAgents.Repository.recordRunStart(id, CloudAgents.Pg.personalScope(userId), text, harness, session.model) {
+      val runId = match CloudAgents.Repository.recordRunStart(id, CloudAgents.Auth.requestScope(), text, harness, session.model) {
         case Ok(rid) -> rid
         case Err(_) -> ""
       }
@@ -1402,8 +1402,8 @@ pub func streamSendMessage(
       match streamResult {
         case Ok(logs) -> {
           if runId.length > 0 {
-            val _ = CloudAgents.Repository.recordRunEnd(runId, CloudAgents.Pg.personalScope(userId), "succeeded")
-            val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Pg.personalScope(userId), id, runId, "succeeded")
+            val _ = CloudAgents.Repository.recordRunEnd(runId, CloudAgents.Auth.requestScope(), "succeeded")
+            val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Auth.requestScope(), id, runId, "succeeded")
             // Session ledger observer (docs/session-ledger.md §10): queue an
             // end-of-run pass if this session is observed. Best-effort.
             CloudAgents.Ledger.Observer.onRunFinished(id)
@@ -1436,8 +1436,8 @@ pub func streamSendMessage(
         }
         case Err(err) -> {
           if runId.length > 0 {
-            val _ = CloudAgents.Repository.recordRunEnd(runId, CloudAgents.Pg.personalScope(userId), "failed")
-            val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Pg.personalScope(userId), id, runId, "failed")
+            val _ = CloudAgents.Repository.recordRunEnd(runId, CloudAgents.Auth.requestScope(), "failed")
+            val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Auth.requestScope(), id, runId, "failed")
             // Session ledger observer (docs/session-ledger.md §10): queue an
             // end-of-run pass if this session is observed. Best-effort.
             CloudAgents.Ledger.Observer.onRunFinished(id)
@@ -1489,9 +1489,17 @@ pub func cancelRun(id: in String): Result[Unit, Web.ApiError] {
       if not isRunning {
         return Err(Web.conflict("no run is in progress for this session"))
       }
-      // Marker first, container id second (see the doc comment above).
-      match CloudAgents.SessionStore.requestCancel(id, CloudAgents.Auth.requestScope()) {
-        case Ok(_) -> ()
+      // Marker first, container id second (see the doc comment above). The marker
+      // carries the number of the run observed running, so a cancel aimed at this
+      // run that lands after the next one began changes nothing.
+      val runSeq = match CloudAgents.SessionStore.currentRunSeq(id, CloudAgents.Auth.requestScope()) {
+        case Ok(Some(n)) -> n
+        case Ok(None) -> return Err(Web.conflict("no run is in progress for this session"))
+        case Err(e) -> return Err(Web.internalError("run lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
+      }
+      match CloudAgents.SessionStore.requestCancelRun(id, CloudAgents.Auth.requestScope(), runSeq) {
+        case Ok(true) -> ()
+        case Ok(false) -> return Err(Web.conflict("the run ended or a new one began; nothing was cancelled"))
         case Err(e) -> return Err(Web.internalError("failed to record the cancel: " + CloudAgents.Db.dbErrorMessage(e)))
       }
       val containerId = match getSession(id, CloudAgents.Auth.requestScope()) {
@@ -1508,7 +1516,7 @@ pub func cancelRun(id: in String): Result[Unit, Web.ApiError] {
       // the event rather than emit one with an empty run_id (same rationale as
       // #256). There is at most one 'running' row per session.
       var runId = ""
-      match CloudAgents.Repository.listRuns(id, CloudAgents.Pg.personalScope(userId)) {
+      match CloudAgents.Repository.listRuns(id, CloudAgents.Auth.requestScope()) {
         case Ok(runs) -> {
           var k = 0
           while k < runs.length and runId.length == 0 {
@@ -1527,11 +1535,11 @@ pub func cancelRun(id: in String): Result[Unit, Web.ApiError] {
         }
       }
       // No container to wait for (or it is gone): record the cancel.
-      val _ = CloudAgents.Repository.finishSessionRuns(id, CloudAgents.Pg.personalScope(userId), "cancelled")
+      val _ = CloudAgents.Repository.finishSessionRuns(id, CloudAgents.Auth.requestScope(), "cancelled")
       // A cancel is a run completion too — notify like succeeded/failed
       // (#252), but only with a real run id (#258).
       if runId.length > 0 {
-        val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Pg.personalScope(userId), id, runId, "cancelled")
+        val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Auth.requestScope(), id, runId, "cancelled")
         // Session ledger observer (docs/session-ledger.md §10): queue an
         // end-of-run pass if this session is observed. Best-effort.
         CloudAgents.Ledger.Observer.onRunFinished(id)

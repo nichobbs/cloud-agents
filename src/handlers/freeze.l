@@ -23,6 +23,7 @@ import CloudAgents.Db
 import CloudAgents.Freeze
 import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.Orgs
+import CloudAgents.PgStore.SecurityEvents
 import CloudAgents.Repository
 import CloudAgents.Scope
 import CloudAgents.SecurityEvents
@@ -88,6 +89,12 @@ pub record SweepResult {
   pub summary: CloudAgents.Freeze.StopSummary
   pub tokensInvalidated: Int
   pub listError: String
+  /// More sessions matched than one sweep handles: call again (the sessions
+  /// already handled sort last, so the next call reaches the rest).
+  pub truncated: Bool
+  /// Ids of sessions running with no recorded container (first 50): look for their
+  /// container on the Docker host (docs/kill-switch.md).
+  pub unknownSessions: slice[String]
 }
 
 func str(s: in String): String {
@@ -123,6 +130,16 @@ func activeJson(f: in CloudAgents.Freeze.ActiveFreeze): String {
     "}"
 }
 
+func quotedList(items: in slice[String]): String {
+  var acc = ""
+  var first = true
+  for i in items {
+    acc = if first { str(i) } else { acc + "," + str(i) }
+    first = false
+  }
+  return acc
+}
+
 pub func summaryJson(r: in SweepResult): String {
   val s = r.summary
   return "{\"listed\":" + toString(s.listed) + ",\"stopped\":" + toString(s.stopped) + ",\"failed\":" + toString(s.failed) +
@@ -130,21 +147,38 @@ pub func summaryJson(r: in SweepResult): String {
     toString(s.noContainer) +
     ",\"skipped\":" +
     toString(s.skipped) +
+    ",\"unknown\":" +
+    toString(s.unknown) +
     ",\"tokensInvalidated\":" +
     toString(r.tokensInvalidated) +
-    ",\"listError\":" +
+    ",\"truncated\":" +
+    boolJson(r.truncated) +
+    ",\"unknownSessions\":[" +
+    quotedList(r.unknownSessions) +
+    "],\"listError\":" +
     str(r.listError) +
     "}"
 }
 
 // ─── The sweep ───────────────────────────────────────────────────────────────
+/// Stop everything in `key`'s scope, with the production cap and time budget.
+pub func sweep(key: in CloudAgents.Freeze.FreezeKey, stopper: in ContainerStopper): SweepResult {
+  return sweepWith(key, stopper, CloudAgents.Freeze.maxSweep, CloudAgents.Freeze.stopBudgetMs)
+}
+
 /// Stop everything in `key`'s scope. Idempotent and safe to repeat: tokens are
 /// cleared, each session's cancel marker is set (a run that has no container yet
 /// never starts one), and each container is stopped. One session's failure never
-/// stops the rest; a time budget (`stopBudgetMs`) leaves the remainder `skipped`
-/// for the next call.
-pub func sweep(key: in CloudAgents.Freeze.FreezeKey, stopper: in ContainerStopper): SweepResult {
+/// stops the rest. At most `cap` sessions are handled (the store is asked for one
+/// more, to know whether `truncated`), those not yet handled first, and a time
+/// budget leaves the remainder `skipped` for the next call. A session that has run
+/// longer than the start grace with NO container id on record is `unknown`: the
+/// sweep cannot find its container, and says so rather than calling it stopped.
+pub func sweepWith(
+  key: in CloudAgents.Freeze.FreezeKey, stopper: in ContainerStopper, cap: in Int, budgetMs: in Long
+): SweepResult {
   var summary = CloudAgents.Freeze.emptySummary()
+  var unknownIds: slice[String] = []
   var tokens = 0
   match CloudAgents.PgStore.Freezes.invalidateTokensInScope(key) {
     case Ok(n) -> {
@@ -152,28 +186,46 @@ pub func sweep(key: in CloudAgents.Freeze.FreezeKey, stopper: in ContainerStoppe
     }
     case Err(e) -> println("ERROR: kill switch: could not invalidate callback tokens: " + CloudAgents.Db.dbErrorMessage(e))
   }
-  val refs = match CloudAgents.PgStore.Freezes.sessionsInScope(key, CloudAgents.Freeze.maxSweep) {
+  val listed = match CloudAgents.PgStore.Freezes.sessionsInScope(key, cap + 1) {
     case Ok(v) -> v
     case Err(e) -> {
       println("ERROR: kill switch: could not list sessions to stop: " + CloudAgents.Db.dbErrorMessage(e))
-      return SweepResult(summary = summary, tokensInvalidated = tokens, listError = "could not list running sessions")
+      return SweepResult(
+        summary = summary, tokensInvalidated = tokens, listError = "could not list running sessions",
+        truncated = false, unknownSessions = unknownIds
+      )
     }
   }
+  val truncated = CloudAgents.Freeze.batchTruncated(listed.length.toInt(), cap)
   val started = CloudAgents.Repository.nowMillisLong()
-  for r in refs {
-    if CloudAgents.Repository.nowMillisLong() - started > CloudAgents.Freeze.stopBudgetMs {
+  var handled = 0
+  for r in listed {
+    if handled >= cap {
+      // The extra row that only told us there was more.
+    } else if CloudAgents.Repository.nowMillisLong() - started > budgetMs {
       summary = CloudAgents.Freeze.addSkipped(summary)
+      handled = handled + 1
     } else {
+      handled = handled + 1
       val sc = CloudAgents.Scope.TenantScope(tenantId = r.tenantId, userId = r.userId)
       match CloudAgents.SessionStore.requestCancel(r.id, sc) {
         case Ok(_) -> ()
         case Err(e) -> println("WARNING: kill switch: could not mark session " + r.id + " cancelled: " + CloudAgents.Db.dbErrorMessage(e))
       }
       if r.containerId.length == 0 {
-        // Mid-start: no container to stop. The cancel marker and the freeze check on
-        // the start path keep one from ever being started.
-        val _ = CloudAgents.Repository.finishSessionRuns(r.id, sc, "cancelled")
-        summary = CloudAgents.Freeze.addNoContainer(summary)
+        if CloudAgents.Freeze.isUnknownNoContainer(r.containerId, r.ageSeconds) {
+          // Running for a long time with no container on record: the sweep cannot
+          // find it. Not "stopped", not "cancelled": reported for the operator.
+          summary = CloudAgents.Freeze.addUnknown(summary)
+          if unknownIds.length.toInt() < 50 {
+            unknownIds = unknownIds.append(r.id)
+          }
+        } else {
+          // Mid-start: no container to stop yet. The cancel marker and the freeze
+          // check on the start path keep one from ever being started.
+          val _ = CloudAgents.Repository.finishSessionRuns(r.id, sc, "cancelled")
+          summary = CloudAgents.Freeze.addNoContainer(summary)
+        }
       } else {
         match stopper.stopContainer(r.containerId) {
           case Ok(_) -> {
@@ -188,7 +240,9 @@ pub func sweep(key: in CloudAgents.Freeze.FreezeKey, stopper: in ContainerStoppe
       }
     }
   }
-  return SweepResult(summary = summary, tokensInvalidated = tokens, listError = "")
+  return SweepResult(
+    summary = summary, tokensInvalidated = tokens, listError = "", truncated = truncated, unknownSessions = unknownIds
+  )
 }
 
 // ─── Resolving the request ───────────────────────────────────────────────────
@@ -199,6 +253,9 @@ record Caller {
   tenantId: String
   isOperator: Bool
   role: String
+  /// A freeze applies to the caller right now (or its state cannot be read): such a
+  /// caller may not unfreeze anything unless they are the operator.
+  frozen: Bool
 }
 
 func readCaller(): Result[Caller, Web.ApiError] {
@@ -211,13 +268,15 @@ func readCaller(): Result[Caller, Web.ApiError] {
       case Err(e) -> return Err(error = dbFailure(e))
     }
   }
+  val frozen = not isOp and not CloudAgents.PgStore.Freezes.gate(sc.tenantId, sc.userId).allowed
   return Ok(
     value = Caller(
       userId = sc.userId,
       actor = CloudAgents.SecurityEvents.actorLabel(sc.userId),
       tenantId = sc.tenantId,
       isOperator = isOp,
-      role = role
+      role = role,
+      frozen = frozen
     )
   )
 }
@@ -257,12 +316,32 @@ func eventTenant(key: in CloudAgents.Freeze.FreezeKey): String {
 /// one of its active members (they were refused a right they lack); any other
 /// refusal has no tenant, so a stranger can never write into another organisation's
 /// trail (the same rule as `recordOrgRefusal`).
+/// At most this many refusal rows per actor per minute reach the audit table; the
+/// rest are still written to stdout. One account looping on refused calls cannot
+/// exhaust the table's global failure budget and blind everyone else's failures.
+pub val refusalRowsPerActorPerMinute: Int = 10
+
 func auditRefused(
   action: in CloudAgents.Audit.Action, key: in CloudAgents.Freeze.FreezeKey, caller: in Caller, a: in CloudAgents.Freeze.Authz
 ): Unit {
   val member = caller.role.length > 0 and a.kind == "forbidden"
   val tenant = if member { caller.tenantId } else { "" }
   val reason = if a.kind == "forbidden" { CloudAgents.Audit.RsNotAllowed } else { CloudAgents.Audit.RsInvalid }
+  val recent = match CloudAgents.PgStore.SecurityEvents.recentRefusalsByActor(
+    CloudAgents.Audit.sanitize(caller.actor, CloudAgents.Audit.maxActorLen)
+  ) {
+    case Ok(n) -> n
+    case Err(_) -> 0
+  }
+  if recent >= refusalRowsPerActorPerMinute {
+    val ev = CloudAgents.Audit.newEvent(
+      tenant, caller.actor, action, CloudAgents.Freeze.targetLabel(key), CloudAgents.Audit.OutFailure, reason,
+      CloudAgents.Audit.parseMechanism(CloudAgents.Auth.currentMechanism()), CloudAgents.Auth.currentSource(),
+      CloudAgents.Auth.currentUserAgent()
+    )
+    println(CloudAgents.Audit.eventLine(ev, "actor_capped"))
+    return ()
+  }
   CloudAgents.SecurityEvents.record(
     tenant, caller.actor, action, CloudAgents.Freeze.targetLabel(key), CloudAgents.Audit.OutFailure, reason
   )
@@ -275,12 +354,12 @@ pub func freezeHandler(req: in FreezeRequest, stopper: in ContainerStopper): Res
   val caller = readCaller()?
   val key = keyOf(req, caller)?
   val targetRole = targetRoleOf(key, caller)?
-  val a = CloudAgents.Freeze.authorize(caller.isOperator, caller.role, caller.tenantId, key, targetRole, false, false)
+  val a = CloudAgents.Freeze.authorize(caller.isOperator, caller.role, caller.tenantId, key, targetRole, "", false, caller.frozen)
   if not a.allowed {
     auditRefused(CloudAgents.Audit.ActFreeze, key, caller, a)
     return Err(error = refusal(a))
   }
-  val already = match CloudAgents.PgStore.Freezes.setFreeze(key, caller.actor, caller.isOperator, CloudAgents.Freeze.cleanReason(req.reason)) {
+  val already = match CloudAgents.PgStore.Freezes.setFreeze(key, caller.actor, CloudAgents.Freeze.placerRole(caller.isOperator, caller.role), CloudAgents.Freeze.cleanReason(req.reason)) {
     case Ok(was) -> was
     case Err(e) -> return Err(error = dbFailure(e))
   }
@@ -307,20 +386,29 @@ pub func unfreezeHandler(req: in FreezeRequest): Result[String, Web.ApiError] {
   val caller = readCaller()?
   val key = keyOf(req, caller)?
   val targetRole = targetRoleOf(key, caller)?
-  val placedByOperator = match CloudAgents.PgStore.Freezes.currentState(key) {
-    case Ok(Some(f)) -> f.byOperator
-    case Ok(None) -> false
+  val placedBy = match CloudAgents.PgStore.Freezes.currentState(key) {
+    case Ok(Some(f)) -> f.placedByRole
+    case Ok(None) -> ""
     case Err(e) -> return Err(error = dbFailure(e))
   }
-  val a = CloudAgents.Freeze.authorize(caller.isOperator, caller.role, caller.tenantId, key, targetRole, placedByOperator, true)
+  val a = CloudAgents.Freeze.authorize(caller.isOperator, caller.role, caller.tenantId, key, targetRole, placedBy, true, caller.frozen)
   if not a.allowed {
     auditRefused(CloudAgents.Audit.ActUnfreeze, key, caller, a)
     return Err(error = refusal(a))
   }
-  val lifted = match CloudAgents.PgStore.Freezes.clearFreeze(key, caller.actor, caller.isOperator) {
+  // The role rule is part of the UPDATE too (PgStore.Freezes.clearFreeze), so a
+  // freeze re-placed by a higher role between the read above and this write is
+  // not lifted.
+  val result = match CloudAgents.PgStore.Freezes.clearFreeze(key, caller.actor, CloudAgents.Freeze.placerRole(caller.isOperator, caller.role)) {
     case Ok(b) -> b
     case Err(e) -> return Err(error = dbFailure(e))
   }
+  if result.refused {
+    val raced = CloudAgents.Freeze.Authz(allowed = false, kind = "forbidden", message = "this freeze was placed by a higher role; only that role or the operator can lift it")
+    auditRefused(CloudAgents.Audit.ActUnfreeze, key, caller, raced)
+    return Err(error = refusal(raced))
+  }
+  val lifted = result.lifted
   if lifted {
     CloudAgents.SecurityEvents.record(
       eventTenant(key), caller.actor, CloudAgents.Audit.ActUnfreeze, CloudAgents.Freeze.targetLabel(key),
