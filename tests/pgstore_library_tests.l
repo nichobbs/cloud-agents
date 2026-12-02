@@ -151,7 +151,7 @@ test "network policy fails closed for a missing profile and tools fail open" {
   }
   migrate()
   val sc = fresh()
-  assertEqual(str(CloudAgents.PgStore.Library.profileNetworkPolicy(sc, "")), "full", "no profile means full")
+  assertEqual(str(CloudAgents.PgStore.Library.profileNetworkPolicy(sc, "")), "restricted", "no profile gets the default-deny policy")
   assertEqual(str(CloudAgents.PgStore.Library.profileNetworkPolicy(sc, "gone")), "none", "missing profile fails closed")
   assertEqual(
     str(CloudAgents.PgStore.Library.enabledToolsForProfile(sc, "gone")),

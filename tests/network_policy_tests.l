@@ -22,6 +22,8 @@ test "networkModeForPolicy maps policies to a Docker NetworkMode" {
 }
 
 test "proxyEnvForPolicy only emits proxy vars for restricted, when a proxy is set" {
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_CALLBACK_API_URL", "http://api:8080")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_EGRESS_PROXY", "")
   assertTrue(proxyEnvForPolicy("full").length == 0, "'full' gets no proxy vars")
   assertTrue(proxyEnvForPolicy("none").length == 0, "'none' gets no proxy vars")
@@ -29,9 +31,18 @@ test "proxyEnvForPolicy only emits proxy vars for restricted, when a proxy is se
   // With a proxy configured, restricted emits the four proxy vars (#303).
   Env.SetEnvironmentVariable("CLOUD_AGENTS_EGRESS_PROXY", "http://proxy:3128")
   val vars = proxyEnvForPolicy("restricted")
-  assertTrue(vars.length == 4, "'restricted' with a proxy emits four proxy vars")
+  assertEqualInt(vars.length.toInt(), 7, "'restricted' with a proxy emits the four proxy vars, NO_PROXY twice and NODE_USE_ENV_PROXY")
   assertEqual(vars[0], "HTTP_PROXY=http://proxy:3128", "first var is HTTP_PROXY")
+  assertEqual(vars[4], "NO_PROXY=api,proxy,localhost,127.0.0.1", "NO_PROXY keeps the callback API and the proxy direct")
+  assertEqual(vars[5], "no_proxy=api,proxy,localhost,127.0.0.1", "lower-case twin")
+  assertEqual(vars[6], "NODE_USE_ENV_PROXY=1", "Node's own fetch honours the proxy variables")
+  // With no profile the policy is the deployment default (restricted), so it gets them too.
+  assertEqualInt(proxyEnvForPolicy("").length.toInt(), 7, "no profile gets the restricted proxy vars")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_EGRESS_NO_PROXY", "internal.example, 10.1.2.3")
+  assertEqual(proxyEnvForPolicy("restricted")[4], "NO_PROXY=api,proxy,localhost,127.0.0.1,internal.example,10.1.2.3", "operator additions are appended, trimmed")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_EGRESS_NO_PROXY", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_EGRESS_PROXY", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_CALLBACK_API_URL", "")
 }
 
 // runnerDnsServers: the explicit-DNS override for the default-bridge
@@ -48,8 +59,13 @@ test "runnerDnsServers only applies to the 'full'/default policy, and is operato
   assertEqual(defaults[0], "1.1.1.1", "first default is Cloudflare's primary resolver")
   assertEqual(defaults[1], "1.0.0.1", "second default is Cloudflare's secondary resolver")
 
-  // An empty policy string (no profile) is treated the same as 'full'.
-  assertEqualInt(runnerDnsServers("").length.toInt(), 2, "no profile behaves like 'full'")
+  // An empty policy string (no profile) takes the deployment default, restricted,
+  // whose network has its own DNS: no override.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
+  assertEqualInt(runnerDnsServers("").length.toInt(), 0, "no profile is restricted by default: no DNS override")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "full")
+  assertEqualInt(runnerDnsServers("").length.toInt(), 2, "an operator who sets the default to full gets the full policy's DNS")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
 
   // Operator override wins over the default list.
   Env.SetEnvironmentVariable("CLOUD_AGENTS_RUNNER_DNS", "9.9.9.9,8.8.4.4")
@@ -317,4 +333,80 @@ test "resolveHostAddresses / isBlockedResolvedHost fail closed on a resolution e
     isBlockedResolvedHost(makeOverlongHost()),
     "a host that cannot be resolved is treated as blocked (fail closed), not allowed through"
   )
+}
+
+// ─── Default-deny egress (docs/egress-policy.md) ─────────────────────────────
+test "the default network policy parses strictly and fails closed, never to full" {
+  assertEqual(defaultNetworkPolicyFrom(""), "restricted", "unset is restricted")
+  assertEqual(defaultNetworkPolicyFrom("restricted"), "restricted", "restricted")
+  assertEqual(defaultNetworkPolicyFrom("none"), "none", "an operator may default to none")
+  assertEqual(defaultNetworkPolicyFrom("full"), "full", "an operator may explicitly default to full")
+  assertEqual(defaultNetworkPolicyFrom("Full"), "restricted", "case matters: a near-miss is not full")
+  assertEqual(defaultNetworkPolicyFrom(" full"), "restricted", "padding is not full")
+  assertEqual(defaultNetworkPolicyFrom("ful"), "restricted", "a typo is restricted")
+  assertEqual(defaultNetworkPolicyFrom("open"), "restricted", "garbage is restricted")
+  assertEqual(defaultNetworkPolicyFrom("1"), "restricted", "a truthy value is not full")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
+  assertEqual(defaultNetworkPolicy(), "restricted", "the running default is restricted")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "bogus")
+  assertEqual(defaultNetworkPolicy(), "restricted", "an unrecognised setting fails closed")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "none")
+  assertEqual(defaultNetworkPolicy(), "none", "none is honoured")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
+}
+
+test "the effective policy: empty takes the default, known words stand, unknown words fail closed to none" {
+  assertEqual(effectivePolicyWith("", "restricted"), "restricted", "empty is the default")
+  assertEqual(effectivePolicyWith("", "none"), "none", "empty follows a none default")
+  assertEqual(effectivePolicyWith("full", "restricted"), "full", "an explicit profile full is honoured")
+  assertEqual(effectivePolicyWith("none", "restricted"), "none", "an explicit profile none is honoured")
+  assertEqual(effectivePolicyWith("restricted", "full"), "restricted", "an explicit profile restricted beats a full default")
+  assertEqual(effectivePolicyWith("fully", "restricted"), "none", "an unknown profile word is none, never full")
+  assertEqual(effectivePolicyWith("FULL", "restricted"), "none", "case matters for a stored value too")
+  assertTrue(isKnownPolicy("full") and isKnownPolicy("none") and isKnownPolicy("restricted"), "three words")
+  assertFalse(isKnownPolicy(""), "empty is not a word")
+}
+
+test "a session with no profile resolves to default-deny, and only an explicit full reaches the default bridge" {
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_RESTRICTED_NETWORK", "")
+  assertEqual(networkModeForPolicy(""), "none", "no profile and no egress network fails closed to none, not the bridge")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_RESTRICTED_NETWORK", "egress-net")
+  assertEqual(networkModeForPolicy(""), "egress-net", "no profile joins the restricted network")
+  assertEqual(networkModeForPolicy("restricted"), "egress-net", "explicit restricted joins it")
+  assertEqual(networkModeForPolicy("full"), "", "an explicit full profile keeps the default bridge")
+  assertEqual(networkModeForPolicy("none"), "none", "none stays none")
+  assertEqual(networkModeForPolicy("whatever"), "none", "an unknown policy is isolated, never the bridge")
+  assertEqual(networkModeForPolicy("Full"), "none", "a miscased full is isolated")
+  // An unrecognised deployment default is restricted, not full.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "yes please")
+  assertEqual(networkModeForPolicy(""), "egress-net", "a bad default setting fails closed to restricted")
+  // An operator can still choose the old behaviour explicitly.
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "full")
+  assertEqual(networkModeForPolicy(""), "", "an explicit full default restores the bridge")
+  assertEqual(networkModeForPolicy("restricted"), "egress-net", "a profile can still pick restricted under a full default")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "none")
+  assertEqual(networkModeForPolicy(""), "none", "a none default isolates")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_RESTRICTED_NETWORK", "")
+}
+
+test "the callback-aware mode resolves the default first" {
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "none")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_CALLBACK_NETWORK", "cb-net")
+  assertEqual(networkModeForPolicyWithCallbacks("", true), "cb-net", "a none default joins the callback network when enabled")
+  assertEqual(networkModeForPolicyWithCallbacks("", false), "none", "and stays none when callbacks are off")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_CALLBACK_NETWORK", "")
+}
+
+test "hostOfUrl and noProxyList build the direct-connection list" {
+  assertEqual(hostOfUrl("http://api:8080"), "api", "host and port")
+  assertEqual(hostOfUrl("http://api:8080/x/y"), "api", "with a path")
+  assertEqual(hostOfUrl("https://user:pw@host.example/p"), "host.example", "userinfo is dropped")
+  assertEqual(hostOfUrl("http://[::1]:80/"), "::1", "an IPv6 literal")
+  assertEqual(hostOfUrl("api"), "api", "no scheme")
+  assertEqual(hostOfUrl(""), "", "empty")
+  assertEqual(noProxyList("http://api:8080", "http://egress-proxy:3128", ""), "api,egress-proxy,localhost,127.0.0.1", "defaults")
+  assertEqual(noProxyList("", "", " a , ,b"), "localhost,127.0.0.1,a,b", "extras trimmed, blanks dropped")
 }

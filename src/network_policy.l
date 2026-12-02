@@ -13,17 +13,73 @@ import Std.Core
 import extern System.Environment as Env
 import extern System.String as DotNetString
 
-/// Docker NetworkMode for a profile's network policy. "none" fully isolates the
-/// container; "full" (and no profile) keeps the default bridge (full egress).
+// ─── Default-deny egress (docs/egress-policy.md) ─────────────────────────────
+//
+// A session's network policy is one of three words: `restricted` (the
+// allowlisting proxy on an internal Docker network), `none` (no network) and
+// `full` (the default bridge, unrestricted egress). `full` is an EXPLICIT opt-in:
+// no profile, an empty policy and an unrecognised value never become it.
+
+/// The three policy words.
+pub func isKnownPolicy(p: in String): Bool {
+  return p == "restricted" or p == "none" or p == "full"
+}
+
+/// The policy a session with no profile (or a profile with an empty policy) gets,
+/// from the raw `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY` value: unset or empty is
+/// `restricted`; exactly `restricted`, `none` or `full` is itself (an operator may
+/// choose any of them, `full` being a deliberate opt-out of default-deny); anything
+/// else (a typo, a different case, padding) FAILS CLOSED to `restricted`, never to
+/// `full`.
+pub func defaultNetworkPolicyFrom(raw: in String): String {
+  if isKnownPolicy(raw) {
+    return raw
+  }
+  return "restricted"
+}
+
+/// `defaultNetworkPolicyFrom` for the running configuration.
+pub func defaultNetworkPolicy(): String {
+  val raw = Env.GetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY")
+  if DotNetString.IsNullOrEmpty(raw) {
+    return "restricted"
+  }
+  return defaultNetworkPolicyFrom(raw)
+}
+
+/// The policy a session really gets, given what was stored (`raw`: "" for none)
+/// and the deployment default: empty is the default; a known word is itself; an
+/// UNKNOWN word (never written by the API, which validates, but possible through a
+/// bad row or a future value) fails closed to `none`, never `full`.
+pub func effectivePolicyWith(raw: in String, defaultPolicy: in String): String {
+  if raw.length == 0 {
+    return defaultPolicy
+  }
+  if isKnownPolicy(raw) {
+    return raw
+  }
+  return "none"
+}
+
+/// `effectivePolicyWith` using the configured default.
+pub func effectivePolicy(raw: in String): String {
+  return effectivePolicyWith(raw, defaultNetworkPolicy())
+}
+
+/// Docker NetworkMode for a session's network policy. `""` (a policy with no
+/// words, i.e. no profile) takes the deployment default (`restricted` unless
+/// configured); "none" fully isolates the container; "full" keeps the default
+/// bridge (full egress) and is reached ONLY by an explicit "full".
 ///
 /// "restricted" must never fall through to full egress (#247). If the operator
 /// has provisioned an egress network — CLOUD_AGENTS_RESTRICTED_NETWORK, a Docker
-/// network (typically created `--internal`) whose only route out is an
-/// allowlisting proxy — the container joins it; otherwise "restricted" fails
-/// closed to full isolation ("none") rather than the default bridge. This is
-/// network-level enforcement: the advisory HTTP(S)_PROXY vars from
+/// network (`internal: true`) whose only route out is an allowlisting proxy (the
+/// compose stacks in deploy/ ship one) — the container joins it; otherwise
+/// "restricted" fails closed to full isolation ("none") rather than the default
+/// bridge. This is network-level enforcement: the advisory HTTP(S)_PROXY vars from
 /// proxyEnvForPolicy alone don't restrict anything (a process can ignore them).
-pub func networkModeForPolicy(policy: in String): String {
+pub func networkModeForPolicy(policyRaw: in String): String {
+  val policy = effectivePolicy(policyRaw)
   if policy == "none" {
     return "none"
   }
@@ -37,22 +93,93 @@ pub func networkModeForPolicy(policy: in String): String {
   return ""
 }
 
+/// The host part of a URL (`http://api:8080/x` is `api`, `https://[::1]:1` is
+/// `::1`), "" when there is none. Only for building NO_PROXY.
+pub func hostOfUrl(url: in String): String {
+  var rest = url
+  val schemeAt = rest.indexOf("://")
+  if schemeAt >= 0 {
+    rest = rest.substring(schemeAt + 3, rest.length - schemeAt - 3)
+  }
+  val slash = rest.indexOf("/")
+  if slash >= 0 {
+    rest = rest.substring(0, slash)
+  }
+  val at = rest.indexOf("@")
+  if at >= 0 {
+    rest = rest.substring(at + 1, rest.length - at - 1)
+  }
+  if rest.startsWith("[") {
+    val close = rest.indexOf("]")
+    if close > 0 {
+      return rest.substring(1, close - 1)
+    }
+    return ""
+  }
+  val colon = rest.indexOf(":")
+  if colon >= 0 {
+    rest = rest.substring(0, colon)
+  }
+  return rest
+}
+
+/// The NO_PROXY list a restricted container gets: the callback API's host (it is
+/// reached directly over the internal network, not through the proxy), the proxy
+/// itself, loopback, and anything the operator adds in CLOUD_AGENTS_EGRESS_NO_PROXY.
+pub func noProxyList(callbackUrl: in String, proxyUrl: in String, extra: in String): String {
+  var parts: slice[String] = []
+  val cb = hostOfUrl(callbackUrl)
+  if cb.length > 0 {
+    parts = parts.append(cb)
+  }
+  val px = hostOfUrl(proxyUrl)
+  if px.length > 0 {
+    parts = parts.append(px)
+  }
+  parts = parts.append("localhost")
+  parts = parts.append("127.0.0.1")
+  val more = splitByComma(extra)
+  for m in more {
+    parts = parts.append(m)
+  }
+  var joined = ""
+  for part in parts {
+    joined = if joined.length == 0 { part } else { joined + "," + part }
+  }
+  return joined
+}
+
 /// Proxy env vars for the 'restricted' network policy: point the container at
-/// the egress proxy named by CLOUD_AGENTS_EGRESS_PROXY, if configured. These
-/// are a convenience for proxy-aware clients on top of the network-level
-/// enforcement in networkModeForPolicy (which fails closed to full isolation
-/// when no restricted network is configured) — they do not themselves restrict
-/// egress. With no proxy configured the container gets no proxy vars.
-pub func proxyEnvForPolicy(policy: in String): slice[String] {
+/// the egress proxy named by CLOUD_AGENTS_EGRESS_PROXY, if configured, with a
+/// NO_PROXY that keeps the callback API direct, and NODE_USE_ENV_PROXY=1 so Node's
+/// own fetch (the Node-based harness CLIs) honours the variables. These are a
+/// convenience for proxy-aware clients on top of the network-level enforcement in
+/// networkModeForPolicy (which fails closed to full isolation when no restricted
+/// network is configured) — they do not themselves restrict egress. With no proxy
+/// configured the container gets no proxy vars.
+pub func proxyEnvForPolicy(policyRaw: in String): slice[String] {
   val empty: slice[String] = []
-  if policy != "restricted" {
+  if effectivePolicy(policyRaw) != "restricted" {
     return empty
   }
   val proxy = Env.GetEnvironmentVariable("CLOUD_AGENTS_EGRESS_PROXY")
   if DotNetString.IsNullOrEmpty(proxy) {
     return empty
   }
-  return ["HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "http_proxy=" + proxy, "https_proxy=" + proxy]
+  var extra = Env.GetEnvironmentVariable("CLOUD_AGENTS_EGRESS_NO_PROXY")
+  if DotNetString.IsNullOrEmpty(extra) {
+    extra = ""
+  }
+  val noProxy = noProxyList(callbackApiUrl(), proxy, extra)
+  return [
+    "HTTP_PROXY=" + proxy,
+    "HTTPS_PROXY=" + proxy,
+    "http_proxy=" + proxy,
+    "https_proxy=" + proxy,
+    "NO_PROXY=" + noProxy,
+    "no_proxy=" + noProxy,
+    "NODE_USE_ENV_PROXY=1"
+  ]
 }
 
 func isTrimmableSpace(c: in String): Bool {
@@ -128,9 +255,11 @@ func splitByComma(s: in String): slice[String] {
 /// pre-existing, un-pinned behavior — also the right choice for a host with
 /// a working custom/corporate/split-horizon resolver this override would
 /// otherwise shadow). Defaults to Cloudflare's public resolvers when unset.
-pub func runnerDnsServers(policy: in String): slice[String] {
+pub func runnerDnsServers(policyRaw: in String): slice[String] {
   val empty: slice[String] = []
-  if policy == "restricted" or policy == "none" {
+  // Only an effective "full" lands on the default bridge; no profile now defaults
+  // to the restricted network, which has its own DNS.
+  if effectivePolicy(policyRaw) != "full" {
     return empty
   }
   val override = Env.GetEnvironmentVariable("CLOUD_AGENTS_RUNNER_DNS")
@@ -208,7 +337,8 @@ pub func callbackApiUrl(): String {
 /// wants restricted sessions to reach the callback API adds the callback
 /// origin to their existing egress allowlist, same as any other required
 /// egress).
-pub func networkModeForPolicyWithCallbacks(policy: in String, callbacksEnabled: in Bool): String {
+pub func networkModeForPolicyWithCallbacks(policyRaw: in String, callbacksEnabled: in Bool): String {
+  val policy = effectivePolicy(policyRaw)
   if callbacksEnabled and policy == "none" {
     val net = Env.GetEnvironmentVariable("CLOUD_AGENTS_CALLBACK_NETWORK")
     if not DotNetString.IsNullOrEmpty(net) {
