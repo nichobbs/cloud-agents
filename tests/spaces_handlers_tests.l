@@ -1196,3 +1196,217 @@ test "Test createSession with a spaceId needs a sane area" {
   assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, longName(101)))), 400, "overlong area")
   assertEqual(sessionList(), before, "nothing created")
 }
+
+// ── Member removal, role change, space status ───────────────────────────────
+func roleIn(spaceId: in String, userId: in String): String {
+  val members = match CloudAgents.PgStore.Spaces.listMembers(spaceId, CloudAgents.Auth.requestScope()) {
+    case Ok(m) -> m
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  for m in members {
+    if m.userId == userId {
+      return m.role
+    }
+  }
+  return "none"
+}
+
+func statusIs(spaceId: in String, expected: in String, why: in String): Unit {
+  assertTrue(okBody(getSpaceHandler(spaceId)).contains("\"status\":\"" + expected + "\""), why)
+}
+
+func errMessage(r: in Result[String, Web.ApiError]): String {
+  return match r {
+    case Ok(_) -> ""
+    case Err(e) -> e.message
+  }
+}
+
+test "Test removeSpaceMemberHandler is 404 for a non-member and 403 for contributor and viewer, changing nothing" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Remove gate")
+  mustAddMember(id, w.a, "contributor")
+  mustAddMember(id, w.b, "viewer")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(removeSpaceMemberHandler(id, w.b)), 403, "contributor")
+  actAs(w.b, w.org)
+  assertEqualInt(statusOf(removeSpaceMemberHandler(id, w.a)), 403, "viewer")
+  val outsider = newUser("out")
+  joinOrg(w.org, outsider)
+  actAs(outsider, w.org)
+  assertEqualInt(statusOf(removeSpaceMemberHandler(id, w.a)), 404, "non-member")
+  assertEqualInt(statusOf(removeSpaceMemberHandler("no-such-space", w.a)), 404, "unknown space")
+  actAs(w.owner, w.org)
+  assertEqual(roleIn(id, w.a), "contributor", "contributor still a member")
+  assertEqual(roleIn(id, w.b), "viewer", "viewer still a member")
+}
+
+test "Test removeSpaceMemberHandler removes a member but keeps their attached sessions" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = activeSpace("Remove ok")
+  mustAddMember(id, w.a, "contributor")
+  actAs(w.a, w.org)
+  val sid = createdId(CloudAgents.Handlers.createSession(newReq(id, "api")))
+  assertTrue(spaceOf(sid) == Some(value = id), "attached while a member")
+  actAs(w.owner, w.org)
+  val body = okBody(removeSpaceMemberHandler(id, w.a))
+  assertTrue(body.contains("\"spaceId\":\"" + id + "\"") and body.contains("\"userId\":\"" + w.a + "\""), "answer names space and user: " + body)
+  assertEqual(roleIn(id, w.a), "none", "member list shrank")
+  assertEqual(roleIn(id, w.owner), "owner", "owner remains")
+  assertTrue(okBody(listSpaceSessionsHandler(id)).contains(sid), "the removed member's session stays attached")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(getSpaceHandler(id)), 404, "the removed member lost access")
+  assertTrue(isNone(spaceOf(sid)), "their agent now resolves to no space")
+  actAs(w.owner, w.org)
+  assertEqualInt(statusOf(removeSpaceMemberHandler(id, w.a)), 404, "removing again is 404 (not a member)")
+}
+
+test "Test removeSpaceMemberHandler refuses to remove the owner, including self, and a non-member target is 404" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Remove owner")
+  assertEqualInt(statusOf(removeSpaceMemberHandler(id, w.owner)), 409, "owner cannot remove themself")
+  assertEqual(roleIn(id, w.owner), "owner", "still owner")
+  assertEqualInt(statusOf(removeSpaceMemberHandler(id, w.a)), 404, "target who is not a member")
+}
+
+test "Test setSpaceMemberRoleHandler changes a role and it takes effect" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Role change")
+  mustAddMember(id, w.a, "contributor")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(savePlanDraftHandler(id, SavePlanRequest(body = "p1"))), 200, "contributor saves a plan")
+  actAs(w.owner, w.org)
+  val body = okBody(setSpaceMemberRoleHandler(id, w.a, SetMemberRoleRequest(role = "viewer")))
+  assertTrue(
+    body.contains("\"spaceId\":\"" + id + "\"") and body.contains("\"userId\":\"" + w.a + "\"") and body.contains("\"role\":\"viewer\""),
+    "answer: " + body
+  )
+  assertEqual(roleIn(id, w.a), "viewer", "stored")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(savePlanDraftHandler(id, SavePlanRequest(body = "p2"))), 403, "a demoted contributor is now refused")
+  actAs(w.owner, w.org)
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, w.a, SetMemberRoleRequest(role = "contributor"))), 200, "promote back")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(savePlanDraftHandler(id, SavePlanRequest(body = "p3"))), 200, "contributor again")
+}
+
+test "Test setSpaceMemberRoleHandler validation and refusals" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Role refusals")
+  mustAddMember(id, w.a, "contributor")
+  mustAddMember(id, w.b, "viewer")
+  // 404 and 403 come before the body is looked at.
+  val outsider = newUser("out")
+  joinOrg(w.org, outsider)
+  actAs(outsider, w.org)
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, w.a, SetMemberRoleRequest(role = "viewer"))), 404, "non-member")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, w.b, SetMemberRoleRequest(role = "contributor"))), 403, "contributor")
+  actAs(w.b, w.org)
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, w.b, SetMemberRoleRequest(role = "contributor"))), 403, "viewer cannot promote themself")
+  actAs(w.owner, w.org)
+  assertEqual(roleIn(id, w.a), "contributor", "unchanged after refusals")
+  assertEqual(roleIn(id, w.b), "viewer", "unchanged after refusals")
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, w.a, SetMemberRoleRequest(role = "owner"))), 400, "owner is not grantable")
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, w.a, SetMemberRoleRequest(role = "admin"))), 400, "unknown role")
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, w.a, SetMemberRoleRequest(role = ""))), 400, "empty role")
+  assertEqual(roleIn(id, w.a), "contributor", "unchanged after 400s")
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, w.owner, SetMemberRoleRequest(role = "viewer"))), 409, "target is an owner")
+  assertEqual(roleIn(id, w.owner), "owner", "owner kept")
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, outsider, SetMemberRoleRequest(role = "viewer"))), 404, "target not a member")
+  assertEqualInt(statusOf(setSpaceMemberRoleHandler(id, outsider, SetMemberRoleRequest(role = "owner"))), 400, "validation before target lookup")
+}
+
+test "Test setSpaceStatusHandler is 404 for a non-member and 403 for contributor and viewer, changing nothing" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = activeSpace("Status gate")
+  mustAddMember(id, w.a, "contributor")
+  mustAddMember(id, w.b, "viewer")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "done"))), 403, "contributor")
+  actAs(w.b, w.org)
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "archived"))), 403, "viewer")
+  val outsider = newUser("out")
+  joinOrg(w.org, outsider)
+  actAs(outsider, w.org)
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "done"))), 404, "non-member")
+  assertEqualInt(statusOf(setSpaceStatusHandler("no-such-space", SetSpaceStatusRequest(status = "done"))), 404, "unknown space")
+  actAs(w.owner, w.org)
+  statusIs(id, "active", "status unchanged by refused calls")
+}
+
+test "Test setSpaceStatusHandler moves active to done to active to archived, and nothing leaves archived" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = activeSpace("Status moves")
+  val done = okBody(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "done")))
+  assertTrue(done.contains("\"spaceId\":\"" + id + "\"") and done.contains("\"status\":\"done\""), "answer: " + done)
+  statusIs(id, "done", "done")
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, "frontend"))), 409, "a done space refuses new sessions")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "active"))), 200, "done -> active")
+  statusIs(id, "active", "reopened")
+  assertTrue(createdId(CloudAgents.Handlers.createSession(newReq(id, "frontend"))).length > 0, "a reopened space accepts sessions")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "archived"))), 200, "active -> archived")
+  statusIs(id, "archived", "archived")
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, "frontend"))), 409, "an archived space refuses new sessions")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "active"))), 409, "archived -> active")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "done"))), 409, "archived -> done")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "archived"))), 409, "archived -> archived")
+  statusIs(id, "archived", "still archived")
+  // done -> archived is allowed too.
+  val id2 = activeSpace("Status done archived")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id2, SetSpaceStatusRequest(status = "done"))), 200, "to done")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id2, SetSpaceStatusRequest(status = "archived"))), 200, "done -> archived")
+  // A planning space can be archived directly.
+  val id3 = mustCreate("Status planning archived")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id3, SetSpaceStatusRequest(status = "archived"))), 200, "planning -> archived")
+}
+
+test "Test setSpaceStatusHandler cannot leave planning without a plan approval" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Plan gate stays")
+  val r = setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "active"))
+  assertEqualInt(statusOf(r), 409, "planning -> active")
+  assertEqual(errMessage(r), "approve a plan first", "exact message")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "done"))), 409, "planning -> done")
+  statusIs(id, "planning", "still planning")
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, "frontend"))), 409, "the plan gate still refuses")
+  mustSaveDraft(id, "plan")
+  assertEqualInt(statusOf(approvePlanHandler(id, "1")), 200, "approving is the way out")
+  statusIs(id, "active", "active after approval")
+}
+
+test "Test setSpaceStatusHandler validation: invalid value 400 and same status 409" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = activeSpace("Status validation")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "paused"))), 400, "unknown value")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = ""))), 400, "empty value")
+  assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "active"))), 409, "same status")
+  statusIs(id, "active", "unchanged")
+}

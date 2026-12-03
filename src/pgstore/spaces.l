@@ -14,6 +14,8 @@
 //!   the space (`lockSpaceSql`), serialising concurrent removals in that space,
 //!   then DELETEs with the owner count evaluated after the lock (a fresh
 //!   READ COMMITTED snapshot), so two simultaneous removals cannot both pass;
+//! - `setMemberRole` and `moveSpaceStatus` take the same space lock; the first never
+//!   rewrites an `owner` row, the second only moves a space still in the stated status;
 //! - several members may hold the `owner` role; `spaces.owner_user_id` is the
 //!   creator and informational only.
 //! - `addMember` (False) and `setSpaceStatus` (Unit) are silent no-ops for a
@@ -305,6 +307,48 @@ pub func setSpaceStatus(
   CloudAgents.PgStore.ex(u, "UPDATE spaces s SET status = @p1, updated_at = " + CloudAgents.Pg.msIn(3) + " WHERE s.id = @p0 AND " + memberOfS("@p2"), [spaceId, status, sc.userId, ts])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = ())
+}
+
+/// Change a non-owner member's role. True when a row changed; false when the
+/// target is not a member, the target's current role is `owner` (an owner row is
+/// never rewritten here), or the caller is not a member of the space. The space
+/// row is locked first (the same lock `removeMember` takes), so a role change
+/// and a removal in one space queue and each sees the other's result. The
+/// membership test for the CALLER is in the SQL; who may change a role (an
+/// owner) and the vocabulary of `role` are the handler's job: gate with
+/// `memberRole` and `validMemberRole` first.
+pub func setMemberRole(
+  spaceId: in String, userId: in String, role: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Bool, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  CloudAgents.PgStore.q(u, lockSpaceSql(), [spaceId])?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE space_members t SET role = @p2 WHERE t.space_id = @p0 AND t.user_id = @p1 " + "AND t.role <> 'owner' AND EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = t.tenant_id " + "AND me.space_id = t.space_id AND me.user_id = @p3)", [spaceId, userId, role, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = n > 0)
+}
+
+/// Move a space from status `from` to `to`, only if it is still in `from`
+/// (`UPDATE ... WHERE status = @from`), under the space row lock, so of two
+/// concurrent changes the second sees the first's result and loses (false).
+/// False as well for an unknown space or a caller who is not a member.
+/// Whether `from -> to` is a legal move (`canMoveSpace`) and who may ask are the
+/// handler's job; this never bypasses them, it only makes the check-then-write
+/// atomic. `setSpaceStatus` (unconditional) is unchanged.
+pub func moveSpaceStatus(
+  spaceId: in String, from: in String, to: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Bool, CloudAgents.Db.DbError] {
+  val ts = CloudAgents.Repository.nowMillis()
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  CloudAgents.PgStore.q(u, lockSpaceSql(), [spaceId])?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE spaces s SET status = @p2, updated_at = " + CloudAgents.Pg.msIn(4) + " WHERE s.id = @p0 AND s.status = @p1 AND " + memberOfS("@p3"), [spaceId, from, to, sc.userId, ts])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = n > 0)
 }
 
 // ── Plans, contract and proposals ────────────────────────────────────────────

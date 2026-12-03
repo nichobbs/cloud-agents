@@ -888,3 +888,56 @@ test "Test getSession still refuses another user's session" {
   }
   assertTrue(present(mine), "owner still reads it")
 }
+
+func roleOf(spaceId: in String, who: in CloudAgents.Pg.TenantScope, asCaller: in CloudAgents.Pg.TenantScope): String {
+  for m in unwrap(CloudAgents.PgStore.Spaces.listMembers(spaceId, asCaller)) {
+    if m.userId == who.userId {
+      return m.role
+    }
+  }
+  return "none"
+}
+
+test "Test setMemberRole changes a non-owner role, never an owner row, and is a no-op for a non-member caller" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val b = otherUser(a)
+  val c = otherUser(a)
+  val outsider = otherUser(a)
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.addMember(sp.id, b.userId, "contributor", a)), "add b")
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.addMember(sp.id, c.userId, "owner", a)), "add a second owner row")
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.setMemberRole(sp.id, b.userId, "viewer", a)), "contributor -> viewer")
+  assertEqual(roleOf(sp.id, b, a), "viewer", "role stored")
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.setMemberRole(sp.id, b.userId, "contributor", a)), "viewer -> contributor")
+  assertEqual(roleOf(sp.id, b, a), "contributor", "role stored again")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.setMemberRole(sp.id, c.userId, "viewer", a)), "an owner row is refused")
+  assertEqual(roleOf(sp.id, c, a), "owner", "owner row unchanged")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.setMemberRole(sp.id, a.userId, "viewer", a)), "the caller's own owner row is refused")
+  assertEqual(roleOf(sp.id, a, a), "owner", "caller still owner")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.setMemberRole(sp.id, "gh-nobody-" + uid(), "viewer", a)), "an unknown target changes nothing")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.setMemberRole(sp.id, b.userId, "viewer", outsider)), "a non-member caller is a no-op")
+  assertEqual(roleOf(sp.id, b, a), "contributor", "b unchanged by the outsider")
+}
+
+test "Test moveSpaceStatus moves only from the stated status and only for a member" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val outsider = otherUser(a)
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.moveSpaceStatus(sp.id, "planning", "active", a)), "planning -> active moves")
+  assertEqual(spaceStatus(sp.id, a), "active", "status stored")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.moveSpaceStatus(sp.id, "planning", "done", a)), "a stale from loses")
+  assertEqual(spaceStatus(sp.id, a), "active", "stale move changed nothing")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.moveSpaceStatus(sp.id, "active", "done", outsider)), "a non-member caller is a no-op")
+  assertEqual(spaceStatus(sp.id, a), "active", "outsider changed nothing")
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.moveSpaceStatus(sp.id, "active", "done", a)), "active -> done")
+  assertEqual(spaceStatus(sp.id, a), "done", "done stored")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.moveSpaceStatus("no-such-" + uid(), "active", "done", a)), "an unknown space is false")
+}

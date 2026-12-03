@@ -1988,6 +1988,41 @@ impl Web.Handler for RouteAddSpaceMember {
   }
 }
 
+record RouteRemoveSpaceMember {
+}
+
+impl Web.Handler for RouteRemoveSpaceMember {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.removeSpaceMemberHandler(pparam(req, "id"), pparam(req, "userId")))
+  }
+}
+
+record RouteSetSpaceMemberRole {
+}
+
+impl Web.Handler for RouteSetSpaceMemberRole {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.SetMemberRoleRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.setSpaceMemberRoleHandler(pparam(req, "id"), pparam(req, "userId"), decoded))
+  }
+}
+
+record RouteSetSpaceStatus {
+}
+
+impl Web.Handler for RouteSetSpaceStatus {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.SetSpaceStatusRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.setSpaceStatusHandler(pparam(req, "id"), decoded))
+  }
+}
+
 record RouteAttachSpaceSession {
 }
 
@@ -3261,6 +3296,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/spaces", RouteListSpaces())
   router = Web.addGet(router, "/api/spaces/{id}", RouteGetSpace())
   router = Web.addPost(router, "/api/spaces/{id}/members", RouteAddSpaceMember())
+  router = Web.addDelete(router, "/api/spaces/{id}/members/{userId}", RouteRemoveSpaceMember())
+  router = Web.addPost(router, "/api/spaces/{id}/members/{userId}/role", RouteSetSpaceMemberRole())
+  router = Web.addPost(router, "/api/spaces/{id}/status", RouteSetSpaceStatus())
   router = Web.addPost(router, "/api/spaces/{id}/sessions", RouteAttachSpaceSession())
   router = Web.addGet(router, "/api/spaces/{id}/sessions", RouteListSpaceSessions())
   router = Web.addPost(router, "/api/spaces/{id}/plan", RouteSaveSpacePlan())

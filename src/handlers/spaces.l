@@ -51,6 +51,16 @@ pub record AddMemberRequest {
 }
 
 @generate(Json)
+pub record SetMemberRoleRequest {
+  pub role: String
+}
+
+@generate(Json)
+pub record SetSpaceStatusRequest {
+  pub status: String
+}
+
+@generate(Json)
 pub record AttachSessionRequest {
   pub sessionId: String
   pub area: String
@@ -219,6 +229,125 @@ pub func addMemberHandler(spaceId: in String, req: in AddMemberRequest): Result[
   return Ok(
     value = CloudAgents.Spaces.Model.SpaceMember(spaceId = spaceId, userId = req.userId, role = req.role).toJson()
   )
+}
+
+/// The role of `userId` in the space, read as the caller (None for a user who is
+/// not a member; the caller is already known to be one).
+func roleOfMember(spaceId: in String, userId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Option[String], Web.ApiError] {
+  val members = match CloudAgents.PgStore.Spaces.listMembers(spaceId, sc) {
+    case Ok(m) -> m
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  for m in members {
+    if m.userId == userId {
+      return Ok(value = Some(value = m.role))
+    }
+  }
+  return Ok(value = None)
+}
+
+/// `DELETE /api/spaces/{id}/members/{userId}`: remove a member. Owner only
+/// (404 non-member, 403 other roles). The target must be a member (404) and must
+/// not be an owner (409: the creator is the only owner in the MVP, so this also
+/// refuses an owner removing themself and covers the store's last-owner guard).
+/// The removed member's sessions stay attached to the space; they lose access
+/// and their agent callbacks answer "session is not in a space".
+pub func removeSpaceMemberHandler(spaceId: in String, userId: in String): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayApprove(role) {
+    return Err(error = Web.forbidden("Only a space owner can remove members"))
+  }
+  val targetRole = match roleOfMember(spaceId, userId, sc)? {
+    case Some(r) -> r
+    case None -> return Err(error = Web.notFound("User is not a member of this space"))
+  }
+  if targetRole == "owner" {
+    return Err(error = Web.conflict("A space owner cannot be removed"))
+  }
+  val removed = match CloudAgents.PgStore.Spaces.removeMember(spaceId, userId, sc) {
+    case Ok(b) -> b
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  if not removed {
+    return Err(error = Web.notFound("User is not a member of this space"))
+  }
+  return Ok(
+    value = CloudAgents.Spaces.Model.SpaceMember(spaceId = spaceId, userId = userId, role = targetRole).toJson()
+  )
+}
+
+/// `POST /api/spaces/{id}/members/{userId}/role` body `{role}`: change a member's
+/// role to `contributor` or `viewer`. Owner only (404 non-member, 403 other
+/// roles), then `role` is validated (400 for `owner` or anything unknown) before
+/// any lookup or write. The target must be a member (404) and not an owner (409).
+pub func setSpaceMemberRoleHandler(
+  spaceId: in String, userId: in String, req: in SetMemberRoleRequest
+): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayApprove(role) {
+    return Err(error = Web.forbidden("Only a space owner can change roles"))
+  }
+  if not (req.role == "contributor" or req.role == "viewer") {
+    return Err(error = Web.badRequest("role must be contributor or viewer"))
+  }
+  val targetRole = match roleOfMember(spaceId, userId, sc)? {
+    case Some(r) -> r
+    case None -> return Err(error = Web.notFound("User is not a member of this space"))
+  }
+  if targetRole == "owner" {
+    return Err(error = Web.conflict("A space owner's role cannot be changed"))
+  }
+  val changed = match CloudAgents.PgStore.Spaces.setMemberRole(spaceId, userId, req.role, sc) {
+    case Ok(b) -> b
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  if not changed {
+    return Err(error = Web.conflict("The member's role could not be changed"))
+  }
+  return Ok(
+    value = CloudAgents.Spaces.Model.SpaceMember(spaceId = spaceId, userId = userId, role = req.role).toJson()
+  )
+}
+
+/// `POST /api/spaces/{id}/status` body `{status}`: move the space to `done`,
+/// `active` (reopen) or `archived`. Owner only (404 non-member, 403 other roles),
+/// then `status` must be a known status (400). The move is checked with
+/// `canMoveSpace` against the status read now and written only if the space is
+/// still in it (`moveSpaceStatus`), so a concurrent change loses with 409. A
+/// `planning` space cannot be moved to `active` here (409 "approve a plan
+/// first"): a plan approval is the only way out of planning, so the plan gate
+/// cannot be bypassed. The same status, an invalid transition, and anything out
+/// of `archived` are 409.
+pub func setSpaceStatusHandler(spaceId: in String, req: in SetSpaceStatusRequest): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayApprove(role) {
+    return Err(error = Web.forbidden("Only a space owner can change the space status"))
+  }
+  if not CloudAgents.Spaces.Model.validSpaceStatus(req.status) {
+    return Err(error = Web.badRequest("status must be planning, active, done or archived"))
+  }
+  val space = match CloudAgents.PgStore.Spaces.getSpace(spaceId, sc) {
+    case Ok(Some(sp)) -> sp
+    case Ok(None) -> return Err(error = Web.notFound("Space not found"))
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  if space.status == "planning" and req.status == "active" {
+    return Err(error = Web.conflict("approve a plan first"))
+  }
+  if not CloudAgents.Spaces.Model.canMoveSpace(space.status, req.status) {
+    return Err(error = Web.conflict("Cannot move a space from " + space.status + " to " + req.status))
+  }
+  val moved = match CloudAgents.PgStore.Spaces.moveSpaceStatus(spaceId, space.status, req.status, sc) {
+    case Ok(b) -> b
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  if not moved {
+    return Err(error = Web.conflict("The space status changed meanwhile"))
+  }
+  return Ok(value = "{\"spaceId\":" + str(spaceId) + ",\"status\":" + str(req.status) + "}")
 }
 
 /// `POST /api/spaces/{id}/sessions`: attach one of the caller's own sessions.
