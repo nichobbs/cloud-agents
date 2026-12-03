@@ -373,8 +373,10 @@ EOF
     # decision.
     # shellcheck source=repo-mcp-trust.sh
     source /usr/local/bin/repo-mcp-trust.sh
+    # Fatal when the repository is not trusted: continuing would run its .mcp.json servers unprompted.
+    # Under a read-only rootfs /etc/claude-code is a tmpfs the proxy mounts, so the write works.
     cloud_agents_write_managed_mcp_policy /etc/claude-code \
-        || echo "entrypoint: could not write the managed MCP policy, continuing" >&2
+        || { echo "entrypoint: could not write the managed MCP policy; refusing to run an untrusted repository" >&2; exit 1; }
     export CLOUD_AGENTS_ENTRYPOINT_STAGE=user
     exec runuser -u claude-user -m -- "$0" "$@"
 fi
@@ -631,7 +633,9 @@ fi
 # shellcheck source=repo-mcp-trust.sh
 source /usr/local/bin/repo-mcp-trust.sh
 cloud_agents_apply_repo_mcp_policy /workspace/.claude/settings.json /workspace/.mcp.json \
-    || echo "entrypoint: could not apply the repository MCP trust policy to the settings, continuing" >&2
+    || { echo "entrypoint: could not apply the repository MCP trust policy to the settings; refusing to run" >&2; exit 1; }
+cloud_agents_neutralise_repo_mcp_approvals /workspace "$HOME" \
+    || { echo "entrypoint: could not neutralise repository MCP approvals; refusing to run" >&2; exit 1; }
 
 # Render the session's profile-granted skills/subagents/MCP servers into
 # Claude's own native config (docker/inject-library.sh). Reconciled every

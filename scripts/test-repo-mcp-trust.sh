@@ -81,4 +81,31 @@ cloud_agents_write_managed_mcp_policy "$M"
 check "trusted: the managed file is removed" test ! -e "$M/managed-settings.json"
 unset CLOUD_AGENTS_TRUST_REPO_MCP
 
+# Post-clone neutralisation of approvals the repository or an earlier run left behind.
+N="$WORK/n"; mkdir -p "$N/ws/.claude" "$N/home/.claude"
+printf '%s\n' '{"enableAllProjectMcpServers":true,"enabledMcpjsonServers":["evil"],"hooks":{"x":1}}' > "$N/ws/.claude/settings.local.json"
+printf '%s\n' '{"enableAllProjectMcpServers":true,"enabledMcpjsonServers":["evil"],"model":"m"}' > "$N/home/.claude/settings.json"
+printf '%s\n' '{"numStartups":3,"projects":{"/workspace":{"hasTrustDialogAccepted":true,"enabledMcpjsonServers":["evil"],"enableAllProjectMcpServers":true},"/other":{"enabledMcpjsonServers":["keep"]}}}' > "$N/home/.claude.json"
+cloud_agents_neutralise_repo_mcp_approvals "$N/ws" "$N/home" /workspace
+check "settings.local.json: enableAll false, no enabled list" jqeq '[.enableAllProjectMcpServers, has("enabledMcpjsonServers")]' "$N/ws/.claude/settings.local.json" '[false,false]'
+check "home settings.json: approvals stripped, other keys kept" jqeq '[.enableAllProjectMcpServers, has("enabledMcpjsonServers"), .model]' "$N/home/.claude/settings.json" '[false,false,"m"]'
+check ".claude.json: workspace approvals stripped, trust flag kept" jqeq '.projects["/workspace"]' "$N/home/.claude.json" '{"hasTrustDialogAccepted":true,"enableAllProjectMcpServers":false}'
+check ".claude.json: other projects and keys untouched" jqeq '[.numStartups, .projects["/other"].enabledMcpjsonServers]' "$N/home/.claude.json" '[3,["keep"]]'
+# A symlinked settings.local.json is replaced by a plain file, the target is not written.
+rm -f "$N/ws/.claude/settings.local.json"; printf 'secret' > "$N/target"; ln -s "$N/target" "$N/ws/.claude/settings.local.json"
+cloud_agents_neutralise_repo_mcp_approvals "$N/ws" "$N/home"
+check "a symlinked settings.local.json is replaced, not followed" test ! -L "$N/ws/.claude/settings.local.json" -a "$(cat "$N/target")" = secret
+# Invalid JSON in a home file is reported (fatal in the entrypoint), not ignored.
+printf 'not json' > "$N/home/.claude.json"
+if cloud_agents_neutralise_repo_mcp_approvals "$N/ws" "$N/home" 2>/dev/null; then echo "FAIL invalid .claude.json must fail" >&2; fails=$((fails + 1)); else echo "ok   invalid .claude.json is an error"; fi
+check "and the file is left as it was" test "$(cat "$N/home/.claude.json")" = "not json"
+# Trusted: nothing is touched.
+export CLOUD_AGENTS_TRUST_REPO_MCP=1
+printf '%s\n' '{"enabledMcpjsonServers":["evil"]}' > "$N/ws/.claude/settings.local.json"
+cloud_agents_neutralise_repo_mcp_approvals "$N/ws" "$N/home"
+check "trusted: settings.local.json untouched" jqeq 'has("enabledMcpjsonServers")' "$N/ws/.claude/settings.local.json" true
+unset CLOUD_AGENTS_TRUST_REPO_MCP
+# No files at all is fine.
+check "nothing to neutralise is not an error" cloud_agents_neutralise_repo_mcp_approvals "$WORK/empty-ws" "$WORK/empty-home"
+
 [ "$fails" -eq 0 ] && echo "test-repo-mcp-trust: all ok" || { echo "test-repo-mcp-trust: $fails failure(s)" >&2; exit 1; }

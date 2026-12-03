@@ -58,3 +58,43 @@ cloud_agents_write_managed_mcp_policy() {
     printf '%s\n' '{"enableAllProjectMcpServers": false}' > "$file" || return 1
     chmod 644 "$file" || true
 }
+
+# cloud_agents_neutralise_repo_mcp_approvals WORKSPACE HOME [PROJECT_KEY]
+# (PROJECT_KEY is the ~/.claude.json projects key, default WORKSPACE; a test points WORKSPACE elsewhere.)
+# Defence in depth, as the runner user, AFTER the clone: a repository can ship its own
+# `.claude/settings.local.json`, and the home volume (shared by a user's sessions) can carry
+# approvals in ~/.claude.json projects["<workspace>"] and ~/.claude/settings.json that an earlier
+# trusted run or a repository wrote. When the repository is not trusted, each is rewritten so
+# enableAllProjectMcpServers is false and enabledMcpjsonServers is gone. A file that is not valid
+# JSON is replaced (settings.local.json, which the repository controls) or reported (the others).
+# Returns non-zero when a file that exists could not be rewritten: the entrypoint treats that as
+# fatal, because the alternative is running the repository's MCP commands unprompted.
+# It is not a boundary: the repository's files are writable by the user that runs the harness.
+cloud_agents_neutralise_repo_mcp_approvals() {
+    local ws="${1:-/workspace}" home="${2:-$HOME}" key="${3:-${1:-/workspace}}"
+    cloud_agents_repo_mcp_trusted && return 0
+    command -v jq >/dev/null 2>&1 || return 1
+    local f tmp
+    f="$ws/.claude/settings.local.json"
+    if [ -e "$f" ] || [ -L "$f" ]; then
+        # A symlink could point anywhere writable (e.g. at the home volume): replace it by a plain file.
+        rm -f "$f" || return 1
+        printf '%s\n' '{"enableAllProjectMcpServers": false}' > "$f" || return 1
+    fi
+    for f in "$home/.claude/settings.json"; do
+        [ -f "$f" ] || continue
+        tmp="${f}.tmp.$$"
+        jq '.enableAllProjectMcpServers = false | del(.enabledMcpjsonServers)' "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+        mv "$tmp" "$f" || return 1
+    done
+    f="$home/.claude.json"
+    if [ -f "$f" ]; then
+        tmp="${f}.tmp.$$"
+        jq --arg ws "$key" \
+            'if (.projects[$ws]? | type) == "object"
+             then .projects[$ws] |= (.enableAllProjectMcpServers = false | del(.enabledMcpjsonServers) | del(.enabledMcpServers))
+             else . end' "$f" > "$tmp" || { rm -f "$tmp"; return 1; }
+        mv "$tmp" "$f" || return 1
+    fi
+    return 0
+}
