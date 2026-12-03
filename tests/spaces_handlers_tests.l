@@ -18,6 +18,9 @@ import CloudAgents.Auth
 import CloudAgents.Db
 import CloudAgents.Pg
 import CloudAgents.Pg.Migrate
+import CloudAgents.PgStore.Ledger as LedgerPg
+import CloudAgents.Ledger.Model
+import CloudAgents.Spaces.Model
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.Spaces
 import CloudAgents.PgStore.Tenancy
@@ -415,4 +418,280 @@ test "addMemberHandler refuses to grant owner and changes nothing" {
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
   assertEqualInt(members.length.toInt(), 1, "only the creator is a member")
+}
+
+// ── Part 2: plan, contract, proposals, needs-you ─────────────────────────────
+func raise(spaceId: in String, kind: in String, title: in String, body: in String): String {
+  val p = CloudAgents.Spaces.Model.Proposal(
+    id = "", spaceId = spaceId, kind = kind, status = "", title = title, detail = "d", optionsJson = "[]",
+    recommendation = "", proposedBody = body, raisedBySession = "", raisedByUser = CloudAgents.Auth.requestScope().userId,
+    decision = "", decidedBy = "", reason = "", createdAt = "", decidedAt = ""
+  )
+  return match CloudAgents.PgStore.Spaces.raiseProposal(p, CloudAgents.Auth.requestScope()) {
+    case Ok(r) -> r.id
+    case Err(e) -> panic("raiseProposal failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func plans(spaceId: in String): slice[CloudAgents.Spaces.Model.PlanVersion] {
+  return match CloudAgents.PgStore.Spaces.listPlans(spaceId, CloudAgents.Auth.requestScope()) {
+    case Ok(l) -> l
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func contracts(spaceId: in String): slice[CloudAgents.Spaces.Model.ContractVersion] {
+  return match CloudAgents.PgStore.Spaces.listContracts(spaceId, CloudAgents.Auth.requestScope()) {
+    case Ok(l) -> l
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func proposals(spaceId: in String): slice[CloudAgents.Spaces.Model.Proposal] {
+  return match CloudAgents.PgStore.Spaces.listProposals(spaceId, "", CloudAgents.Auth.requestScope()) {
+    case Ok(l) -> l
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func mustSaveDraft(spaceId: in String, body: in String): Unit {
+  assertEqualInt(statusOf(savePlanDraftHandler(spaceId, SavePlanRequest(body = body))), 200, "save draft")
+}
+
+func ledgerEntry(sid: in String, severity: in String, summary: in String): LedgerEntry {
+  return LedgerEntry(
+    id = "", sessionId = sid, itemId = "", kind = "decision", severity = severity, declaredSeverity = "",
+    summary = summary, detail = "", optionsConsidered = [], chosen = "", rationale = "", recommendation = "",
+    proceedingWith = "", reversible = "", files = [], tags = [], source = "declared", undeclared = "false",
+    matchedEntryId = "", origin = "", supersedes = "", transcriptSeq = "", reviewState = "pending", reviewBy = "",
+    reviewAt = "", reviewComment = "", createdAt = "", createdSeq = "", updatedSeq = "", observedFrom = "",
+    confidence = "", evidence = "", provisional = ""
+  )
+}
+
+func addLedger(sid: in String, severity: in String, summary: in String): Unit {
+  match LedgerPg.insertEntry(CloudAgents.Auth.requestScope(), ledgerEntry(sid, severity, summary)) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("insertEntry failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "Test approvePlanHandler is 403 for a contributor and changes nothing" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Plan space")
+  mustAddMember(id, w.a, "contributor")
+  mustAddMember(id, w.b, "viewer")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(savePlanDraftHandler(id, SavePlanRequest(body = "v1 by contributor"))), 200, "a contributor may save a draft")
+  actAs(w.b, w.org)
+  assertEqualInt(statusOf(savePlanDraftHandler(id, SavePlanRequest(body = "viewer draft"))), 403, "a viewer may not")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(approvePlanHandler(id, "1")), 403, "contributor approve")
+  actAs(w.b, w.org)
+  assertEqualInt(statusOf(approvePlanHandler(id, "1")), 403, "viewer approve")
+  val outsider = newUser("outsider")
+  joinOrg(w.org, outsider)
+  actAs(outsider, w.org)
+  assertEqualInt(statusOf(approvePlanHandler(id, "1")), 404, "non-member approve")
+  assertEqualInt(statusOf(savePlanDraftHandler(id, SavePlanRequest(body = "x"))), 404, "non-member save")
+  actAs(w.owner, w.org)
+  val ps = plans(id)
+  assertEqualInt(ps.length.toInt(), 1, "only the contributor's draft exists")
+  assertEqual(ps[0].status, "draft", "still a draft")
+  assertTrue(okBody(getSpaceHandler(id)).contains("\"status\":\"planning\""), "space still planning")
+  assertEqualInt(statusOf(approvePlanHandler(id, "1")), 200, "the owner approves")
+  assertEqual(plans(id)[0].status, "approved", "approved")
+}
+
+test "Test approvePlanHandler is 409 for a non-draft and for a stale draft" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Stale space")
+  mustSaveDraft(id, "one")
+  mustSaveDraft(id, "two")
+  assertEqualInt(statusOf(approvePlanHandler(id, "2")), 200, "approve v2")
+  assertEqualInt(statusOf(approvePlanHandler(id, "2")), 409, "already approved")
+  assertEqualInt(statusOf(approvePlanHandler(id, "1")), 409, "stale draft v1 under approved v2")
+  assertEqualInt(statusOf(approvePlanHandler(id, "9")), 409, "no such version")
+  assertEqualInt(statusOf(approvePlanHandler(id, "abc")), 409, "malformed version")
+  val ps = plans(id)
+  assertEqual(ps[0].status, "draft", "v1 untouched")
+  assertEqual(ps[1].status, "approved", "v2 still approved")
+}
+
+test "Test getPlanHandler and getContractHandler return latest plus history for members only" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("History space")
+  mustAddMember(id, w.b, "viewer")
+  mustSaveDraft(id, "first body")
+  mustSaveDraft(id, "second body")
+  assertEqualInt(statusOf(approvePlanHandler(id, "1")), 200, "approve v1")
+  val cp = raise(id, "contract_change", "c1", "contract one")
+  assertEqualInt(statusOf(decideProposalHandler(id, cp, DecideProposalRequest(decision = "approved", reason = "ok"))), 200, "contract approved")
+  actAs(w.b, w.org)
+  val plan = okBody(getPlanHandler(id))
+  assertTrue(plan.contains("first body") and plan.contains("second body"), "history carries both versions: " + plan)
+  assertTrue(plan.contains("\"latest\":") and plan.contains("\"approved\":"), "latest and approved: " + plan)
+  val contract = okBody(getContractHandler(id))
+  assertTrue(contract.contains("contract one") and contract.contains("\"latest\":") and contract.contains("\"versions\":["), "contract: " + contract)
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(getPlanHandler(id)), 404, "non-member plan")
+  assertEqualInt(statusOf(getContractHandler(id)), 404, "non-member contract")
+  assertEqualInt(statusOf(listProposalsHandler(id, "")), 404, "non-member proposals")
+  assertEqualInt(statusOf(needsYouHandler(id)), 404, "non-member needs-you")
+}
+
+test "Test decideProposalHandler requires a reason" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Reason space")
+  val pid = raise(id, "contract_change", "c", "body")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = ""))), 400, "empty reason")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "   "))), 400, "blank reason")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "maybe", reason = "why"))), 400, "unknown decision")
+  assertEqual(proposals(id)[0].status, "open", "still open")
+  assertEqualInt(contracts(id).length.toInt(), 0, "no contract written")
+  val ok = okBody(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "because the API needs it")))
+  assertTrue(ok.contains("because the API needs it"), "the reason is echoed: " + ok)
+  assertEqual(proposals(id)[0].reason, "because the API needs it", "the reason is stored")
+}
+
+test "Test decideProposalHandler is 409 the second time" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Twice space")
+  val pid = raise(id, "contract_change", "c", "the contract")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "first"))), 200, "winner")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "second"))), 409, "loser approve")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "rejected", reason = "third"))), 409, "loser reject")
+  assertEqualInt(statusOf(decideProposalHandler(id, "no-such", DecideProposalRequest(decision = "approved", reason = "x"))), 409, "unknown proposal")
+  assertEqualInt(contracts(id).length.toInt(), 1, "exactly one contract version")
+  val p = proposals(id)[0]
+  assertEqual(p.decision, "approved", "decision kept")
+  assertEqual(p.reason, "first", "the first reason kept")
+}
+
+test "Test decideProposalHandler and withdrawProposalHandler are owner only" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Owner only")
+  mustAddMember(id, w.a, "contributor")
+  mustAddMember(id, w.b, "viewer")
+  val pid = raise(id, "contract_change", "c", "body")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r"))), 403, "contributor decide")
+  assertEqualInt(statusOf(withdrawProposalHandler(id, pid)), 403, "contributor withdraw")
+  actAs(w.b, w.org)
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r"))), 403, "viewer decide")
+  val outsider = newUser("outsider")
+  joinOrg(w.org, outsider)
+  actAs(outsider, w.org)
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r"))), 404, "non-member decide")
+  assertEqualInt(statusOf(withdrawProposalHandler(id, pid)), 404, "non-member withdraw")
+  actAs(w.owner, w.org)
+  assertEqual(proposals(id)[0].status, "open", "nothing changed")
+  assertEqualInt(contracts(id).length.toInt(), 0, "no contract written")
+  assertEqualInt(statusOf(withdrawProposalHandler(id, pid)), 200, "owner withdraws")
+  assertEqual(proposals(id)[0].status, "withdrawn", "withdrawn")
+  assertEqualInt(statusOf(withdrawProposalHandler(id, pid)), 409, "withdrawing twice is 409")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r"))), 409, "cannot decide a withdrawn one")
+}
+
+test "Test listProposalsHandler filters by status" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Filter space")
+  val open = raise(id, "question", "still-open-q", "")
+  val done = raise(id, "question", "decided-q", "")
+  val gone = raise(id, "question", "withdrawn-q", "")
+  assertEqualInt(statusOf(decideProposalHandler(id, done, DecideProposalRequest(decision = "rejected", reason = "no"))), 200, "decide")
+  assertEqualInt(statusOf(withdrawProposalHandler(id, gone)), 200, "withdraw")
+  val all = okBody(listProposalsHandler(id, ""))
+  assertTrue(all.contains("still-open-q") and all.contains("decided-q") and all.contains("withdrawn-q"), "all: " + all)
+  val o = okBody(listProposalsHandler(id, "open"))
+  assertTrue(o.contains("still-open-q") and not o.contains("decided-q") and not o.contains("withdrawn-q"), "open: " + o)
+  val d = okBody(listProposalsHandler(id, "decided"))
+  assertTrue(d.contains("decided-q") and not d.contains("still-open-q"), "decided: " + d)
+  assertEqualInt(statusOf(listProposalsHandler(id, "bogus")), 400, "unknown status")
+}
+
+test "Test needsYouHandler marks items actionable only for the owner" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Needs space")
+  mustAddMember(id, w.a, "contributor")
+  mustSaveDraft(id, "draft plan")
+  raise(id, "question", "open-question", "")
+  val ownerView = okBody(needsYouHandler(id))
+  assertTrue(ownerView.contains("\"kind\":\"plan_draft\"") and ownerView.contains("\"kind\":\"proposal\""), "kinds: " + ownerView)
+  assertTrue(ownerView.contains("\"actionable\":\"true\"") and not ownerView.contains("\"actionable\":\"false\""), "owner: " + ownerView)
+  actAs(w.a, w.org)
+  val contribView = okBody(needsYouHandler(id))
+  assertTrue(contribView.contains("open-question"), "contributor sees the items")
+  assertTrue(contribView.contains("\"actionable\":\"false\"") and not contribView.contains("\"actionable\":\"true\""), "contributor: " + contribView)
+}
+
+test "Test needsYouHandler lists blocking ledger entries before open proposals" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Blocking space")
+  mustAddMember(id, w.a, "contributor")
+  raise(id, "question", "older-proposal", "")
+  // The contributor's own session carries a blocking and a review entry; the owner never owned it.
+  actAs(w.a, w.org)
+  val sid = "sess-sp-ny-" + uid()
+  mkSession(sid)
+  assertEqualInt(statusOf(attachSessionHandler(id, AttachSessionRequest(sessionId = sid, area = "api"))), 200, "attach")
+  addLedger(sid, "blocking", "blocking-entry")
+  addLedger(sid, "review", "review-entry")
+  addLedger(sid, "info", "info-entry")
+  // An unattached session of the same user never shows up.
+  val loose = "sess-sp-loose-" + uid()
+  mkSession(loose)
+  addLedger(loose, "blocking", "loose-blocking")
+  actAs(w.owner, w.org)
+  val v = okBody(needsYouHandler(id))
+  assertTrue(v.contains("blocking-entry") and v.contains("review-entry") and v.contains("older-proposal"), "all present: " + v)
+  assertFalse(v.contains("info-entry") or v.contains("loose-blocking"), "info and unattached are not queued: " + v)
+  assertTrue(v.indexOf("blocking-entry") < v.indexOf("older-proposal"), "blocking before the proposal: " + v)
+  assertTrue(v.contains("\"sessionId\":\"" + sid + "\""), "the entry names its session")
+  // Security: another organisation member who is not in the space sees nothing, and the
+  // owner's general inbox does not include the contributor's entries (unchanged semantics).
+  val outsider = newUser("outsider")
+  joinOrg(w.org, outsider)
+  actAs(outsider, w.org)
+  assertEqualInt(statusOf(needsYouHandler(id)), 404, "outsider")
+  actAs(w.owner, w.org)
+  val inbox = match LedgerPg.inboxForUser(CloudAgents.Auth.requestScope()) {
+    case Ok(l) -> l
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqualInt(inbox.length.toInt(), 0, "the original inbox still shows only the caller's own sessions")
+  // An outsider's direct call into the space-scoped query returns nothing.
+  actAs(outsider, w.org)
+  val direct = match LedgerPg.inboxForSpace(id, CloudAgents.Auth.requestScope()) {
+    case Ok(l) -> l
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqualInt(direct.length.toInt(), 0, "membership gate in SQL")
 }

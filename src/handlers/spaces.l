@@ -17,12 +17,14 @@
 package CloudAgents.Spaces
 
 import Std.Core
+import Std.Parse
 import Web
 import CloudAgents.Auth
 import CloudAgents.Db
 import CloudAgents.Pg
 import CloudAgents.SessionStore
 import CloudAgents.Streaming
+import CloudAgents.PgStore.Ledger
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.Spaces
 import CloudAgents.PgStore.Sessions
@@ -48,6 +50,17 @@ pub record AddMemberRequest {
 pub record AttachSessionRequest {
   pub sessionId: String
   pub area: String
+}
+
+@generate(Json)
+pub record SavePlanRequest {
+  pub body: String
+}
+
+@generate(Json)
+pub record DecideProposalRequest {
+  pub decision: String
+  pub reason: String
 }
 
 func dbError(e: in CloudAgents.Db.DbError): Web.ApiError {
@@ -250,4 +263,262 @@ pub func listSpaceSessionsHandler(spaceId: in String): Result[String, Web.ApiErr
     parts = parts.append(r.toJson())
   }
   return Ok(value = "{\"sessions\":[" + commaJoin(parts) + "]}")
+}
+
+// ── Part 2: plan, contract, proposals, needs-you ─────────────────────────────
+// Same rules as part 1: scope read once, `requireMember` first (non-member 404),
+// then the role (403), then validation (400), and only then the store; owner-only
+// actions use `mayApprove`, saving a draft uses `mayContribute`.
+
+func listJson(parts: in slice[String]): String {
+  return "[" + commaJoin(parts) + "]"
+}
+
+/// `POST /api/spaces/{id}/plan`: save a new draft plan version. Owner or
+/// contributor (404 non-member, 403 viewer); `body` must not be blank.
+pub func savePlanDraftHandler(spaceId: in String, req: in SavePlanRequest): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayContribute(role) {
+    return Err(error = Web.forbidden("Only an owner or contributor can save a plan draft"))
+  }
+  if req.body.trim().length == 0 {
+    return Err(error = Web.badRequest("body is required"))
+  }
+  return match CloudAgents.PgStore.Spaces.savePlanDraft(spaceId, req.body, sc.userId, sc) {
+    case Ok(p) -> Ok(value = p.toJson())
+    case Err(e) -> Err(error = dbError(e))
+  }
+}
+
+/// `POST /api/spaces/{id}/plan/{version}/approve`: approve a draft. Owner only
+/// (404 non-member, 403 other roles). 409 when the version is not a draft
+/// (missing, malformed, already approved or superseded) or a higher version is
+/// already approved (a stale draft); nothing changes in either case.
+pub func approvePlanHandler(spaceId: in String, version: in String): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayApprove(role) {
+    return Err(error = Web.forbidden("Only a space owner can approve a plan"))
+  }
+  val approved = match CloudAgents.PgStore.Spaces.approvePlan(spaceId, version, sc.userId, sc) {
+    case Ok(b) -> b
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  if not approved {
+    return Err(error = Web.conflict("That plan version is not an approvable draft"))
+  }
+  return Ok(value = "{\"spaceId\":" + str(spaceId) + ",\"version\":" + str(version) + ",\"status\":\"approved\"}")
+}
+
+/// `GET /api/spaces/{id}/plan`: `approved` (the governing version or null),
+/// `latest` (the newest version of any status or null) and every version,
+/// oldest first. Any member; 404 for a non-member.
+pub func getPlanHandler(spaceId: in String): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  val approved = match CloudAgents.PgStore.Spaces.latestApprovedPlan(spaceId, sc) {
+    case Ok(Some(p)) -> p.toJson()
+    case Ok(None) -> "null"
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  val all = match CloudAgents.PgStore.Spaces.listPlans(spaceId, sc) {
+    case Ok(l) -> l
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  var parts: slice[String] = []
+  var latest = "null"
+  for p in all {
+    val j = p.toJson()
+    parts = parts.append(j)
+    latest = j
+  }
+  return Ok(value = "{\"approved\":" + approved + ",\"latest\":" + latest + ",\"versions\":" + listJson(parts) + "}")
+}
+
+/// `GET /api/spaces/{id}/contract`: `latest` (current contract version or null)
+/// and every version, oldest first. Any member; 404 for a non-member.
+pub func getContractHandler(spaceId: in String): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  val all = match CloudAgents.PgStore.Spaces.listContracts(spaceId, sc) {
+    case Ok(l) -> l
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  var parts: slice[String] = []
+  var latest = "null"
+  for c in all {
+    val j = c.toJson()
+    parts = parts.append(j)
+    latest = j
+  }
+  return Ok(value = "{\"latest\":" + latest + ",\"versions\":" + listJson(parts) + "}")
+}
+
+/// `GET /api/spaces/{id}/proposals?status=`: the proposals, oldest first; an
+/// empty `status` means all, otherwise it must be open, decided or withdrawn
+/// (400). Any member; 404 for a non-member.
+pub func listProposalsHandler(spaceId: in String, status: in String): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if status.length > 0 and not CloudAgents.Spaces.Model.validProposalStatus(status) {
+    return Err(error = Web.badRequest("status must be open, decided or withdrawn"))
+  }
+  val all = match CloudAgents.PgStore.Spaces.listProposals(spaceId, status, sc) {
+    case Ok(l) -> l
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  var parts: slice[String] = []
+  for p in all {
+    parts = parts.append(p.toJson())
+  }
+  return Ok(value = "{\"proposals\":" + listJson(parts) + "}")
+}
+
+/// `POST /api/spaces/{id}/proposals/{pid}/decide`: approve or reject an open
+/// proposal. Owner only (404 non-member, 403 other roles), checked before the
+/// body: `decision` must be approved or rejected and `reason` non-blank (400).
+/// The reason is stored with the decision and echoed in the response. 409 when
+/// the proposal is not open (already decided or withdrawn, or unknown), so of two
+/// racing owners exactly one wins.
+pub func decideProposalHandler(
+  spaceId: in String, proposalId: in String, req: in DecideProposalRequest
+): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayApprove(role) {
+    return Err(error = Web.forbidden("Only a space owner can decide a proposal"))
+  }
+  if not CloudAgents.Spaces.Model.validDecision(req.decision) {
+    return Err(error = Web.badRequest("decision must be approved or rejected"))
+  }
+  val reason = req.reason.trim()
+  if reason.length == 0 {
+    return Err(error = Web.badRequest("reason is required"))
+  }
+  return match CloudAgents.PgStore.Spaces.decideProposal(spaceId, proposalId, req.decision, reason, sc.userId, sc) {
+    case Ok(Some(p)) -> Ok(value = p.toJson())
+    case Ok(None) -> Err(error = Web.conflict("Proposal is not open"))
+    case Err(e) -> Err(error = dbError(e))
+  }
+}
+
+/// `POST /api/spaces/{id}/proposals/{pid}/withdraw`: withdraw an open proposal.
+/// Owner only (404 non-member, 403 other roles); 409 when it is not open.
+pub func withdrawProposalHandler(spaceId: in String, proposalId: in String): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayApprove(role) {
+    return Err(error = Web.forbidden("Only a space owner can withdraw a proposal"))
+  }
+  val withdrawn = match CloudAgents.PgStore.Spaces.withdrawProposal(spaceId, proposalId, sc) {
+    case Ok(b) -> b
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  if not withdrawn {
+    return Err(error = Web.conflict("Proposal is not open"))
+  }
+  return Ok(value = "{\"id\":" + str(proposalId) + ",\"status\":\"withdrawn\"}")
+}
+
+func versionNumber(s: in String): Long {
+  return match tryParseLong(s) {
+    case Ok(v) -> v
+    case Err(_) -> 0.toLong()
+  }
+}
+
+/// `GET /api/spaces/{id}/needs-you`: what is waiting on the caller, as
+/// `{"items":[NeedsYouItem...]}`: the newest plan draft not yet superseded by an
+/// approved version, every open proposal, and the pending blocking/review ledger
+/// entries of the space's sessions (`inboxForSpace`, which tests membership in
+/// SQL since an owner reads other members' sessions here; the owner-scoped
+/// `/api/ledger/inbox` is unchanged). Blocking entries first, then oldest first.
+/// `actionable` is "true" only when the caller may approve (an owner). Any
+/// member; 404 for a non-member.
+pub func needsYouHandler(spaceId: in String): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  val actionable = if CloudAgents.Spaces.Model.mayApprove(role) { "true" } else { "false" }
+  var items: slice[CloudAgents.Spaces.Model.RankedNeedsYou] = []
+  val allPlans = match CloudAgents.PgStore.Spaces.listPlans(spaceId, sc) {
+    case Ok(l) -> l
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  var approvedVersion = 0.toLong()
+  for p in allPlans {
+    if p.status == "approved" and versionNumber(p.version) > approvedVersion {
+      approvedVersion = versionNumber(p.version)
+    }
+  }
+  var draft: Option[CloudAgents.Spaces.Model.PlanVersion] = None
+  var draftVersion = 0.toLong()
+  for p in allPlans {
+    val v = versionNumber(p.version)
+    if p.status == "draft" and v > approvedVersion and v > draftVersion {
+      draft = Some(value = p)
+      draftVersion = v
+    }
+  }
+  match draft {
+    case Some(p) -> {
+      items = items.append(
+        CloudAgents.Spaces.Model.RankedNeedsYou(
+          item = CloudAgents.Spaces.Model.NeedsYouItem(
+            kind = "plan_draft",
+            id = p.version,
+            title = "Plan draft v" + p.version,
+            sessionId = "",
+            actionable = actionable,
+            createdAt = p.createdAt
+          ),
+          blocking = false
+        )
+      )
+    }
+    case None -> ()
+  }
+  val open = match CloudAgents.PgStore.Spaces.listProposals(spaceId, "open", sc) {
+    case Ok(l) -> l
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  for p in open {
+    items = items.append(
+      CloudAgents.Spaces.Model.RankedNeedsYou(
+        item = CloudAgents.Spaces.Model.NeedsYouItem(
+          kind = "proposal",
+          id = p.id,
+          title = p.title,
+          sessionId = p.raisedBySession,
+          actionable = actionable,
+          createdAt = p.createdAt
+        ),
+        blocking = false
+      )
+    )
+  }
+  val entries = match CloudAgents.PgStore.Ledger.inboxForSpace(spaceId, sc) {
+    case Ok(l) -> l
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  for e in entries {
+    items = items.append(
+      CloudAgents.Spaces.Model.RankedNeedsYou(
+        item = CloudAgents.Spaces.Model.NeedsYouItem(
+          kind = "ledger_entry",
+          id = e.ledgerEntry.id,
+          title = e.ledgerEntry.summary,
+          sessionId = e.ledgerEntry.sessionId,
+          actionable = actionable,
+          createdAt = e.ledgerEntry.createdAt
+        ),
+        blocking = e.ledgerEntry.severity == "blocking"
+      )
+    )
+  }
+  var parts: slice[String] = []
+  for it in CloudAgents.Spaces.Model.orderNeedsYou(items) {
+    parts = parts.append(it.toJson())
+  }
+  return Ok(value = "{\"items\":" + listJson(parts) + "}")
 }

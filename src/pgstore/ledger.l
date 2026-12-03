@@ -1031,6 +1031,31 @@ pub func inboxForUser(sc: in CloudAgents.Pg.TenantScope): Result[slice[LedgerSto
   return Ok(value = acc)
 }
 
+/// The same attention queue as `inboxForUser`, but for one space: pending
+/// review / blocking entries of the sessions attached to `spaceId`, whoever owns
+/// them. The caller must be a member of the space, tested in this SQL (an EXISTS
+/// on `space_members`), so a non-member, or an unknown space, gets an empty list;
+/// the original `inboxForUser` (owner-scoped) is deliberately untouched. Same
+/// ordering and bound.
+pub func inboxForSpace(
+  spaceId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[slice[LedgerStore.InboxEntry], CloudAgents.Db.DbError] {
+  val rows = query(sc, "SELECT " + entryCols("e") + ", s.repo_url AS repo_url, s.branch AS branch FROM ledger_entries e " + "JOIN sessions s ON s.tenant_id = e.tenant_id AND s.id = e.session_id " + "JOIN space_sessions ss ON ss.tenant_id = e.tenant_id AND ss.session_id = e.session_id AND ss.space_id = @p0 " + "WHERE EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = ss.tenant_id AND me.space_id = ss.space_id AND me.user_id = @p1) " + "AND e.review_state = 'pending' AND e.severity IN ('review', 'blocking') " + "ORDER BY CASE e.severity WHEN 'blocking' THEN 0 ELSE 1 END, e.created_at, e.id COLLATE \"C\" LIMIT 500", [spaceId, sc.userId])?
+  var acc: slice[LedgerStore.InboxEntry] = []
+  var i = 0
+  while i < rows.length.toInt() {
+    acc = acc.append(
+      LedgerStore.InboxEntry(
+        ledgerEntry = toEntry(rows[i]),
+        repoUrl = c(rows[i], "repo_url"),
+        branch = c(rows[i], "branch")
+      )
+    )
+    i = i + 1
+  }
+  return Ok(value = acc)
+}
+
 // ── Observer bookkeeping ─────────────────────────────────────────────────────
 /// A profile's observer settings, or None when it has none (not observed).
 /// Joined to profiles: settings outlive a deleted profile's row, and a

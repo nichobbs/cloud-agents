@@ -8,6 +8,7 @@
 package CloudAgents.Spaces.Model
 
 import Std.Core
+import Std.Parse
 
 // ── Vocabularies ──────────────────────────────────────────────────────────────
 /// planning | active | done | archived
@@ -151,4 +152,70 @@ pub func validateProposal(kind: in String, title: in String, proposedBody: in St
     return Some("proposedBody is required for " + kind)
   }
   return None
+}
+
+// ── Needs-you queue ───────────────────────────────────────────────────────────
+/// One thing waiting on the viewer: a plan draft, an open proposal or a pending
+/// ledger entry. `kind` is plan_draft | proposal | ledger_entry; `actionable`
+/// is "true" or "false" (only an owner can act on the first two).
+@generate(Json)
+pub record NeedsYouItem {
+  pub kind: String
+  pub id: String
+  pub title: String
+  pub sessionId: String
+  pub actionable: String
+  pub createdAt: String
+}
+
+/// A queue item with the one fact that orders it ahead of the rest.
+pub record RankedNeedsYou {
+  pub item: NeedsYouItem
+  pub blocking: Bool
+}
+
+func millisOf(s: in String): Long {
+  return match tryParseLong(s) {
+    case Ok(v) -> v
+    case Err(_) -> 0.toLong()
+  }
+}
+
+/// True when `a` is listed before `b`: blocking first, then the older
+/// `createdAt` (epoch millis text), then the smaller id as a stable tiebreak.
+pub func needsYouBefore(a: in RankedNeedsYou, b: in RankedNeedsYou): Bool {
+  if a.blocking != b.blocking {
+    return a.blocking
+  }
+  val ta = millisOf(a.item.createdAt)
+  val tb = millisOf(b.item.createdAt)
+  if ta != tb {
+    return ta < tb
+  }
+  return a.item.id < b.item.id
+}
+
+/// The queue in display order (see `needsYouBefore`); the input is not changed.
+pub func orderNeedsYou(items: in slice[RankedNeedsYou]): slice[NeedsYouItem] {
+  var sorted: slice[RankedNeedsYou] = []
+  for it in items {
+    var res: slice[RankedNeedsYou] = []
+    var placed = false
+    for cur in sorted {
+      if not placed and needsYouBefore(it, cur) {
+        res = res.append(it)
+        placed = true
+      }
+      res = res.append(cur)
+    }
+    if not placed {
+      res = res.append(it)
+    }
+    sorted = res
+  }
+  var acc: slice[NeedsYouItem] = []
+  for r in sorted {
+    acc = acc.append(r.item)
+  }
+  return acc
 }
