@@ -265,3 +265,330 @@ pub func setSpaceStatus(
   CloudAgents.PgStore.commit(u)?
   return Ok(value = ())
 }
+
+// ── Plans, contract and proposals ────────────────────────────────────────────
+//
+// Concurrency, stated exactly. Postgres runs READ COMMITTED. Every write below
+// that numbers a version or decides something first takes a row lock on the
+// space (`lockMemberSpace`, `SELECT ... FOR UPDATE`, in the same unit), so
+// concurrent savePlanDraft / approvePlan / decideProposal calls on one space
+// queue behind each other and each computes `max(version)+1` after the
+// previous holder committed. Guaranteed: writers in one space are serialised,
+// a proposal is decided at most once (the `UPDATE ... WHERE status = 'open'`
+// row count decides, a second decider gets None), and an approved decision
+// adds at most one contract/plan version. The `(tenant, space, version)`
+// primary key is the backstop: a violated key is an error, never a duplicate.
+// Not guaranteed: anything across spaces (not needed), or against a writer that
+// bypasses this package. The harness has no threads, so only the sequential
+// double-decide is tested, not a true two-caller race.
+// Every function takes the caller's scope and acts only if the caller is a
+// member of the space; role rules (who may approve) are the handlers' job.
+
+/// Lock the space row if the caller is a member. False (and nothing locked)
+/// for a missing space or a non-member. Same-unit lock; released at commit.
+func lockMemberSpace(u: in CloudAgents.PgStore.PgUnit, spaceId: in String, userId: in String): Result[Bool, CloudAgents.Db.DbError] {
+  val rows = CloudAgents.PgStore.q(u, "SELECT s.id AS id FROM spaces s WHERE s.id = @p0 AND " + memberOfS("@p1") + " FOR UPDATE", [spaceId, userId])?
+  return Ok(value = rows.length > 0)
+}
+
+func notMember(): CloudAgents.Db.DbError {
+  return CloudAgents.Db.ValidationFailed(message = "space not found or caller is not a member")
+}
+
+func planCols(): String {
+  return "p.space_id AS space_id, p.version::text AS version, p.body AS body, p.status AS status, " +
+    "p.created_by AS created_by, p.approved_by AS approved_by, " +
+    CloudAgents.Pg.msOut("p.created_at") +
+    " AS created_at, " +
+    CloudAgents.Pg.msOut("p.approved_at") +
+    " AS approved_at"
+}
+
+func toPlan(r: in DbRow): CloudAgents.Spaces.Model.PlanVersion {
+  return CloudAgents.Spaces.Model.PlanVersion(
+    spaceId = CloudAgents.PgStore.col(r, "space_id"),
+    version = CloudAgents.PgStore.col(r, "version"),
+    body = CloudAgents.PgStore.col(r, "body"),
+    status = CloudAgents.PgStore.col(r, "status"),
+    createdBy = CloudAgents.PgStore.col(r, "created_by"),
+    approvedBy = CloudAgents.PgStore.col(r, "approved_by"),
+    createdAt = CloudAgents.PgStore.col(r, "created_at"),
+    approvedAt = CloudAgents.PgStore.col(r, "approved_at")
+  )
+}
+
+func contractCols(): String {
+  return "c.space_id AS space_id, c.version::text AS version, c.body AS body, c.proposal_id AS proposal_id, " +
+    CloudAgents.Pg.msOut("c.created_at") +
+    " AS created_at"
+}
+
+func toContract(r: in DbRow): CloudAgents.Spaces.Model.ContractVersion {
+  return CloudAgents.Spaces.Model.ContractVersion(
+    spaceId = CloudAgents.PgStore.col(r, "space_id"),
+    version = CloudAgents.PgStore.col(r, "version"),
+    body = CloudAgents.PgStore.col(r, "body"),
+    proposalId = CloudAgents.PgStore.col(r, "proposal_id"),
+    createdAt = CloudAgents.PgStore.col(r, "created_at")
+  )
+}
+
+func proposalCols(): String {
+  return "x.id AS id, x.space_id AS space_id, x.kind AS kind, x.status AS status, x.title AS title, " +
+    "x.detail AS detail, x.options_json AS options_json, x.recommendation AS recommendation, " +
+    "x.proposed_body AS proposed_body, x.raised_by_session AS raised_by_session, " +
+    "x.raised_by_user AS raised_by_user, x.decision AS decision, x.decided_by AS decided_by, " +
+    "x.reason AS reason, " +
+    CloudAgents.Pg.msOut("x.created_at") +
+    " AS created_at, " +
+    CloudAgents.Pg.msOut("x.decided_at") +
+    " AS decided_at"
+}
+
+func toProposal(r: in DbRow): CloudAgents.Spaces.Model.Proposal {
+  return CloudAgents.Spaces.Model.Proposal(
+    id = CloudAgents.PgStore.col(r, "id"),
+    spaceId = CloudAgents.PgStore.col(r, "space_id"),
+    kind = CloudAgents.PgStore.col(r, "kind"),
+    status = CloudAgents.PgStore.col(r, "status"),
+    title = CloudAgents.PgStore.col(r, "title"),
+    detail = CloudAgents.PgStore.col(r, "detail"),
+    optionsJson = CloudAgents.PgStore.col(r, "options_json"),
+    recommendation = CloudAgents.PgStore.col(r, "recommendation"),
+    proposedBody = CloudAgents.PgStore.col(r, "proposed_body"),
+    raisedBySession = CloudAgents.PgStore.col(r, "raised_by_session"),
+    raisedByUser = CloudAgents.PgStore.col(r, "raised_by_user"),
+    decision = CloudAgents.PgStore.col(r, "decision"),
+    decidedBy = CloudAgents.PgStore.col(r, "decided_by"),
+    reason = CloudAgents.PgStore.col(r, "reason"),
+    createdAt = CloudAgents.PgStore.col(r, "created_at"),
+    decidedAt = CloudAgents.PgStore.col(r, "decided_at")
+  )
+}
+
+/// The caller is a member of the space that owns row alias `t`.
+func memberOfRow(t: in String, userParam: in String): String {
+  return "EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = " + t + ".tenant_id AND me.space_id = " + t + ".space_id " +
+    "AND me.user_id = " + userParam + ")"
+}
+
+/// Save a new draft plan version (max version + 1, under the space lock).
+/// Err (ValidationFailed) when the space does not exist or the caller is not a member.
+pub func savePlanDraft(
+  spaceId: in String, body: in String, createdBy: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[CloudAgents.Spaces.Model.PlanVersion, CloudAgents.Db.DbError] {
+  val ts = CloudAgents.Repository.nowMillis()
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  if not lockMemberSpace(u, spaceId, sc.userId)? {
+    return Err(error = notMember())
+  }
+  val rows = CloudAgents.PgStore.q(u, "INSERT INTO space_plans (space_id, version, body, status, created_by, created_at) " + "SELECT @p0, coalesce(max(version), 0) + 1, @p1, 'draft', @p2, " + CloudAgents.Pg.msIn(3) + " FROM space_plans WHERE space_id = @p0 " + "RETURNING space_id, version::text AS version, body, status, created_by, approved_by, " + CloudAgents.Pg.msOut("created_at") + " AS created_at, " + CloudAgents.Pg.msOut("approved_at") + " AS approved_at", [spaceId, body, createdBy, ts])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = toPlan(rows[0]))
+}
+
+/// Approve a draft plan version: it becomes `approved`, the previously approved
+/// version becomes `superseded`, and a `planning` space moves to `active`; all in
+/// one unit under the space lock. False (nothing changed) when the version is not
+/// a draft (missing, already approved or superseded, malformed) or the caller is
+/// not a member. Note it supersedes whatever other version is approved, newer or not.
+pub func approvePlan(
+  spaceId: in String, version: in String, approvedBy: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Bool, CloudAgents.Db.DbError] {
+  val ts = CloudAgents.Repository.nowMillis()
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  if not lockMemberSpace(u, spaceId, sc.userId)? {
+    return Ok(value = false)
+  }
+  val n = CloudAgents.PgStore.ex(u, "UPDATE space_plans SET status = 'approved', approved_by = @p2, approved_at = " + CloudAgents.Pg.msIn(3) + " WHERE space_id = @p0 AND version::text = @p1 AND status = 'draft'", [spaceId, version, approvedBy, ts])?
+  if n == 0 {
+    return Ok(value = false)
+  }
+  CloudAgents.PgStore.ex(u, "UPDATE space_plans SET status = 'superseded' WHERE space_id = @p0 AND status = 'approved' AND version::text <> @p1", [spaceId, version])?
+  CloudAgents.PgStore.ex(u, "UPDATE spaces SET status = 'active', updated_at = " + CloudAgents.Pg.msIn(1) + " WHERE id = @p0 AND status = 'planning'", [spaceId, ts])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = true)
+}
+
+/// Every plan version, oldest first (empty for a non-member caller).
+pub func listPlans(
+  spaceId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[slice[CloudAgents.Spaces.Model.PlanVersion], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT " + planCols() + " FROM space_plans p WHERE p.space_id = @p0 AND " + memberOfRow("p", "@p1") + " ORDER BY p.version", [spaceId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  var acc: slice[CloudAgents.Spaces.Model.PlanVersion] = []
+  for r in rows {
+    acc = acc.append(toPlan(r))
+  }
+  return Ok(value = acc)
+}
+
+/// The approved plan version, if any (None for a non-member caller).
+pub func latestApprovedPlan(
+  spaceId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Option[CloudAgents.Spaces.Model.PlanVersion], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT " + planCols() + " FROM space_plans p WHERE p.space_id = @p0 AND p.status = 'approved' AND " + memberOfRow("p", "@p1") + " ORDER BY p.version DESC LIMIT 1", [spaceId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  return Ok(value = Some(value = toPlan(rows[0])))
+}
+
+/// Every contract version, oldest first (empty for a non-member caller).
+pub func listContracts(
+  spaceId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[slice[CloudAgents.Spaces.Model.ContractVersion], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT " + contractCols() + " FROM space_contracts c WHERE c.space_id = @p0 AND " + memberOfRow("c", "@p1") + " ORDER BY c.version", [spaceId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  var acc: slice[CloudAgents.Spaces.Model.ContractVersion] = []
+  for r in rows {
+    acc = acc.append(toContract(r))
+  }
+  return Ok(value = acc)
+}
+
+/// The newest contract version, if any (None for a non-member caller).
+pub func currentContract(
+  spaceId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Option[CloudAgents.Spaces.Model.ContractVersion], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT " + contractCols() + " FROM space_contracts c WHERE c.space_id = @p0 AND " + memberOfRow("c", "@p1") + " ORDER BY c.version DESC LIMIT 1", [spaceId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  return Ok(value = Some(value = toContract(rows[0])))
+}
+
+/// Raise a proposal: assigns the id and `createdAt`, forces status `open` and
+/// clears any decision fields. Err (ValidationFailed) when the space does not
+/// exist or the caller is not a member; an invalid kind fails the CHECK (Err).
+pub func raiseProposal(
+  p: in CloudAgents.Spaces.Model.Proposal, sc: in CloudAgents.Pg.TenantScope
+): Result[CloudAgents.Spaces.Model.Proposal, CloudAgents.Db.DbError] {
+  val id = newId()
+  val ts = CloudAgents.Repository.nowMillis()
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val n = CloudAgents.PgStore.ex(u, "INSERT INTO space_proposals (id, space_id, kind, status, title, detail, options_json, recommendation, " + "proposed_body, raised_by_session, raised_by_user, created_at) " + "SELECT @p0, s.id, @p2, 'open', @p3, @p4, @p5, @p6, @p7, @p8, @p9, " + CloudAgents.Pg.msIn(10) + " FROM spaces s WHERE s.id = @p1 AND " + memberOfS("@p11"), [id, p.spaceId, p.kind, p.title, p.detail, p.optionsJson, p.recommendation, p.proposedBody, p.raisedBySession, p.raisedByUser, ts, sc.userId])?
+  if n == 0 {
+    return Err(error = notMember())
+  }
+  CloudAgents.PgStore.commit(u)?
+  return Ok(
+    value = CloudAgents.Spaces.Model.Proposal(
+      id = id,
+      spaceId = p.spaceId,
+      kind = p.kind,
+      status = "open",
+      title = p.title,
+      detail = p.detail,
+      optionsJson = p.optionsJson,
+      recommendation = p.recommendation,
+      proposedBody = p.proposedBody,
+      raisedBySession = p.raisedBySession,
+      raisedByUser = p.raisedByUser,
+      decision = "",
+      decidedBy = "",
+      reason = "",
+      createdAt = toString(ts),
+      decidedAt = ""
+    )
+  )
+}
+
+/// The space's proposals, oldest first; `status` "" = all (empty for a non-member caller).
+pub func listProposals(
+  spaceId: in String, status: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[slice[CloudAgents.Spaces.Model.Proposal], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT " + proposalCols() + " FROM space_proposals x WHERE x.space_id = @p0 AND (@p2 = '' OR x.status = @p2) AND " + memberOfRow("x", "@p1") + " ORDER BY x.created_at, x.id COLLATE \"C\"", [spaceId, sc.userId, status])?
+  CloudAgents.PgStore.commit(u)?
+  var acc: slice[CloudAgents.Spaces.Model.Proposal] = []
+  for r in rows {
+    acc = acc.append(toProposal(r))
+  }
+  return Ok(value = acc)
+}
+
+/// Decide an open proposal. None (nothing changed, handler answers 409/404) when
+/// the proposal is not open in this space or the caller is not a member. Under the
+/// space lock, one `UPDATE ... WHERE status = 'open' RETURNING` marks it decided
+/// and its row count decides whether to continue, so a proposal is decided once.
+/// `approved` + contract_change inserts the next contract version from
+/// `proposedBody`; `approved` + plan_change inserts the next plan version as
+/// `approved` and supersedes the previous approved one. All in one unit. An
+/// invalid decision is an Err. Approving a plan_change does not move the space
+/// out of `planning` (only `approvePlan` does).
+pub func decideProposal(
+  spaceId: in String, proposalId: in String, decision: in String, reason: in String, decidedBy: in String,
+  sc: in CloudAgents.Pg.TenantScope
+): Result[Option[CloudAgents.Spaces.Model.Proposal], CloudAgents.Db.DbError] {
+  if not CloudAgents.Spaces.Model.validDecision(decision) {
+    return Err(error = CloudAgents.Db.ValidationFailed(message = "decision must be approved or rejected"))
+  }
+  val ts = CloudAgents.Repository.nowMillis()
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  if not lockMemberSpace(u, spaceId, sc.userId)? {
+    return Ok(value = None)
+  }
+  val rows = CloudAgents.PgStore.q(u, "UPDATE space_proposals x SET status = 'decided', decision = @p2, reason = @p3, decided_by = @p4, decided_at = " + CloudAgents.Pg.msIn(5) + " WHERE x.id = @p1 AND x.space_id = @p0 AND x.status = 'open' RETURNING " + proposalCols(), [spaceId, proposalId, decision, reason, decidedBy, ts])?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  val decided = toProposal(rows[0])
+  if decision == "approved" and decided.kind == "contract_change" {
+    CloudAgents.PgStore.ex(u, "INSERT INTO space_contracts (space_id, version, body, proposal_id, created_at) " + "SELECT @p0, coalesce(max(version), 0) + 1, @p1, @p2, " + CloudAgents.Pg.msIn(3) + " FROM space_contracts WHERE space_id = @p0", [spaceId, decided.proposedBody, proposalId, ts])?
+  }
+  if decision == "approved" and decided.kind == "plan_change" {
+    CloudAgents.PgStore.ex(u, "UPDATE space_plans SET status = 'superseded' WHERE space_id = @p0 AND status = 'approved'", [spaceId])?
+    val author = if decided.raisedByUser.length.toInt() > 0 { decided.raisedByUser } else { decidedBy }
+    CloudAgents.PgStore.ex(u, "INSERT INTO space_plans (space_id, version, body, status, created_by, approved_by, created_at, approved_at) " + "SELECT @p0, coalesce(max(version), 0) + 1, @p1, 'approved', @p2, @p3, " + CloudAgents.Pg.msIn(4) + ", " + CloudAgents.Pg.msIn(4) + " FROM space_plans WHERE space_id = @p0", [spaceId, decided.proposedBody, author, decidedBy, ts])?
+  }
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = Some(value = decided))
+}
+
+/// Withdraw an open proposal. False when it is not open in this space or the
+/// caller is not a member; who may withdraw is the handler's rule.
+pub func withdrawProposal(
+  spaceId: in String, proposalId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Bool, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val n = CloudAgents.PgStore.ex(u, "UPDATE space_proposals x SET status = 'withdrawn' WHERE x.id = @p1 AND x.space_id = @p0 AND x.status = 'open' AND " + memberOfRow("x", "@p2"), [spaceId, proposalId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = n > 0)
+}

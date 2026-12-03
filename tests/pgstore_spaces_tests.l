@@ -428,3 +428,204 @@ test "Test removeMember's space lock blocks a concurrent holder" {
   CloudAgents.Pg.rollbackUnit(t1)
   assertTrue(blocked, "a second holder of the space lock waits")
 }
+
+// ── Plans, contract and proposals (Task 4) ───────────────────────────────────
+func unwrap[T](r: in Result[T, CloudAgents.Db.DbError]): T {
+  return match r {
+    case Ok(v) -> v
+    case Err(e) -> panic("store error: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func draft(sp: in CloudAgents.Spaces.Model.Space, body: in String, sc: in CloudAgents.Pg.TenantScope): CloudAgents.Spaces.Model.PlanVersion {
+  return unwrap(CloudAgents.PgStore.Spaces.savePlanDraft(sp.id, body, sc.userId, sc))
+}
+
+func proposal(spaceId: in String, kind: in String, body: in String, sc: in CloudAgents.Pg.TenantScope): CloudAgents.Spaces.Model.Proposal {
+  return CloudAgents.Spaces.Model.Proposal(
+    id = "", spaceId = spaceId, kind = kind, status = "", title = "T " + kind, detail = "d",
+    optionsJson = "[]", recommendation = "", proposedBody = body, raisedBySession = "sess-1",
+    raisedByUser = sc.userId, decision = "", decidedBy = "", reason = "", createdAt = "", decidedAt = ""
+  )
+}
+
+func spaceStatus(spaceId: in String, sc: in CloudAgents.Pg.TenantScope): String {
+  return match unwrap(CloudAgents.PgStore.Spaces.getSpace(spaceId, sc)) {
+    case Some(s) -> s.status
+    case None -> "none"
+  }
+}
+
+test "Test savePlanDraft numbers versions and approvePlan activates the space and supersedes the previous approved plan" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  val p1 = draft(sp, "plan one", a)
+  assertEqual(p1.version, "1", "first version")
+  assertEqual(p1.status, "draft", "draft status")
+  val p2 = draft(sp, "plan two", a)
+  assertEqual(p2.version, "2", "second version")
+  assertTrue(isNone(unwrap(CloudAgents.PgStore.Spaces.latestApprovedPlan(sp.id, a))), "nothing approved yet")
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "1", a.userId, a)), "approve v1")
+  assertEqual(spaceStatus(sp.id, a), "active", "space moved planning->active")
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "2", a.userId, a)), "approve v2")
+  val plans = unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a))
+  assertEqual(toString(plans.length), "2", "two versions")
+  assertEqual(plans[0].version, "1", "ordered by version")
+  assertEqual(plans[0].status, "superseded", "v1 superseded")
+  assertEqual(plans[1].status, "approved", "v2 approved")
+  assertEqual(plans[1].approvedBy, a.userId, "approver recorded")
+  assertTrue(plans[1].approvedAt.length.toInt() > 0, "approvedAt set")
+  assertEqual(match unwrap(CloudAgents.PgStore.Spaces.latestApprovedPlan(sp.id, a)) { case Some(v) -> v.version; case None -> "none" }, "2", "latest approved")
+}
+
+test "Test approvePlan on a non-draft returns false" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  draft(sp, "plan", a)
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "1", a.userId, a)), "first approval")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "1", a.userId, a)), "already approved")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "9", a.userId, a)), "no such version")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "x", a.userId, a)), "malformed version")
+  val plans = unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a))
+  assertEqual(toString(plans.length), "1", "no extra plan")
+  assertEqual(plans[0].status, "approved", "still approved")
+}
+
+test "Test decideProposal approved contract_change creates exactly one new contract version" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  assertTrue(isNone(unwrap(CloudAgents.PgStore.Spaces.currentContract(sp.id, a))), "no contract yet")
+  val p = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "contract_change", "contract v1", a), a))
+  assertEqual(p.status, "open", "raised open")
+  assertTrue(p.id.length.toInt() > 0, "id assigned")
+  assertTrue(p.createdAt.length.toInt() > 0, "createdAt assigned")
+  val d = unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, p.id, "approved", "ok", a.userId, a))
+  val decided = match d { case Some(v) -> v; case None -> panic("expected a decision") }
+  assertEqual(decided.status, "decided", "decided")
+  assertEqual(decided.decision, "approved", "decision")
+  assertEqual(decided.decidedBy, a.userId, "decider")
+  assertEqual(decided.reason, "ok", "reason")
+  assertTrue(decided.decidedAt.length.toInt() > 0, "decidedAt")
+  val cs = unwrap(CloudAgents.PgStore.Spaces.listContracts(sp.id, a))
+  assertEqual(toString(cs.length), "1", "one contract version")
+  assertEqual(cs[0].version, "1", "version 1")
+  assertEqual(cs[0].body, "contract v1", "body from proposal")
+  assertEqual(cs[0].proposalId, p.id, "links the proposal")
+  assertEqual(match unwrap(CloudAgents.PgStore.Spaces.currentContract(sp.id, a)) { case Some(c) -> c.version; case None -> "none" }, "1", "current")
+  // A second contract change numbers on from the first.
+  val p2 = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "contract_change", "contract v2", a), a))
+  unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, p2.id, "approved", "", a.userId, a))
+  assertEqual(match unwrap(CloudAgents.PgStore.Spaces.currentContract(sp.id, a)) { case Some(c) -> c.version + ":" + c.body; case None -> "none" }, "2:contract v2", "current is v2")
+}
+
+test "Test decideProposal twice returns None the second time and adds no second contract version" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  val p = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "contract_change", "c", a), a))
+  assertTrue(not isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, p.id, "approved", "", a.userId, a))), "first decides")
+  assertTrue(isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, p.id, "approved", "", a.userId, a))), "second is None")
+  assertTrue(isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, p.id, "rejected", "", a.userId, a))), "a flip is None too")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listContracts(sp.id, a)).length), "1", "exactly one contract version")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.withdrawProposal(sp.id, p.id, a)), "cannot withdraw a decided proposal")
+}
+
+test "Test decideProposal rejected changes no contract or plan" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  val c = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "contract_change", "c", a), a))
+  val pl = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "plan_change", "p", a), a))
+  val q = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "question", "", a), a))
+  val dc = unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, c.id, "rejected", "no", a.userId, a))
+  assertEqual(match dc { case Some(v) -> v.decision; case None -> "none" }, "rejected", "rejected")
+  unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, pl.id, "rejected", "no", a.userId, a))
+  val dq = unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, q.id, "approved", "answered", a.userId, a))
+  assertTrue(not isNone(dq), "a question can be decided")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listContracts(sp.id, a)).length), "0", "no contract")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a)).length), "0", "no plan")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listProposals(sp.id, "open", a)).length), "0", "none open")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listProposals(sp.id, "decided", a)).length), "3", "three decided")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listProposals(sp.id, "", a)).length), "3", "all")
+}
+
+test "Test plan_change approved creates an approved plan version" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  draft(sp, "plan one", a)
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "1", a.userId, a)), "approve v1")
+  val p = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "plan_change", "plan two", a), a))
+  assertTrue(not isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, p.id, "approved", "", a.userId, a))), "decided")
+  assertTrue(isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, p.id, "approved", "", a.userId, a))), "twice is None")
+  val plans = unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a))
+  assertEqual(toString(plans.length), "2", "exactly one new plan version")
+  assertEqual(plans[0].status, "superseded", "v1 superseded")
+  assertEqual(plans[1].version + ":" + plans[1].status + ":" + plans[1].body, "2:approved:plan two", "v2 approved from proposal")
+  assertEqual(plans[1].approvedBy, a.userId, "approver")
+}
+
+test "Test withdrawProposal only works on an open proposal" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  val p = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "question", "", a), a))
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.withdrawProposal(sp.id, p.id, a)), "withdrawn")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.withdrawProposal(sp.id, p.id, a)), "twice false")
+  assertTrue(isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, p.id, "approved", "", a.userId, a))), "cannot decide a withdrawn one")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listProposals(sp.id, "withdrawn", a)).length), "1", "listed as withdrawn")
+}
+
+test "Test plans, contracts and proposals are membership-gated" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val b = otherUser(a)
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  draft(sp, "plan", a)
+  val p = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "contract_change", "c", a), a))
+  // Non-member: reads are empty, writes are refused or no-ops.
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, b)).length), "0", "plans hidden")
+  assertTrue(isNone(unwrap(CloudAgents.PgStore.Spaces.latestApprovedPlan(sp.id, b))), "no approved plan")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listContracts(sp.id, b)).length), "0", "contracts hidden")
+  assertTrue(isNone(unwrap(CloudAgents.PgStore.Spaces.currentContract(sp.id, b))), "no contract")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listProposals(sp.id, "", b)).length), "0", "proposals hidden")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "1", b.userId, b)), "approve refused")
+  assertTrue(isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, p.id, "approved", "", b.userId, b))), "decide refused")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.withdrawProposal(sp.id, p.id, b)), "withdraw refused")
+  val sd = CloudAgents.PgStore.Spaces.savePlanDraft(sp.id, "evil", b.userId, b)
+  assertTrue(match sd { case Ok(_) -> false; case Err(_) -> true }, "draft refused")
+  val rp = CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "question", "", b), b)
+  assertTrue(match rp { case Ok(_) -> false; case Err(_) -> true }, "raise refused")
+  // Nothing changed for the owner.
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a)).length), "1", "still one plan")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listProposals(sp.id, "open", a)).length), "1", "still one open proposal")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listContracts(sp.id, a)).length), "0", "no contract")
+  assertEqual(spaceStatus(sp.id, a), "planning", "space untouched")
+}
