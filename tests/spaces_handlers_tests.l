@@ -865,6 +865,40 @@ test "Test pauseSessionHandler is 403 for a contributor" {
   assertTrue(cancelFlag(sid, w.owner, w.org), "the cancel marker is set")
 }
 
+test "Test pauseSessionHandler retried while the run is still live stays active, so the stop is retried" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Pause retry space")
+  val sid = attached(id, "pretry")
+  startRun(sid)
+  actAs(w.owner, w.org)
+  val first = okBody(pauseSessionHandler(id, sid))
+  assertTrue(first.contains("\"active\":\"true\""), "first pause: " + first)
+  // The container stop failed in the route (simulated: the session is still RUNNING with the
+  // marker set). A retry must report the run active again, so the route calls the stop again.
+  val again = okBody(pauseSessionHandler(id, sid))
+  assertTrue(again.contains("\"active\":\"true\""), "retry while still RUNNING: " + again)
+}
+
+test "Test listSpacesHandler reports the caller's role for each space in one read" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val a = mustCreate("List role A")
+  val b = mustCreate("List role B")
+  mustAddMember(b, w.a, "viewer")
+  actAs(w.a, w.org)
+  val body = okBody(listSpacesHandler())
+  assertTrue(body.contains("\"role\":\"viewer\""), "member of B sees viewer: " + body)
+  assertFalse(body.contains("List role A"), "a space the caller is not in is absent: " + body)
+  actAs(w.owner, w.org)
+  val mine = okBody(listSpacesHandler())
+  assertTrue(mine.contains("\"role\":\"owner\""), "owner sees owner: " + mine)
+}
+
 test "Test pauseSessionHandler answers paused false for a session that is not running" {
   if not live() {
     return

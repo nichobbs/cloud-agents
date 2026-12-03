@@ -20,6 +20,7 @@ import { Repos } from './pages/Repos';
 import { Search } from './pages/Search';
 import { SessionDetail } from './pages/SessionDetail';
 import { SessionList } from './pages/SessionList';
+import { SpaceSessionTranscript } from './pages/SpaceSessionTranscript';
 import { SpaceDetail } from './pages/SpaceDetail';
 import { Spaces } from './pages/Spaces';
 import { Todos } from './pages/Todos';
@@ -64,6 +65,7 @@ export function App() {
             />
             <Route path="/spaces" element={<RequireAuth><Spaces /></RequireAuth>} />
             <Route path="/spaces/:id" element={<RequireAuth><SpaceDetail /></RequireAuth>} />
+            <Route path="/spaces/:id/sessions/:sid" element={<RequireAuth><SpaceSessionTranscript /></RequireAuth>} />
             <Route path="/inbox" element={<RequireAuth><Inbox /></RequireAuth>} />
             <Route path="/repos" element={<RequireAuth><Repos /></RequireAuth>} />
             <Route path="/prompts" element={<RequireAuth><Prompts /></RequireAuth>} />

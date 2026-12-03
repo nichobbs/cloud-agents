@@ -99,27 +99,12 @@ func resolve(sessionId: in String): Result[Resolved, String] {
     case Ok(None) -> return Err(error = "session not found")
     case Err(e) -> return Err(error = storeFailure("the call", e))
   }
-  val spaceId = match CloudAgents.PgStore.Spaces.spaceOfSession(sessionId, sc) {
+  val here = match CloudAgents.PgStore.Spaces.resolveSessionSpace(sessionId, sc) {
     case Ok(Some(v)) -> v
     case Ok(None) -> return Err(error = notInSpace)
     case Err(e) -> return Err(error = storeFailure("the call", e))
   }
-  val role = match CloudAgents.PgStore.Spaces.memberRole(spaceId, sc) {
-    case Ok(Some(v)) -> v
-    case Ok(None) -> return Err(error = notInSpace)
-    case Err(e) -> return Err(error = storeFailure("the call", e))
-  }
-  val rows = match CloudAgents.PgStore.Spaces.listSpaceSessions(spaceId, sc) {
-    case Ok(v) -> v
-    case Err(e) -> return Err(error = storeFailure("the call", e))
-  }
-  var area = ""
-  for r in rows {
-    if r.sessionId == sessionId {
-      area = r.area
-    }
-  }
-  return Ok(value = Resolved(sc = sc, spaceId = spaceId, area = area, role = role))
+  return Ok(value = Resolved(sc = sc, spaceId = here.spaceId, area = here.area, role = here.role))
 }
 
 // ── Reply building ───────────────────────────────────────────────────────────

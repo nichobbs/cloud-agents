@@ -101,8 +101,11 @@ export function SpaceDetail() {
         items={needsYou /* the backend's order: blocking ledger entries first, then oldest first */}
         onDecide={(pid, decision, reason) => act(() => api.decideProposal(id, pid, decision, reason))}
         onApprovePlan={version => act(() => api.approvePlan(id, version))}
+        proposals={proposals}
+        proposalsStatus={tabsStatus}
       />
       <SpaceAgentsPanel
+        spaceId={id}
         sessions={sessions}
         isOwner={isOwner}
         onPause={sid => act(() => api.pauseSession(id, sid))}

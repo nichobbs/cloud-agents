@@ -307,6 +307,21 @@ test "isContainerCallbackRoute exempts container create/poll routes but not the 
     isContainerCallbackRoute("/api/sessions/abc-123/callbacks/pending"),
     "the human pending list route is NOT container-originated either — it needs normal user auth"
   )
+  assertFalse(
+    isContainerCallbackRoute("/api/sessions/abc-123/files/callbacks/x"),
+    "a later segment named callbacks is not a callback route"
+  )
+  assertFalse(
+    isContainerCallbackRoute("/api/spaces/abc-123/callbacks/x"),
+    "another resource's callbacks path is not exempt"
+  )
+  assertFalse(isContainerCallbackRoute("/api/sessions//callbacks/x"), "an empty session id is not exempt")
+  assertFalse(isContainerCallbackRoute("/api/sessions/abc-123/callbacks/"), "no route after callbacks is not exempt")
+  assertFalse(isContainerCallbackRoute("/x/api/sessions/abc-123/callbacks/x"), "the path must start at /api")
+  assertTrue(
+    isContainerCallbackRoute("/api/sessions/abc-123/callbacks/space/get-context"),
+    "space callbacks stay exempt"
+  )
   assertFalse(isContainerCallbackRoute("/api/sessions/abc-123"), "an unrelated route is never exempt")
   assertFalse(isContainerCallbackRoute("/api/health"), "the health route is unaffected by this predicate")
 }

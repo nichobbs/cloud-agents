@@ -51,6 +51,7 @@ describe('SpaceDetail', () => {
     vi.mocked(api.getContract).mockReset().mockResolvedValue({ latest: null, versions: [] });
     vi.mocked(api.listProposals).mockReset().mockResolvedValue([
       proposal({ id: 'old', title: 'Old one', createdAt: '1' }),
+      proposal({ id: 'p1', title: 'Use Postgres', detail: 'Joins matter', proposedBody: 'PG body', createdAt: '3' }),
       proposal({ id: 'dec', title: 'Pick queue', status: 'decided', decision: 'approved', decidedBy: 'alice', reason: 'Simplest option', createdAt: '2' }),
     ] as never);
     vi.mocked(api.decideProposal).mockReset().mockResolvedValue({} as never);
@@ -81,7 +82,11 @@ describe('SpaceDetail', () => {
   it('decides a proposal and refreshes', async () => {
     renderPage();
     fireEvent.change(await screen.findByLabelText('Reason'), { target: { value: 'Because' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    const approve = screen.getByRole('button', { name: 'Approve' });
+    expect(approve).toBeDisabled();
+    fireEvent.click(await screen.findByRole('button', { name: 'Show details' }));
+    expect(screen.getByText('PG body')).toBeInTheDocument();
+    fireEvent.click(approve);
     await waitFor(() => expect(api.decideProposal).toHaveBeenCalledWith('sp1', 'p1', 'approved', 'Because'));
     await waitFor(() => expect(refresh).toHaveBeenCalled());
   });

@@ -152,18 +152,13 @@ pub func createSpaceHandler(req: in CreateSpaceRequest): Result[String, Web.ApiE
 /// `GET /api/spaces`: the spaces the caller belongs to, with their role in each.
 pub func listSpacesHandler(): Result[String, Web.ApiError] {
   val sc = CloudAgents.Auth.requestScope()
-  val spaces = match CloudAgents.PgStore.Spaces.listSpaces(sc) {
+  val spaces = match CloudAgents.PgStore.Spaces.listSpacesWithRole(sc) {
     case Ok(l) -> l
     case Err(e) -> return Err(error = dbError(e))
   }
   var parts: slice[String] = []
   for s in spaces {
-    val role = match CloudAgents.PgStore.Spaces.memberRole(s.id, sc) {
-      case Ok(Some(r)) -> r
-      case Ok(None) -> ""
-      case Err(e) -> return Err(error = dbError(e))
-    }
-    parts = parts.append(spaceJson(s, role))
+    parts = parts.append(spaceJson(s.space, s.role))
   }
   return Ok(value = "{\"spaces\":[" + commaJoin(parts) + "]}")
 }
