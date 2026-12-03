@@ -201,7 +201,7 @@ test "Test getSpaceHandler is 404 for a non-member" {
   assertEqualInt(statusOf(getSpaceHandler("no-such-space")), 404, "an unknown id answers the same")
   assertEqualInt(statusOf(listSpaceSessionsHandler(id)), 404, "its session list is hidden too")
   assertEqualInt(
-    statusOf(addMemberHandler(id, AddMemberRequest(userId = w.a, role = "owner"))),
+    statusOf(addMemberHandler(id, AddMemberRequest(userId = w.a, role = "viewer"))),
     404,
     "a non-member cannot add themselves"
   )
@@ -306,7 +306,7 @@ test "addMemberHandler by the owner succeeds for an organisation member only" {
   val added = okBody(addMemberHandler(id, AddMemberRequest(userId = w.a, role = "contributor")))
   assertTrue(added.contains("\"role\":\"contributor\""), "added: " + added)
   assertEqualInt(
-    statusOf(addMemberHandler(id, AddMemberRequest(userId = w.a, role = "owner"))),
+    statusOf(addMemberHandler(id, AddMemberRequest(userId = w.a, role = "viewer"))),
     409,
     "an existing member is never re-roled"
   )
@@ -354,4 +354,65 @@ test "attachSessionHandler attaches the owner's own session, and lists it with s
   actAs(w.owner, w.org)
   val after = okBody(listSpaceSessionsHandler(id))
   assertFalse(after.contains(mine) or after.contains(theirs), "refused attaches wrote nothing")
+}
+
+func execScoped(sc: in CloudAgents.Pg.TenantScope, stmtText: in String, params: in slice[String]): Unit {
+  val conn = match CloudAgents.Pg.connectService() {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  defer {
+    conn.close()
+  }
+  val tx = match CloudAgents.Pg.beginTenantUnit(conn, sc) {
+    case Ok(t) -> t
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  match CloudAgents.Pg.execIn(tx, stmtText, params) {
+    case Ok(_) -> ()
+    case Err(e) -> {
+      CloudAgents.Pg.rollbackUnit(tx)
+      panic("exec failed: " + CloudAgents.Pg.pgErrorMessage(e))
+    }
+  }
+  match CloudAgents.Pg.commitUnit(tx) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("commit failed: " + CloudAgents.Pg.pgErrorMessage(e))
+  }
+}
+
+test "attachSessionHandler refuses observer and imported sessions like a session that is not yours" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Hidden sessions")
+  val plain = "sess-sp-plain-" + uid()
+  val observer = "sess-sp-obs-" + uid()
+  val imported = "sess-sp-imp-" + uid()
+  mkSession(plain)
+  mkSession(observer)
+  mkSession(imported)
+  val sc = CloudAgents.Auth.requestScope()
+  execScoped(sc, "UPDATE sessions SET observes_session_id = @p1 WHERE id = @p0", [observer, plain])
+  execScoped(sc, "UPDATE sessions SET imported_from = 'claude-cloud' WHERE id = @p0", [imported])
+  assertEqualInt(statusOf(attachSessionHandler(id, AttachSessionRequest(sessionId = observer, area = "x"))), 403, "observer")
+  assertEqualInt(statusOf(attachSessionHandler(id, AttachSessionRequest(sessionId = imported, area = "x"))), 403, "imported")
+  val listed = okBody(listSpaceSessionsHandler(id))
+  assertFalse(listed.contains(observer) or listed.contains(imported), "nothing was attached")
+  assertEqualInt(statusOf(attachSessionHandler(id, AttachSessionRequest(sessionId = plain, area = "x"))), 200, "plain still works")
+}
+
+test "addMemberHandler refuses to grant owner and changes nothing" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("One owner")
+  assertEqualInt(statusOf(addMemberHandler(id, AddMemberRequest(userId = w.a, role = "owner"))), 400, "owner role")
+  val members = match CloudAgents.PgStore.Spaces.listMembers(id, CloudAgents.Auth.requestScope()) {
+    case Ok(m) -> m
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqualInt(members.length.toInt(), 1, "only the creator is a member")
 }

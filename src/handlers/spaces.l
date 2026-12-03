@@ -25,6 +25,7 @@ import CloudAgents.SessionStore
 import CloudAgents.Streaming
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.Spaces
+import CloudAgents.PgStore.Sessions
 import CloudAgents.Spaces.Model
 
 val maxSpaceNameLen = 200
@@ -148,7 +149,9 @@ pub func getSpaceHandler(spaceId: in String): Result[String, Web.ApiError] {
 }
 
 /// `POST /api/spaces/{id}/members`: add an organisation member to the space.
-/// Owner only (404 non-member, 403 other roles). The user must already be an
+/// Owner only (404 non-member, 403 other roles); the role granted is
+/// `contributor` or `viewer` (the creator is the space's only owner, so
+/// "owner" is 400). The user must already be an
 /// active member of the caller's organisation (400 otherwise, so the message
 /// is the same for an unknown id and a user outside the organisation); an
 /// existing space member is 409 and keeps their role (`addMember` never
@@ -162,8 +165,11 @@ pub func addMemberHandler(spaceId: in String, req: in AddMemberRequest): Result[
   if req.userId.trim().length == 0 {
     return Err(error = Web.badRequest("userId is required"))
   }
-  if not CloudAgents.Spaces.Model.validMemberRole(req.role) {
-    return Err(error = Web.badRequest("role must be owner, contributor or viewer"))
+  // One accountable owner per space: the creator. Only contributor and viewer
+  // can be granted here ("owner" and anything unknown are 400); the store
+  // itself can still hold several owners.
+  if not (req.role == "contributor" or req.role == "viewer") {
+    return Err(error = Web.badRequest("role must be contributor or viewer"))
   }
   val inOrg = match CloudAgents.PgStore.Orgs.isActiveMember(req.userId, sc.tenantId) {
     case Ok(b) -> b
@@ -181,9 +187,12 @@ pub func addMemberHandler(spaceId: in String, req: in AddMemberRequest): Result[
       return Err(error = Web.conflict("User is already a member of this space"))
     }
   }
-  match CloudAgents.PgStore.Spaces.addMember(spaceId, req.userId, req.role, sc) {
-    case Ok(_) -> ()
+  val inserted = match CloudAgents.PgStore.Spaces.addMember(spaceId, req.userId, req.role, sc) {
+    case Ok(b) -> b
     case Err(e) -> return Err(error = dbError(e))
+  }
+  if not inserted {
+    return Err(error = Web.conflict("User is already a member of this space"))
   }
   return Ok(
     value = CloudAgents.Spaces.Model.SpaceMember(spaceId = spaceId, userId = req.userId, role = req.role).toJson()
@@ -192,8 +201,9 @@ pub func addMemberHandler(spaceId: in String, req: in AddMemberRequest): Result[
 
 /// `POST /api/spaces/{id}/sessions`: attach one of the caller's own sessions.
 /// Owner or contributor (404 non-member, 403 viewer). The session must be one
-/// the caller owns (`getSession` is owner-scoped): a session that is someone
-/// else's, or does not exist, is the same 403, so the answer is no oracle for
+/// the caller owns and that is an ordinary one (`isOwnShareableSession`: owner
+/// scoped, and not a hidden observer or read-only imported session): a session
+/// that is someone else's, does not exist, or is such a session is the same 403, so the answer is no oracle for
 /// other users' session ids. 409 when the session is already in a space.
 pub func attachSessionHandler(spaceId: in String, req: in AttachSessionRequest): Result[String, Web.ApiError] {
   val sc = CloudAgents.Auth.requestScope()
@@ -207,9 +217,8 @@ pub func attachSessionHandler(spaceId: in String, req: in AttachSessionRequest):
   if req.area.length > maxAreaLen {
     return Err(error = Web.badRequest("area is too long (max " + toString(maxAreaLen) + " characters)"))
   }
-  val owned = match CloudAgents.SessionStore.getSession(req.sessionId, sc) {
-    case Ok(Some(_)) -> true
-    case Ok(None) -> false
+  val owned = match CloudAgents.PgStore.Sessions.isOwnShareableSession(req.sessionId, sc) {
+    case Ok(b) -> b
     case Err(e) -> return Err(error = dbError(e))
   }
   if not owned {

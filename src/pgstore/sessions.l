@@ -227,6 +227,22 @@ pub func getSession(
   return Ok(value = Some(value = toSession(rows[0])))
 }
 
+/// Whether `sessionId` is one of the caller's own ordinary sessions: owned by
+/// the caller and neither a hidden observer session (`observes_session_id`)
+/// nor a read-only imported one (`imported_from`). Used to decide whether a
+/// session may be shared into a space; `getSession` is unchanged.
+pub func isOwnShareableSession(
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Bool, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT 1 AS one FROM sessions" + ownedWhere() + " AND observes_session_id = '' AND imported_from = ''", [sessionId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = rows.length > 0)
+}
+
 /// A session attached to the space, for a caller who is a member of that
 /// space, or None. Not owner-filtered: any member reads any session in the
 /// space. The gate is in the SQL: the session must have a `space_sessions`

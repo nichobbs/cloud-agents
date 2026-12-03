@@ -16,7 +16,7 @@
 //!   READ COMMITTED snapshot), so two simultaneous removals cannot both pass;
 //! - several members may hold the `owner` role; `spaces.owner_user_id` is the
 //!   creator and informational only.
-//! - `addMember` and `setSpaceStatus` return Unit and are silent no-ops for a
+//! - `addMember` (False) and `setSpaceStatus` (Unit) are silent no-ops for a
 //!   non-member caller: handlers must gate with `memberRole` first.
 @runtime_checked
 package CloudAgents.PgStore.Spaces
@@ -162,17 +162,19 @@ pub func listMembers(
 }
 
 /// Add a member (no change if already one). Takes effect only when the caller
-/// is a member of the space; whether they may add is the handler's rule.
+/// is a member of the space; whether they may add is the handler's rule. True
+/// when a row was inserted, false when the user was already a member (or the
+/// caller is not a member): an existing role is never changed.
 pub func addMember(
   spaceId: in String, userId: in String, role: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Unit, CloudAgents.Db.DbError] {
+): Result[Bool, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  CloudAgents.PgStore.ex(u, "INSERT INTO space_members (space_id, user_id, role) " + "SELECT s.id, @p1, @p2 FROM spaces s WHERE s.id = @p0 AND " + memberOfS("@p3") + " ON CONFLICT (tenant_id, space_id, user_id) DO NOTHING", [spaceId, userId, role, sc.userId])?
+  val n = CloudAgents.PgStore.ex(u, "INSERT INTO space_members (space_id, user_id, role) " + "SELECT s.id, @p1, @p2 FROM spaces s WHERE s.id = @p0 AND " + memberOfS("@p3") + " ON CONFLICT (tenant_id, space_id, user_id) DO NOTHING", [spaceId, userId, role, sc.userId])?
   CloudAgents.PgStore.commit(u)?
-  return Ok(value = ())
+  return Ok(value = n > 0)
 }
 
 /// The statement `removeMember` runs first to serialise removals per space.
