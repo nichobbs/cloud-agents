@@ -22,6 +22,7 @@ import CloudAgents.Pg.Startup
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.Imports
+import CloudAgents.PgStore.Reencrypt
 import CloudAgents.ImportHandlers
 import CloudAgents.Orgs
 import CloudAgents.OrgSync
@@ -193,6 +194,15 @@ func headerOf(req: in Web.Request, name: in String): String {
 /// `admitRequest` with the request's cookie, Origin and CSRF facts. A request with no
 /// `Authorization` bearer and a browser-session cookie is authenticated by the session
 /// (docs/browser-sessions.md); every request that carries a bearer is exactly as it was.
+/// An environment variable's value, or "" when unset.
+func envText(name: in String): String {
+  val v = Env.GetEnvironmentVariable(name)
+  if DotNetString.IsNullOrEmpty(v) {
+    return ""
+  }
+  return v
+}
+
 pub func admitRequestFull(
   method: in String,
   path: in String,
@@ -222,6 +232,9 @@ pub func admitRequestFull(
   if DotNetString.IsNullOrEmpty(apiToken) {
     apiToken = ""
   }
+  // The previous operator value, honoured only for the rotation overlap window
+  // (docs/secret-rotation.md): a second way to present the same credential.
+  val apiPrevious = CloudAgents.Auth.effectiveOperatorPrevious(apiToken, envText("CLOUD_AGENTS_API_TOKEN_PREVIOUS"))
   // /api/maintenance/* is the operator control plane the maintenance poller
   // calls: it has its own scoped credential and never admits an OAuth
   // identity or open mode (CloudAgents.Auth.authorizeMaintenance).
@@ -235,7 +248,8 @@ pub func admitRequestFull(
       operatorSetting = ""
     }
     val maintBearer = match CloudAgents.Auth.extractBearerToken(authHeader) { case Some(t) -> t; case None -> "" }
-    match CloudAgents.Auth.authorizeMaintenance(authHeader, maintToken, apiToken, operatorSetting) {
+    val maintPrevious = envText("CLOUD_AGENTS_MAINTENANCE_TOKEN_PREVIOUS")
+    match CloudAgents.Auth.authorizeMaintenanceRotating(authHeader, maintToken, maintPrevious, apiToken, apiPrevious, operatorSetting) {
       case Allowed(userId) -> {
         match CloudAgents.PgStore.Tenancy.ensurePersonalTenant(userId) {
           case Ok(_) -> ()
@@ -245,14 +259,15 @@ pub func admitRequestFull(
           }
         }
         CloudAgents.Auth.setCurrentUserId(userId)
-        val viaMaintenanceToken = CloudAgents.Auth.maintenanceTokenUsable(maintToken, apiToken) and
-          CloudAgents.Auth.constantTimeEquals(maintBearer, maintToken)
-        if viaMaintenanceToken {
+        // The label says WHICH configured value matched (never the value): `maintenance`,
+        // `maintenance:previous`, `operator` or `operator:previous`.
+        val matched = CloudAgents.Auth.maintenanceMatchLabel(maintBearer, maintToken, maintPrevious, apiToken, apiPrevious, operatorSetting)
+        if matched.startsWith("maintenance") {
           CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(CloudAgents.Audit.MechMaintenanceToken))
-          CloudAgents.SecurityEvents.recordAuthSuccess(CloudAgents.Audit.MechMaintenanceToken, "maintenance", "", path)
+          CloudAgents.SecurityEvents.recordAuthSuccess(CloudAgents.Audit.MechMaintenanceToken, matched, "", path)
         } else {
           CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(CloudAgents.Audit.MechOperatorToken))
-          CloudAgents.SecurityEvents.recordAuthSuccess(CloudAgents.Audit.MechOperatorToken, "operator", "", path)
+          CloudAgents.SecurityEvents.recordAuthSuccess(CloudAgents.Audit.MechOperatorToken, matched, "", path)
         }
         return None
       }
@@ -279,8 +294,8 @@ pub func admitRequestFull(
       )
       return Some(value = Web.forbidden("an import token can only call /api/imports/claude/*"))
     }
-    match CloudAgents.PgStore.Imports.resolveImportToken(bearer) {
-      case Ok(Some(p)) -> {
+    match CloudAgents.PgStore.Imports.resolveImportTokenState(bearer) {
+      case Ok(TokenResolved(p)) -> {
         CloudAgents.Auth.setCurrentUserId(p.userId)
         CloudAgents.Auth.setCurrentTenantId(p.tenantId)
         CloudAgents.Auth.setCurrentImportTokenId(p.tokenId)
@@ -288,7 +303,19 @@ pub func admitRequestFull(
         CloudAgents.SecurityEvents.recordAuthSuccess(CloudAgents.Audit.MechImportToken, p.userId, p.tenantId, "token:" + p.tokenId)
         return None
       }
-      case Ok(None) -> {
+      case Ok(TokenExpired(tokenId)) -> {
+        // A genuine credential whose lifetime ended, like an ended browser session: refused and
+        // recorded, but not a credential-guessing failure, so the source is not charged.
+        return failedAuthRefusal(
+          CloudAgents.Audit.MechImportToken,
+          CloudAgents.Audit.RsNotAllowed,
+          "token:" + tokenId + ":expired",
+          path,
+          "this import token has expired; create a new one",
+          false
+        )
+      }
+      case Ok(TokenUnknown) -> {
         return failedAuthRefusal(
           CloudAgents.Audit.MechImportToken, CloudAgents.Audit.RsInvalid, "", path, "unknown or revoked import token", true
         )
@@ -306,7 +333,7 @@ pub func admitRequestFull(
       case WebNone -> ()
       case WebAllowed(userId, tokenHash) -> {
         CloudAgents.Auth.setCurrentWebSessionHash(tokenHash)
-        return admitAuthenticated(userId, CloudAgents.Audit.MechWebSession, method, path, orgHeader)
+        return admitAuthenticated(userId, CloudAgents.Audit.MechWebSession, method, path, orgHeader, "")
       }
       case WebDenied(e, actor) -> {
         return failedAuthRefusal(
@@ -328,20 +355,23 @@ pub func admitRequestFull(
   // GitHub bearers can be closed to API clients (CLOUD_AGENTS_ACCEPT_GITHUB_BEARER=0): the
   // operator token (matched below) and every other mechanism are separate and unaffected.
   if oauthOn and bearer.length.toInt() > 0 and not CloudAgents.WebSessionHandlers.acceptGitHubBearer() and
-    not (apiToken.length.toInt() > 0 and CloudAgents.Auth.constantTimeEquals(bearer, apiToken)) {
+    CloudAgents.Auth.matchGeneration(bearer, apiToken, apiPrevious) == CloudAgents.Auth.generationNone() {
     CloudAgents.SecurityEvents.recordAuthFailure(
       CloudAgents.Audit.MechGitHubOAuth, CloudAgents.Audit.RsNotAllowed, "", "", path
     )
     return Some(value = Web.unauthorized("GitHub bearer tokens are not accepted on this server; sign in through the app"))
   }
-  match CloudAgents.OAuth.authenticateRequest(path, authHeader, apiToken) {
+  match CloudAgents.OAuth.authenticateRequestPrevious(path, authHeader, apiToken, apiPrevious) {
     case Allowed(userId) -> {
+      val generation = if bearer.length > 0 {
+        CloudAgents.Auth.matchGeneration(bearer, apiToken, apiPrevious)
+      } else {
+        CloudAgents.Auth.generationNone()
+      }
       val mechanism = CloudAgents.Audit.successMechanism(
-        userId,
-        CloudAgents.Auth.operatorUserId(),
-        apiToken.length > 0 and bearer.length > 0 and CloudAgents.Auth.constantTimeEquals(bearer, apiToken)
+        userId, CloudAgents.Auth.operatorUserId(), generation != CloudAgents.Auth.generationNone()
       )
-      return admitAuthenticated(userId, mechanism, method, path, orgHeader)
+      return admitAuthenticated(userId, mechanism, method, path, orgHeader, CloudAgents.Auth.generationActorSuffix(generation))
     }
     case Denied(e) -> {
       return failedAuthRefusal(
@@ -360,7 +390,12 @@ pub func admitRequestFull(
 /// personal tenant, the identity and mechanism stamps, the active-organisation
 /// membership check, the security event and the read-only guard for imported sessions.
 func admitAuthenticated(
-  userId: in String, mechanism: in CloudAgents.Audit.Mechanism, method: in String, path: in String, orgHeader: in String
+  userId: in String,
+  mechanism: in CloudAgents.Audit.Mechanism,
+  method: in String,
+  path: in String,
+  orgHeader: in String,
+  actorSuffix: in String
 ): Option[Web.ApiError] {
   // Tenant-owned rows reference the user's personal tenant, so it must
   // exist before the request writes anything (cached per process).
@@ -398,7 +433,7 @@ func admitAuthenticated(
     }
   }
   CloudAgents.SecurityEvents.recordAuthSuccess(
-    mechanism, CloudAgents.SecurityEvents.actorLabel(userId), CloudAgents.Auth.requestScope().tenantId, ""
+    mechanism, CloudAgents.SecurityEvents.actorLabel(userId) + actorSuffix, CloudAgents.Auth.requestScope().tenantId, ""
   )
   // A session imported from Claude Code is a read-only record
   // (docs/claude-session-import.md §7.1).
@@ -2764,6 +2799,19 @@ pub func main(): Unit {
     Env.Exit(CloudAgents.Pg.Startup.runMigrateCommand())
     return
   }
+  // `--reencrypt [--dry-run] [--limit N]` rewrites every stored ciphertext under the current
+  // ENCRYPTION_KEY (docs/secret-rotation.md) and exits without serving.
+  val cmdArgs = parseCommandLine(Env.get_CommandLine())
+  if hasFlag(cmdArgs, "--reencrypt") {
+    val limitArg = flagIntValue(cmdArgs, "--limit")
+    if limitArg < 0 {
+      println("ERROR: --limit needs a whole number of at most 9 digits (0 or absent = no limit)")
+      Env.Exit(2)
+      return
+    }
+    Env.Exit(CloudAgents.PgStore.Reencrypt.runCommand(hasFlag(cmdArgs, "--dry-run"), limitArg))
+    return
+  }
   // Refuse to serve without Postgres, or under a role that could bypass
   // row-level security (spec §5.1).
   match CloudAgents.Pg.Startup.checkServiceRole() {
@@ -2807,6 +2855,19 @@ pub func main(): Unit {
   println(CloudAgents.NetworkPolicy.dockerTransportBannerNow())
   println(CloudAgents.RunnerEnv.repoMcpTrustBannerNow())
   for line in CloudAgents.RunnerBroker.startupBanners() {
+    println(line)
+  }
+
+  for line in CloudAgents.Crypto.keyBannerLines(envText("ENCRYPTION_KEY"), envText("ENCRYPTION_KEY_PREVIOUS")) {
+    println(line)
+  }
+  // Rotation: say whether a previous value is configured and honoured, never the value.
+  for line in CloudAgents.Auth.rotationBannerLines(
+    envText("CLOUD_AGENTS_API_TOKEN"),
+    envText("CLOUD_AGENTS_API_TOKEN_PREVIOUS"),
+    envText("CLOUD_AGENTS_MAINTENANCE_TOKEN"),
+    envText("CLOUD_AGENTS_MAINTENANCE_TOKEN_PREVIOUS")
+  ) {
     println(line)
   }
 
@@ -3261,6 +3322,36 @@ func hasFlag(args: in StringArray, flag: in String): Bool {
     idx = idx + 1
   }
   return false
+}
+
+/// The integer after `flag` (`--limit 5`): 0 when the flag is absent, -1 when it is present but its
+/// value is missing, not a plain number or longer than 9 digits (callers refuse rather than guess).
+func flagIntValue(args: in StringArray, flag: in String): Int {
+  var idx = 1
+  while idx < getStringArrayLength(args) {
+    if getStringArrayValue(args, idx) == flag {
+      if idx + 1 >= getStringArrayLength(args) {
+        return -1
+      }
+      val raw = getStringArrayValue(args, idx + 1)
+      if raw.length.toInt() == 0 or raw.length.toInt() > 9 {
+        return -1
+      }
+      var n = 0
+      var i = 0
+      while i < raw.length.toInt() {
+        val c = raw.codeUnitAt(i)
+        if c < 48 or c > 57 {
+          return -1
+        }
+        n = n * 10 + (c - 48)
+        i = i + 1
+      }
+      return n
+    }
+    idx = idx + 1
+  }
+  return 0
 }
 
 pub func parseCommandLine(cmdLine: in String): StringArray {

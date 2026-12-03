@@ -40,6 +40,8 @@ services:
       dockerfile: deploy/api.Dockerfile
     environment:
       - ENCRYPTION_KEY=${ENCRYPTION_KEY:?set ENCRYPTION_KEY in Coolify's environment variables}
+      # Rotation (docs/secret-rotation.md): the key being retired, set only during a rotation.
+      - ENCRYPTION_KEY_PREVIOUS=${ENCRYPTION_KEY_PREVIOUS:-}
       - CLOUD_AGENTS_WHITELIST=${CLOUD_AGENTS_WHITELIST:-}
       # Empty whitelist admits no GitHub user; "1" (exactly) opts in to letting any
       # authenticated GitHub user sign in. The operator token is unaffected.
@@ -146,13 +148,18 @@ services:
       # API refuses every request (docs/CAPABILITY_AUDIT.md §2.2). The
       # maintenance poller does NOT use it.
       - CLOUD_AGENTS_API_TOKEN=${CLOUD_AGENTS_API_TOKEN:?set CLOUD_AGENTS_API_TOKEN in Coolify's environment variables}
+      # Rotation overlap (docs/secret-rotation.md): the token being retired, set only during a rotation.
+      - CLOUD_AGENTS_API_TOKEN_PREVIOUS=${CLOUD_AGENTS_API_TOKEN_PREVIOUS:-}
       # The maintenance poller's own credential, accepted only on
       # /api/maintenance/* (at least 32 characters, different from the
       # operator token). While it is set the operator token is not accepted
       # on those routes (CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN=1
       # re-allows it).
       - CLOUD_AGENTS_MAINTENANCE_TOKEN=${CLOUD_AGENTS_MAINTENANCE_TOKEN:?set CLOUD_AGENTS_MAINTENANCE_TOKEN in Coolify's environment variables}
+      - CLOUD_AGENTS_MAINTENANCE_TOKEN_PREVIOUS=${CLOUD_AGENTS_MAINTENANCE_TOKEN_PREVIOUS:-}
       - CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN=${CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN:-}
+      # Lifetime of new import tokens in days (1 to 365; anything else is 30): docs/secret-rotation.md.
+      - CLOUDAGENTS_IMPORT_TOKEN_TTL_DAYS=${CLOUDAGENTS_IMPORT_TOKEN_TTL_DAYS:-}
       # The mediating Docker proxy (docs/runner-isolation.md): the Lyric client reads the first, the
       # Docker CLI (`docker volume rm` for a deleted session's workspace) reads the second.
       - CLOUD_AGENTS_DOCKER_TCP_HOST=docker-proxy:2375

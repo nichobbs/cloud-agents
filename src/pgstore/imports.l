@@ -12,12 +12,14 @@
 package CloudAgents.PgStore.Imports
 
 import Std.Parse
+import Std.Environment
 import Std.Core
 import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
 import CloudAgents.Db
+import CloudAgents.Auth
 import CloudAgents.Crypto
 import CloudAgents.Ledger.Model
 import CloudAgents.PgStore.Ledger
@@ -35,6 +37,9 @@ pub record ImportTokenInfo {
   pub createdAt: String
   pub lastUsedAt: String
   pub revoked: Bool
+  /// Epoch-millisecond text, on the database's clock.
+  pub expiresAt: String
+  pub expired: Bool
 }
 
 /// A newly created token. The raw token exists only here.
@@ -102,7 +107,9 @@ func longOf(s: in String): Long {
 func tokenCols(): String {
   return "id, label, " + CloudAgents.Pg.msOut("created_at") + " AS created_at, " +
     "COALESCE(" + CloudAgents.Pg.msOut("last_used_at") + ", '') AS last_used_at, " +
-    "CASE WHEN revoked_at IS NULL THEN '0' ELSE '1' END AS revoked"
+    "CASE WHEN revoked_at IS NULL THEN '0' ELSE '1' END AS revoked, " +
+    CloudAgents.Pg.msOut("expires_at") + " AS expires_at, " +
+    "CASE WHEN expires_at <= now() THEN '1' ELSE '0' END AS expired"
 }
 
 func toTokenInfo(r: in DbRow): ImportTokenInfo {
@@ -111,7 +118,9 @@ func toTokenInfo(r: in DbRow): ImportTokenInfo {
     label = col(r, "label"),
     createdAt = col(r, "created_at"),
     lastUsedAt = col(r, "last_used_at"),
-    revoked = col(r, "revoked") == "1"
+    revoked = col(r, "revoked") == "1",
+    expiresAt = col(r, "expires_at"),
+    expired = col(r, "expired") == "1"
   )
 }
 
@@ -125,6 +134,20 @@ func activeMemberSql(): String {
 pub func createImportToken(
   userId: in String, tenantId: in String, label: in String
 ): Result[Option[CreatedImportToken], CloudAgents.Db.DbError] {
+  return createImportTokenWithTtl(
+    userId, tenantId, label, CloudAgents.Auth.importTokenTtlDays(Std.Environment.getVarOrDefault("CLOUDAGENTS_IMPORT_TOKEN_TTL_DAYS", ""))
+  )
+}
+
+/// `createImportToken` with an explicit lifetime in days (1 to 365; anything else is the default).
+pub func createImportTokenWithTtl(
+  userId: in String, tenantId: in String, label: in String, ttlDays: in Int
+): Result[Option[CreatedImportToken], CloudAgents.Db.DbError] {
+  val days = if ttlDays < 1 or ttlDays > CloudAgents.Auth.maxImportTokenTtlDays() {
+    CloudAgents.Auth.defaultImportTokenTtlDays()
+  } else {
+    ttlDays
+  }
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
@@ -135,7 +158,7 @@ pub func createImportToken(
   }
   val raw = importTokenPrefix + newId().replace("-", "") + newId().replace("-", "")
   val id = newId()
-  CloudAgents.PgStore.ex(u, "INSERT INTO import_tokens (id, tenant_id, user_id, token_hash, label) VALUES (@p0, @p1, @p2, @p3, @p4)", [id, tenantId, userId, hashImportToken(raw), label])?
+  CloudAgents.PgStore.ex(u, "INSERT INTO import_tokens (id, tenant_id, user_id, token_hash, label, expires_at) VALUES (@p0, @p1, @p2, @p3, @p4, now() + @p5::integer * interval '1 day')", [id, tenantId, userId, hashImportToken(raw), label, toString(days)])?
   val rows = CloudAgents.PgStore.q(u, "SELECT " + tokenCols() + " FROM import_tokens WHERE id = @p0", [id])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = Some(value = CreatedImportToken(info = toTokenInfo(rows[0]), token = raw)))
@@ -167,23 +190,48 @@ pub func revokeImportToken(userId: in String, tenantId: in String, id: in String
   return Ok(value = n > 0)
 }
 
-/// The principal a raw token acts for: None when it is unknown, revoked, or
-/// its user is no longer an active member of its tenant. Records the use.
+/// How a presented import token resolved.
+pub union ImportResolution {
+  case TokenResolved(principal: ImportPrincipal)
+  /// A genuine token whose lifetime has ended (its user is still a member): refused, but not a guess.
+  case TokenExpired(tokenId: String)
+  case TokenUnknown
+}
+
+/// The principal a raw token acts for: None when it is unknown, revoked, EXPIRED, or its user is no
+/// longer an active member of its tenant. Records the use.
 pub func resolveImportToken(raw: in String): Result[Option[ImportPrincipal], CloudAgents.Db.DbError] {
+  val state = resolveImportTokenState(raw)?
+  return match state {
+    case TokenResolved(p) -> Ok(value = Some(value = p))
+    case TokenExpired(_) -> Ok(value = None)
+    case TokenUnknown -> Ok(value = None)
+  }
+}
+
+/// Resolve a raw token, telling an expired one from an unknown one. Expiry is judged by the database
+/// clock in the same statement that records the use, so an instance's clock never decides it.
+pub func resolveImportTokenState(raw: in String): Result[ImportResolution, CloudAgents.Db.DbError] {
   if not raw.startsWith(importTokenPrefix) {
-    return Ok(value = None)
+    return Ok(value = TokenUnknown)
   }
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val rows = CloudAgents.PgStore.q(u, "UPDATE import_tokens t SET last_used_at = now() WHERE t.token_hash = @p0 AND t.revoked_at IS NULL " + "AND EXISTS (SELECT 1 FROM memberships m WHERE m.tenant_id = t.tenant_id AND m.user_id = t.user_id AND NOT m.suspended) " + "RETURNING t.id, t.tenant_id, t.user_id", [hashImportToken(raw)])?
-  CloudAgents.PgStore.commit(u)?
-  if rows.length.toInt() == 0 {
-    return Ok(value = None)
+  val member = "EXISTS (SELECT 1 FROM memberships m WHERE m.tenant_id = t.tenant_id AND m.user_id = t.user_id AND NOT m.suspended)"
+  val rows = CloudAgents.PgStore.q(u, "UPDATE import_tokens t SET last_used_at = now() WHERE t.token_hash = @p0 AND t.revoked_at IS NULL " + "AND t.expires_at > now() AND " + member + " RETURNING t.id, t.tenant_id, t.user_id", [hashImportToken(raw)])?
+  if rows.length.toInt() > 0 {
+    CloudAgents.PgStore.commit(u)?
+    val r = rows[0]
+    return Ok(value = TokenResolved(principal = ImportPrincipal(tokenId = col(r, "id"), tenantId = col(r, "tenant_id"), userId = col(r, "user_id"))))
   }
-  val r = rows[0]
-  return Ok(value = Some(value = ImportPrincipal(tokenId = col(r, "id"), tenantId = col(r, "tenant_id"), userId = col(r, "user_id"))))
+  val ended = CloudAgents.PgStore.q(u, "SELECT t.id FROM import_tokens t WHERE t.token_hash = @p0 AND t.revoked_at IS NULL AND t.expires_at <= now() AND " + member, [hashImportToken(raw)])?
+  CloudAgents.PgStore.commit(u)?
+  if ended.length.toInt() > 0 {
+    return Ok(value = TokenExpired(tokenId = col(ended[0], "id")))
+  }
+  return Ok(value = TokenUnknown)
 }
 
 /// Count one findings POST against the token's hourly cap; false (and

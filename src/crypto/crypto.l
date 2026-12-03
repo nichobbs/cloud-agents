@@ -2,9 +2,18 @@
 //!
 //! AES-256-CBC then HMAC-SHA256 (encrypt-then-MAC): a random 16-byte IV per
 //! encryption, AES-256-CBC/PKCS7 ciphertext, and a 32-byte HMAC-SHA256 tag
-//! over `IV ‖ ciphertext`. The stored blob is base64(IV ‖ ciphertext ‖ tag).
+//! over `IV ‖ ciphertext`. The body is base64(IV ‖ ciphertext ‖ tag).
 //! Decryption verifies the tag in constant time before decrypting, so
 //! tampering or a wrong key fails cleanly rather than returning garbage.
+//!
+//! Key rotation (docs/secret-rotation.md). A stored blob is `k1:<key id>:<body>`,
+//! where the key id is the first 8 hex characters of SHA-256("cloud-agents-key-id"
+//! ‖ key): it names the key without revealing it. Encryption always uses
+//! ENCRYPTION_KEY. Decryption picks the key by id among ENCRYPTION_KEY and
+//! ENCRYPTION_KEY_PREVIOUS. A blob with no `k1:` prefix (written before key ids
+//! existed) is the bare body: it is tried with the current key, then the previous
+//! one, so there is no flag day. `--reencrypt` (CloudAgents.PgStore.Reencrypt)
+//! rewrites every stored blob under the current key.
 //!
 //! Byte buffers are Lyric-native `slice[Byte]`, which the FFI boundary
 //! marshals to/from .NET `byte[]` (docs/lyric/reference.md §"Cross-boundary
@@ -147,13 +156,21 @@ func constantTimeEqualsB64(presented: in String, expected: in String): Bool {
   return CloudAgents.Text.constantTimeEquals(presented, expected)
 }
 
-/// Whether credential encryption is available (ENCRYPTION_KEY present).
-pub func isConfigured(): Bool {
-  return not DotNetString.IsNullOrEmpty(Env.GetEnvironmentVariable("ENCRYPTION_KEY"))
+/// The prefix of a blob that names its key. The legacy format is bare base64, whose alphabet has
+/// no `:`, so the two cannot be confused.
+pub func keyedPrefix(): String {
+  return "k1:"
 }
 
-func loadKey(): Result[slice[Byte], CryptoError] {
-  val raw = Env.GetEnvironmentVariable("ENCRYPTION_KEY")
+/// The id of a key: first 8 hex characters of SHA-256("cloud-agents-key-id" ‖ key). Domain
+/// separated from the AES key and the MAC key, and one-way, so it can be logged and stored.
+pub func keyIdOfBytes(key: in slice[Byte]): String {
+  val digest = toHexLower(sha256(encGetBytes(utf8(), "cloud-agents-key-id").concat(key)))
+  return digest.substring(0, 8)
+}
+
+/// Decode a base64 key and check it is 32 bytes (AES-256).
+pub func parseKeyB64(raw: in String): Result[slice[Byte], CryptoError] {
   if DotNetString.IsNullOrEmpty(raw) {
     return Err(error = NotConfigured)
   }
@@ -169,6 +186,65 @@ func loadKey(): Result[slice[Byte], CryptoError] {
   }
 }
 
+/// The id of a base64 key, or the reason it is unusable.
+pub func keyIdOfB64(raw: in String): Result[String, CryptoError] {
+  val key = parseKeyB64(raw)?
+  return Ok(value = keyIdOfBytes(key))
+}
+
+/// The key id a stored blob names, or "" for a legacy blob (no prefix) or a malformed prefix.
+pub func blobKeyId(blob: in String): String {
+  if not blob.startsWith(keyedPrefix()) {
+    return ""
+  }
+  if blob.length < 12 or blob.substring(11, 1) != ":" {
+    return ""
+  }
+  val id = blob.substring(3, 8)
+  var i = 0
+  while i < 8 {
+    val c = id.codeUnitAt(i)
+    val hex = (c >= 48 and c <= 57) or (c >= 97 and c <= 102)
+    if not hex {
+      return ""
+    }
+    i = i + 1
+  }
+  return id
+}
+
+/// Whether the blob is in the keyed format (prefix present, id well formed).
+pub func isKeyedBlob(blob: in String): Bool {
+  return blobKeyId(blob).length > 0
+}
+
+/// The base64 body of a blob: after `k1:<id>:` for a keyed blob, the whole text for a legacy one.
+pub func blobBody(blob: in String): String {
+  if isKeyedBlob(blob) {
+    return blob.substring(12, blob.length - 12)
+  }
+  return blob
+}
+
+/// Where a stored blob stands against the configured keys: `current`, `previous`, `legacy` (no key
+/// id), `unknown` (names a key that is neither), or `malformed` (a `k1:` prefix that is not well formed).
+pub func blobStanding(blob: in String, currentKeyId: in String, previousKeyId: in String): String {
+  if blob.startsWith(keyedPrefix()) and not isKeyedBlob(blob) {
+    return "malformed"
+  }
+  val id = blobKeyId(blob)
+  if id.length == 0 {
+    return "legacy"
+  }
+  if currentKeyId.length > 0 and id == currentKeyId {
+    return "current"
+  }
+  if previousKeyId.length > 0 and id == previousKeyId {
+    return "previous"
+  }
+  return "unknown"
+}
+
 /// Separate the MAC key from the AES key by hashing it with a domain label, so
 /// the same bytes are never used for both cipher and MAC.
 func macKeyFor(aesKey: in slice[Byte]): slice[Byte] {
@@ -179,9 +255,7 @@ func macOf(macKey: in slice[Byte], data: in slice[Byte]): slice[Byte] {
   return hmacHashData(macKey, data)
 }
 
-/// Encrypt a plaintext value, returning base64(IV ‖ ciphertext ‖ tag).
-pub func encrypt(plaintext: in String): Result[String, CryptoError] {
-  val key = loadKey()?
+func encryptBody(key: in slice[Byte], plaintext: in String): Result[String, CryptoError] {
   return try {
     val ptBytes = encGetBytes(utf8(), plaintext)
     val iv = rngGetBytes(ivLen)
@@ -201,11 +275,9 @@ pub func encrypt(plaintext: in String): Result[String, CryptoError] {
   }
 }
 
-/// Decrypt a blob produced by `encrypt`, verifying its tag first.
-pub func decrypt(blob: in String): Result[String, CryptoError] {
-  val key = loadKey()?
+func decryptBody(key: in slice[Byte], body: in String): Result[String, CryptoError] {
   return try {
-    val all = fromBase64(blob)
+    val all = fromBase64(body)
     val total = all.length.toInt()
     val ctLen = total - ivLen - macLen
     if ctLen < 0 {
@@ -232,4 +304,132 @@ pub func decrypt(blob: in String): Result[String, CryptoError] {
   } catch Bug as b {
     Err(error = DecryptFailed(message = b.message))
   }
+}
+
+/// Encrypt under the base64 key `keyB64`: `k1:<key id>:<body>`.
+pub func encryptWithKeyB64(keyB64: in String, plaintext: in String): Result[String, CryptoError] {
+  val key = parseKeyB64(keyB64)?
+  val body = encryptBody(key, plaintext)?
+  return Ok(value = keyedPrefix() + keyIdOfBytes(key) + ":" + body)
+}
+
+/// Decrypt `blob` given the current and previous base64 keys (either may be empty). A keyed blob
+/// uses the key its id names; a legacy blob is tried with the current key, then the previous one.
+/// A previous key that is unusable (not base64, not 32 bytes) is skipped: it can only be absent.
+pub func decryptWithKeysB64(blob: in String, currentB64: in String, previousB64: in String): Result[String, CryptoError] {
+  val cur = parseKeyB64(currentB64)?
+  var havePrev = false
+  var prev: slice[Byte] = []
+  match parseKeyB64(previousB64) {
+    case Ok(k) -> {
+      prev = k
+      havePrev = true
+    }
+    case Err(_) -> ()
+  }
+  if blob.startsWith(keyedPrefix()) and not isKeyedBlob(blob) {
+    return Err(error = DecryptFailed(message = "malformed key id prefix"))
+  }
+  val id = blobKeyId(blob)
+  val body = blobBody(blob)
+  if id.length > 0 {
+    if id == keyIdOfBytes(cur) {
+      return decryptBody(cur, body)
+    }
+    if havePrev and id == keyIdOfBytes(prev) {
+      return decryptBody(prev, body)
+    }
+    return Err(
+      error = DecryptFailed(
+        message = "encrypted under key id " + id + ", which is neither ENCRYPTION_KEY nor ENCRYPTION_KEY_PREVIOUS"
+      )
+    )
+  }
+  // Legacy blob: no key id. The tag check tells the right key from a wrong one.
+  match decryptBody(cur, body) {
+    case Ok(t) -> return Ok(value = t)
+    case Err(e) -> {
+      if not havePrev {
+        return Err(error = e)
+      }
+      return decryptBody(prev, body)
+    }
+  }
+}
+
+/// Whether credential encryption is available (ENCRYPTION_KEY present).
+pub func isConfigured(): Bool {
+  return not DotNetString.IsNullOrEmpty(Env.GetEnvironmentVariable("ENCRYPTION_KEY"))
+}
+
+func envOrEmpty(name: in String): String {
+  val v = Env.GetEnvironmentVariable(name)
+  if DotNetString.IsNullOrEmpty(v) {
+    return ""
+  }
+  return v
+}
+
+/// The id of ENCRYPTION_KEY, or "" when it is unset or unusable.
+pub func currentKeyId(): String {
+  return match keyIdOfB64(envOrEmpty("ENCRYPTION_KEY")) {
+    case Ok(id) -> id
+    case Err(_) -> ""
+  }
+}
+
+/// The id of ENCRYPTION_KEY_PREVIOUS, or "" when it is unset, unusable, or the same key as the
+/// current one (a previous key equal to the current one adds nothing).
+pub func previousKeyId(): String {
+  val prev = match keyIdOfB64(envOrEmpty("ENCRYPTION_KEY_PREVIOUS")) {
+    case Ok(id) -> id
+    case Err(_) -> ""
+  }
+  if prev == currentKeyId() {
+    return ""
+  }
+  return prev
+}
+
+/// Startup lines about the key set: the current key id and whether a previous key is honoured.
+/// Key ids are one-way hashes, safe to log; the keys themselves never are.
+pub func keyBannerLines(currentB64: in String, previousB64: in String): slice[String] {
+  var lines: slice[String] = []
+  if DotNetString.IsNullOrEmpty(currentB64) {
+    return lines
+  }
+  val cur = match keyIdOfB64(currentB64) {
+    case Ok(id) -> id
+    case Err(_) -> ""
+  }
+  if cur.length == 0 {
+    return lines
+  }
+  if DotNetString.IsNullOrEmpty(previousB64) {
+    return lines.append("encryption: key id " + cur + ", no previous key")
+  }
+  val prev = match keyIdOfB64(previousB64) {
+    case Ok(id) -> id
+    case Err(_) -> ""
+  }
+  if prev.length == 0 {
+    return lines.append("WARNING: ENCRYPTION_KEY_PREVIOUS is not a valid 32-byte base64 key: ignored (current key id " + cur + ")")
+  }
+  if prev == cur {
+    return lines.append("WARNING: ENCRYPTION_KEY_PREVIOUS is the same key as ENCRYPTION_KEY: ignored (key id " + cur + ")")
+  }
+  return lines.append(
+    "encryption: key id " + cur + ", previous key id " + prev + " is accepted for decryption; run --reencrypt, then remove ENCRYPTION_KEY_PREVIOUS"
+  )
+}
+
+/// Encrypt a plaintext value under ENCRYPTION_KEY, returning `k1:<key id>:<base64 body>`.
+pub func encrypt(plaintext: in String): Result[String, CryptoError] {
+  return encryptWithKeyB64(envOrEmpty("ENCRYPTION_KEY"), plaintext)
+}
+
+/// Decrypt a blob produced by `encrypt` (or by an earlier release, with no key id), verifying
+/// its tag first, with ENCRYPTION_KEY and, if set, ENCRYPTION_KEY_PREVIOUS.
+pub func decrypt(blob: in String): Result[String, CryptoError] {
+  return decryptWithKeysB64(blob, envOrEmpty("ENCRYPTION_KEY"), envOrEmpty("ENCRYPTION_KEY_PREVIOUS"))
 }

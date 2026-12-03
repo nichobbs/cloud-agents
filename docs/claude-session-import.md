@@ -258,6 +258,13 @@ query on it checks the caller's active membership itself
 - An import token authorises **only** the `/api/imports/claude/*` routes. Every
   other route refuses it with 403, so a leaked token cannot read sessions or
   start runs.
+- Tokens expire (`expires_at`, migration `0013`): a new token lives `CLOUDAGENTS_IMPORT_TOKEN_TTL_DAYS`
+  days (1 to 365; default 30), judged on the database clock when the token is resolved. An expired
+  token is refused with a recorded `import_token` failure (actor `token:<id>:expired`, reason
+  `not_allowed`) and is not charged to the source's failed-authentication budget, because it is a genuine
+  credential that ended, not a guess. Tokens that existed when the migration ran got 90 days from then.
+  The list shows each token's expiry; rotate by creating a new token, giving it to the importer, and
+  revoking the old one (`docs/secret-rotation.md`, runbook H).
 - The PWA's **Imports** page (`/imports`) creates, lists and revokes tokens,
   and clears tombstones (`DELETE /api/imports/tombstones/{ccrSessionId}`).
 

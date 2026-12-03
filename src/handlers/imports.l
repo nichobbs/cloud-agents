@@ -133,6 +133,10 @@ func tokenJson(t: in ImportTokenInfo): String {
     str(t.lastUsedAt) +
     ",\"revoked\":" +
     boolJson(t.revoked) +
+    ",\"expiresAt\":" +
+    str(t.expiresAt) +
+    ",\"expired\":" +
+    boolJson(t.expired) +
     "}"
 }
 
