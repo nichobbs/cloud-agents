@@ -136,6 +136,19 @@ describe('Profiles tool enablement (#614/#615/#616)', () => {
     );
   });
 
+  it("defaults a new profile's credentials to 'selected' with no grants (least privilege)", async () => {
+    const user = userEvent.setup();
+    render(<Profiles />);
+    await screen.findByText('No profiles yet — create one above.');
+
+    await user.type(screen.getByLabelText('Profile name'), 'least-privilege');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
+
+    expect(api.addProfile).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'least-privilege', credentialMode: 'selected', credentials: [] }),
+    );
+  });
+
   it('rejects a selected-mode profile with no tools, client-side, before any save', async () => {
     const user = userEvent.setup();
     render(<Profiles />);

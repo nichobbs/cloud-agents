@@ -4,6 +4,7 @@ package CloudAgents.RunnerEnvTests
 import Std.Core
 import Std.Testing
 import CloudAgents.RunnerEnv
+import CloudAgents.RunnerCredentials
 
 test "baseRunnerEnvs emits the seven base vars in order" {
   val envs = baseRunnerEnvs(
@@ -98,4 +99,109 @@ test "credential and EXTRA_REPOS env building compose the way createRunnerContai
     "EXTRA_REPOS lands before credentials, matching createRunnerContainer's own ordering"
   )
   assertEqual(envs[8], "GITHUB_TOKEN=ghp_secret", "credential lands last")
+}
+
+// ─── What a run is handed (docs/runner-credentials.md): the ticket's done-when ──
+// Assembles the credential-bearing environment exactly as
+// CloudAgents.Docker.createRunnerContainer does: base vars, the repository token, then the
+// credentials CloudAgents.RunnerCredentials.selectCredentials lets through.
+val vaultNames: slice[String] = [
+  "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "NPM_TOKEN", "DOCKER_PASSWORD"
+]
+
+val vaultValues: slice[String] = [
+  "anthropic-value", "openai-value", "gemini-value", "github-vault-value", "gh-token-value", "aws-secret-value", "npm-value", "docker-value"
+]
+
+func handedEnv(
+  observer: in Bool, mode: in String, harness: in String, appToken: in String, requireApp: in Bool, grants: in slice[String]
+): slice[String] {
+  val base = baseRunnerEnvs("p", "https://github.com/o/r", "main", harness, "m", "", "s")
+  val withToken = withRepoToken(base, appToken)
+  val chosen = CloudAgents.RunnerCredentials.selectCredentials(
+    observer, mode, harness, vaultNames, vaultValues, appToken.length > 0, requireApp, grants
+  )
+  return withCredentialEnvs(withToken, chosen.names, chosen.values)
+}
+
+func allOf(envs: in slice[String]): String {
+  var acc = ""
+  for e in envs {
+    acc = acc + e + "\n"
+  }
+  return acc
+}
+
+test "a no-profile run is handed its model credentials and the App token, and nothing else from the vault" {
+  val none: slice[String] = []
+  val envs = handedEnv(false, "default", "claude", "ghs_APPTOKEN", false, none)
+  val text = allOf(envs)
+  assertTrue(hasEnvName(envs, "ANTHROPIC_API_KEY"), "its model key")
+  assertTrue(text.contains("GITHUB_TOKEN=ghs_APPTOKEN"), "the App token is the repository credential")
+  for forbidden in ["OPENAI_API_KEY", "GEMINI_API_KEY", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "NPM_TOKEN", "DOCKER_PASSWORD"] {
+    assertFalse(hasEnvName(envs, forbidden), "not handed: " + forbidden)
+  }
+  for value in ["openai-value", "gemini-value", "github-vault-value", "gh-token-value", "aws-secret-value", "npm-value", "docker-value"] {
+    assertFalse(text.contains(value), "the value never reaches the environment: " + value)
+  }
+}
+
+test "a no-profile run with no App token still clones: the vault GITHUB_TOKEN, and nothing else extra" {
+  val none: slice[String] = []
+  val envs = handedEnv(false, "default", "claude", "", false, none)
+  assertTrue(allOf(envs).contains("GITHUB_TOKEN=github-vault-value"), "today's behaviour is kept for existing deployments")
+  assertFalse(hasEnvName(envs, "AWS_SECRET_ACCESS_KEY"), "but not the rest of the vault")
+  assertFalse(hasEnvName(envs, "GH_TOKEN"), "nor another GitHub name")
+}
+
+test "when App tokens are required no vault GitHub token reaches the run under any mode" {
+  val grants: slice[String] = ["GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN"]
+  for mode in ["default", "profile", "all", "legacy"] {
+    val envs = handedEnv(false, mode, "claude", "", true, grants)
+    assertFalse(allOf(envs).contains("github-vault-value"), mode + ": the vault GitHub token")
+    assertFalse(allOf(envs).contains("gh-token-value"), mode + ": GH_TOKEN")
+  }
+}
+
+test "a profile run is handed exactly its grants, an observer only model credentials, legacy everything" {
+  val grants: slice[String] = ["NPM_TOKEN", "OPENAI_API_KEY"]
+  val profile = handedEnv(false, "profile", "claude", "", false, grants)
+  assertTrue(hasEnvName(profile, "NPM_TOKEN"), "a granted credential")
+  assertTrue(hasEnvName(profile, "OPENAI_API_KEY"), "another granted credential")
+  assertFalse(hasEnvName(profile, "ANTHROPIC_API_KEY"), "a model key it was not granted is not handed over")
+  assertFalse(hasEnvName(profile, "GITHUB_TOKEN"), "no repository credential unless granted")
+  val none: slice[String] = []
+  val observer = handedEnv(true, "default", "claude", "", false, none)
+  assertTrue(hasEnvName(observer, "ANTHROPIC_API_KEY"), "an observer gets its model key")
+  assertFalse(hasEnvName(observer, "GITHUB_TOKEN"), "and no repository token")
+  assertFalse(hasEnvName(observer, "NPM_TOKEN"), "and nothing else")
+  val legacy = handedEnv(false, "legacy", "claude", "", false, none)
+  for n in vaultNames {
+    assertTrue(hasEnvName(legacy, n), "legacy hands over " + n)
+  }
+}
+
+test "the App token is not shadowed by a later GITHUB_TOKEN entry" {
+  val none: slice[String] = []
+  for mode in ["default", "all", "legacy"] {
+    val envs = handedEnv(false, mode, "claude", "ghs_APPTOKEN", false, none)
+    var count = 0
+    for e in envs {
+      if e.startsWith("GITHUB_TOKEN=") {
+        count = count + 1
+      }
+    }
+    assertEqual(toString(count), "1", mode + ": exactly one GITHUB_TOKEN, and it is the App token")
+    assertTrue(allOf(envs).contains("GITHUB_TOKEN=ghs_APPTOKEN"), mode + ": the App token")
+  }
+}
+
+test "presentEnvNames lists the delivered names without reading a value" {
+  val envs: slice[String] = ["A=1", "B=secret", "CC=3"]
+  val wanted: slice[String] = ["B", "X", "A"]
+  val found = presentEnvNames(envs, wanted)
+  assertEqual(toString(found.length.toInt()), "2", "two present")
+  assertEqual(found[0], "B", "in the order asked")
+  assertEqual(found[1], "A", "in the order asked")
+  assertFalse(hasEnvName(envs, "C"), "a prefix of a name is not the name")
 }

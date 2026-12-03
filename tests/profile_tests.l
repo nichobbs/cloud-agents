@@ -680,6 +680,60 @@ test "Selected-mode profile injects only its granted credentials" {
   assertEqualInt(orphaned.length.toInt(), 0, "unknown profile id -> no credentials (fail closed)")
 }
 
+test "The least-privilege fetches: named credentials only, and what a profile says about credentials" {
+  if not live() {
+    return
+  }
+  val userId = freshUser("prof-least-privilege")
+  mustPutCredential(userId, "ANTHROPIC_API_KEY", "a_secret")
+  mustPutCredential(userId, "AWS_KEY", "aws_secret")
+  mustPutCredential(userId, "GITHUB_TOKEN", "ghp_secret")
+
+  val wanted: slice[String] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY"]
+  val named = mustProfileCreds(CloudAgents.Repository.decryptedCredentialsByName(CloudAgents.Scope.userScope(userId), wanted))
+  assertEqualInt(named.length.toInt(), 1, "only the named credential the vault has")
+  assertTrue(hasCred(named, "ANTHROPIC_API_KEY"), "the named one")
+  assertTrue(not hasCred(named, "AWS_KEY"), "the rest stays in the vault")
+  val noNames: slice[String] = []
+  assertEqualInt(
+    mustProfileCreds(CloudAgents.Repository.decryptedCredentialsByName(CloudAgents.Scope.userScope(userId), noNames)).length.toInt(),
+    0,
+    "no names, nothing"
+  )
+
+  val locked = mustProfile(
+    addProfile(
+      CloudAgents.Pg.personalScope(userId), "info-selected", "", "none", "selected", ["GITHUB_TOKEN", "AWS_KEY"], [], [], [], "all", []
+    )
+  )
+  val info = match CloudAgents.Repository.profileCredentialInfo(CloudAgents.Pg.personalScope(userId), locked.id) {
+    case Ok(i) -> i
+    case Err(e) -> panic(CloudAgents.Repository.credentialErrorMessage(e))
+  }
+  assertTrue(info.found, "resolves")
+  assertEqual(info.mode, "selected", "mode")
+  assertEqualInt(info.grants.length.toInt(), 2, "its grants")
+  val allProfile = mustProfile(
+    addProfile(CloudAgents.Pg.personalScope(userId), "info-all", "", "none", "all", [], [], [], [], "all", [])
+  )
+  val allInfo = match CloudAgents.Repository.profileCredentialInfo(CloudAgents.Pg.personalScope(userId), allProfile.id) {
+    case Ok(i) -> i
+    case Err(e) -> panic(CloudAgents.Repository.credentialErrorMessage(e))
+  }
+  assertEqual(allInfo.mode, "all", "an all profile")
+  assertEqualInt(allInfo.grants.length.toInt(), 0, "no grants listed for all mode")
+  val missing = match CloudAgents.Repository.profileCredentialInfo(CloudAgents.Pg.personalScope(userId), "does-not-exist") {
+    case Ok(i) -> i
+    case Err(e) -> panic(CloudAgents.Repository.credentialErrorMessage(e))
+  }
+  assertFalse(missing.found, "an unresolved profile is reported, so the caller injects nothing")
+  val none = match CloudAgents.Repository.profileCredentialInfo(CloudAgents.Pg.personalScope(userId), "") {
+    case Ok(i) -> i
+    case Err(e) -> panic(CloudAgents.Repository.credentialErrorMessage(e))
+  }
+  assertFalse(none.found, "no profile")
+}
+
 test "Selected-mode profile enables only its granted tools, and fails OPEN for unresolved profiles" {
   if not live() {
     return

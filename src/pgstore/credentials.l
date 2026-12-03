@@ -334,6 +334,36 @@ pub func decryptedCredentialsForProfile(
   }
 }
 
+/// What a profile says about credentials (see `CloudAgents.Repository.ProfileCredentialInfo`).
+pub func profileCredentialInfo(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String
+): Result[CloudAgents.Repository.ProfileCredentialInfo, CloudAgents.Repository.CredentialError] {
+  val none: slice[String] = []
+  if profileId.length == 0 {
+    return Ok(value = CloudAgents.Repository.ProfileCredentialInfo(found = false, mode = "", grants = none))
+  }
+  val profile = match CloudAgents.PgStore.Library.getProfile(profileId, sc) {
+    case Ok(p) -> p
+    case Err(e) -> return Err(error = dbErr(e))
+  }
+  return match profile {
+    case None -> Ok(value = CloudAgents.Repository.ProfileCredentialInfo(found = false, mode = "", grants = none))
+    case Some(p) -> Ok(
+      value = CloudAgents.Repository.ProfileCredentialInfo(
+        found = true, mode = p.credentialMode, grants = if p.credentialMode == "selected" { p.credentials } else { none }
+      )
+    )
+  }
+}
+
+/// Decrypt only the named credentials of the user.
+pub func decryptedCredentialsByName(
+  sc: in CloudAgents.Pg.UserScope, names: in slice[String]
+): Result[slice[CloudAgents.Repository.CredentialValue], CloudAgents.Repository.CredentialError] {
+  val rows = match encryptedRows(sc) { case Ok(r) -> r; case Err(e) -> return Err(error = dbErr(e)) }
+  return Ok(value = decryptRows(rows, false, names))
+}
+
 // ─── GitHub OAuth token refresh ─────────────────────────────────────────────
 /// Store (or replace) the user's refresh-token metadata, encrypting the
 /// refresh token. The expiry inputs are GitHub's `expires_in` /

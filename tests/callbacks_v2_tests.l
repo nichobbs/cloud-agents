@@ -16,6 +16,9 @@ import CloudAgents.Repository
 import CloudAgents.Scope
 import CloudAgents.SessionStore
 import CloudAgents.Db
+import CloudAgents.PgStore.CredentialGrants
+import CloudAgents.RunnerCredentials
+import Db as LyricDb
 import extern System.Environment as Env
 import extern System.Text.Encoding as Utf8Encoding
 
@@ -813,3 +816,193 @@ test "remember caps the number of distinct keys per repo but always allows overw
   }
 }
 
+
+// ── request_secret and the runner credential policy (docs/runner-credentials.md D5) ──
+func ownerSql(stmtText: in String): Unit {
+  val conn = match CloudAgents.Pg.connectDsn(Std.Environment.getVarOrDefault(CloudAgents.Pg.migrateDsnVar(), "")) {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  defer {
+    conn.close()
+  }
+  val none: slice[String] = []
+  match conn.execute(LyricDb.unsafeRawSql(stmtText), none) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(stmtText + ": " + e.message)
+  }
+}
+
+func putGrant(sessionId: in String, userId: in String, mode: in String, names: in slice[String], source: in String): Unit {
+  val none: slice[String] = []
+  val g = CloudAgents.RunnerCredentials.GrantRecord(
+    sessionId = sessionId, runSeq = 1, tenantId = CloudAgents.Scope.personalTenantId(userId), userId = userId, harness = "claude",
+    mode = mode, credentialNames = names, repoSource = source, appRepos = none, appPermissions = "", appTokenExpiresAt = "",
+    installationId = "", appFallback = ""
+  )
+  match CloudAgents.PgStore.CredentialGrants.record(g) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func createStatus(sid: in String, token: in String, name: in String): Int {
+  return match createSecretRequestHandler(sid, bearer(token), CreateSecretRequestRequest(name = name, reason = "x")) {
+    case Ok(_) -> 200
+    case Err(e) -> e.status
+  }
+}
+
+func grantRows(sid: in String, userId: in String): slice[CloudAgents.PgStore.CredentialGrants.StoredGrant] {
+  return match CloudAgents.PgStore.CredentialGrants.listForSession(sid, CloudAgents.Scope.personalTenantId(userId)) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "request_secret refuses a GitHub token under any name while App tokens are required" {
+  if not live() {
+    return
+  }
+  val me = fresh("secret-require")
+  val sid = uniq("sess-secret-require")
+  mkSession(sid)
+  val token = mintToken(sid, me)
+  for n in ["GITHUB_TOKEN", "github_token", "gh_token", "COPILOT_GITHUB_TOKEN", "GH_PAT"] {
+    mustPutCredential(me, n, "ghp_value_" + n)
+  }
+  mustPutCredential(me, "NPM_TOKEN", "npm_value")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "1")
+  for n in ["GITHUB_TOKEN", "github_token", "gh_token", "COPILOT_GITHUB_TOKEN", "GH_PAT"] {
+    assertEqualInt(createStatus(sid, token, n), 403, "refused while required: " + n)
+  }
+  assertEqualInt(createStatus(sid, token, "NPM_TOKEN"), 200, "a non-GitHub credential still goes to a human")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "")
+  assertEqualInt(createStatus(sid, token, "GITHUB_TOKEN"), 200, "and without the requirement it is as before")
+}
+
+test "request_secret refuses a GitHub token when the run's repository credential is an App token" {
+  if not live() {
+    return
+  }
+  val me = fresh("secret-apptoken")
+  val sid = uniq("sess-secret-apptoken")
+  mkSession(sid)
+  val token = mintToken(sid, me)
+  mustPutCredential(me, "GITHUB_TOKEN", "ghp_value")
+  mustPutCredential(me, "GH_TOKEN", "ghp_value_2")
+  val none: slice[String] = []
+  putGrant(sid, me, "default", none, "app_token")
+  assertEqualInt(createStatus(sid, token, "GITHUB_TOKEN"), 403, "GITHUB_TOKEN")
+  assertEqualInt(createStatus(sid, token, "GH_TOKEN"), 403, "GH_TOKEN")
+}
+
+test "request_secret under a selected profile is limited to that profile's grants" {
+  if not live() {
+    return
+  }
+  val me = fresh("secret-profile")
+  val sid = uniq("sess-secret-profile")
+  mkSession(sid)
+  val token = mintToken(sid, me)
+  mustPutCredential(me, "ANTHROPIC_API_KEY", "a_value")
+  mustPutCredential(me, "NPM_TOKEN", "npm_value")
+  val granted: slice[String] = ["ANTHROPIC_API_KEY", "CLOUD_AGENTS_CALLBACK_TOKEN"]
+  putGrant(sid, me, "profile", granted, "none")
+  assertEqualInt(createStatus(sid, token, "NPM_TOKEN"), 403, "outside the grants")
+  assertEqualInt(createStatus(sid, token, "ANTHROPIC_API_KEY"), 200, "inside them")
+}
+
+test "a delivered request_secret credential is recorded as a grant of the run before the value is returned" {
+  if not live() {
+    return
+  }
+  val me = fresh("secret-record")
+  val sid = uniq("sess-secret-record")
+  mkSession(sid)
+  val token = mintToken(sid, me)
+  mustPutCredential(me, "NPM_TOKEN", "npm_secret_value")
+  val none: slice[String] = []
+  putGrant(sid, me, "default", none, "none")
+  val created = match createSecretRequestHandler(sid, bearer(token), CreateSecretRequestRequest(name = "NPM_TOKEN", reason = "publish")) {
+    case Ok(r) -> r
+    case Err(e) -> panic("create failed: " + toString(e.status))
+  }
+  match answerSecretRequestHandler(sid, created.id, AnswerSecretRequestRequest(decision = "approve")) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("answer failed: " + toString(e.status))
+  }
+  match getSecretRequestHandler(sid, created.id, bearer(token)) {
+    case Ok(d) -> assertEqual(d.value, "npm_secret_value", "delivered")
+    case Err(e) -> assertTrue(false, "poll failed: " + toString(e.status))
+  }
+  val rows = grantRows(sid, me)
+  assertEqual(toString(rows.length.toInt()), "2", "the run's grant and the delivery")
+  assertEqual(rows[1].repoSource, "request_secret", "source")
+  assertEqual(rows[1].credentialNames, "[\"NPM_TOKEN\"]", "the name")
+  assertFalse(rows[1].credentialNames.contains("npm_secret_value"), "never the value")
+  assertEqual(rows[1].userId, me, "the owner")
+}
+
+test "when the grant cannot be recorded the secret is not delivered" {
+  if not live() {
+    return
+  }
+  val me = fresh("secret-failclosed")
+  val sid = uniq("sess-secret-failclosed")
+  mkSession(sid)
+  val token = mintToken(sid, me)
+  mustPutCredential(me, "NPM_TOKEN", "npm_secret_value")
+  val created = match createSecretRequestHandler(sid, bearer(token), CreateSecretRequestRequest(name = "NPM_TOKEN", reason = "publish")) {
+    case Ok(r) -> r
+    case Err(e) -> panic("create failed: " + toString(e.status))
+  }
+  match answerSecretRequestHandler(sid, created.id, AnswerSecretRequestRequest(decision = "approve")) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("answer failed: " + toString(e.status))
+  }
+  ownerSql("REVOKE INSERT ON public.run_credential_grants FROM cloudagents_app")
+  var value = "not-polled"
+  match getSecretRequestHandler(sid, created.id, bearer(token)) {
+    case Ok(d) -> {
+      value = d.value
+    }
+    case Err(_) -> {
+      value = "error"
+    }
+  }
+  ownerSql("GRANT INSERT ON public.run_credential_grants TO cloudagents_app")
+  assertEqual(value, "", "an unrecordable delivery returns no value")
+  assertEqual(toString(grantRows(sid, me).length.toInt()), "0", "and wrote nothing")
+}
+
+test "a policy that changed between approval and delivery stops the delivery" {
+  if not live() {
+    return
+  }
+  val me = fresh("secret-changed")
+  val sid = uniq("sess-secret-changed")
+  mkSession(sid)
+  val token = mintToken(sid, me)
+  mustPutCredential(me, "GITHUB_TOKEN", "ghp_value")
+  val created = match createSecretRequestHandler(sid, bearer(token), CreateSecretRequestRequest(name = "GITHUB_TOKEN", reason = "push")) {
+    case Ok(r) -> r
+    case Err(e) -> panic("create failed: " + toString(e.status))
+  }
+  match answerSecretRequestHandler(sid, created.id, AnswerSecretRequestRequest(decision = "approve")) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("answer failed: " + toString(e.status))
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "1")
+  var value = "not-polled"
+  match getSecretRequestHandler(sid, created.id, bearer(token)) {
+    case Ok(d) -> {
+      value = d.value
+    }
+    case Err(_) -> {
+      value = "error"
+    }
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "")
+  assertEqual(value, "", "the GitHub token is not delivered once App tokens are required")
+}

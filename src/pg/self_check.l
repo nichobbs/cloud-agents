@@ -117,8 +117,8 @@ pub func check(conn: in DbConnection): Result[Unit, String] {
   // way to change or remove an event (migration 0007, docs/security-events.md).
   // The audit trail and the kill-switch history are append-only by privilege: the
   // service role must hold no way to change or remove a row of either (migrations
-  // 0007 and 0008, docs/security-events.md, docs/kill-switch.md).
-  val appendOnly: slice[String] = ["security_events", "freeze_history"]
+  // 0007, 0008 and 0010, docs/security-events.md, docs/kill-switch.md).
+  val appendOnly: slice[String] = ["security_events", "freeze_history", "run_credential_grants"]
   for table in appendOnly {
     val auditWrite = match one(conn, "SELECT COALESCE(has_table_privilege(current_user, to_regclass('public." + table + "'), 'UPDATE') OR " + "has_table_privilege(current_user, to_regclass('public." + table + "'), 'DELETE') OR " + "has_table_privilege(current_user, to_regclass('public." + table + "'), 'TRUNCATE') OR " + "has_any_column_privilege(current_user, to_regclass('public." + table + "'), 'UPDATE'), false)::text AS bad")? {
       case Some(r) -> flag(r, "bad")

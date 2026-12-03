@@ -59,12 +59,14 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0006_graph_ingest_tokens", statements = graphIngestTokenStatements()),
     PgMigration(version = "0007_security_events", statements = securityEventStatements()),
     PgMigration(version = "0008_kill_switch", statements = killSwitchStatements()),
-    PgMigration(version = "0009_web_sessions", statements = webSessionStatements())
+    PgMigration(version = "0009_web_sessions", statements = webSessionStatements()),
+    PgMigration(version = "0010_run_credential_grants", statements = runCredentialGrantStatements()),
+    PgMigration(version = "0011_run_credential_grants_fallback", statements = runCredentialGrantFallbackStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0009_web_sessions"
+  return "0011_run_credential_grants_fallback"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1189,5 +1191,48 @@ func webSessionStatements(): slice[String] {
     "CREATE INDEX web_sessions_ended ON public.web_sessions (expires_at)",
     "REVOKE ALL ON public.web_sessions FROM PUBLIC",
     "GRANT SELECT, INSERT, UPDATE, DELETE ON public.web_sessions TO cloudagents_app"
+  ]
+}
+
+/// Migration 0010: `run_credential_grants`, the append-only record of which credentials
+/// each run received (docs/runner-credentials.md D5). A GLOBAL table like
+/// `security_events`: written by the worker thread that creates a run's container,
+/// read by `CloudAgents.PgStore.CredentialGrants`, which takes the tenant from the
+/// request's scope and authorises each read itself. The service role may INSERT and
+/// SELECT only (the startup self-check refuses to serve if it can change or remove a
+/// row). Names only: no column can hold a credential value, a token, a key or a JWT.
+func runCredentialGrantStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.run_credential_grants (" + "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " +
+      "occurred_at timestamptz NOT NULL DEFAULT now(), " +
+      "session_id text NOT NULL CHECK (session_id <> ''), " +
+      "run_seq integer NOT NULL, " +
+      "tenant_id text NOT NULL CHECK (tenant_id <> ''), " +
+      "user_id text NOT NULL CHECK (user_id <> ''), " +
+      "harness text NOT NULL DEFAULT '', " +
+      "mode text NOT NULL CHECK (mode IN ('default', 'profile', 'all', 'legacy')), " +
+      "credential_names text NOT NULL DEFAULT '[]', " +
+      "repo_source text NOT NULL CHECK (repo_source IN ('app_token', 'vault', 'none')), " +
+      "app_repos text NOT NULL DEFAULT '[]', " +
+      "app_permissions text NOT NULL DEFAULT '', " +
+      "app_token_expires_at text NOT NULL DEFAULT '', " +
+      "installation_id text NOT NULL DEFAULT '', " +
+      "grant_digest text NOT NULL CHECK (length(grant_digest) = 64))",
+    "CREATE INDEX run_credential_grants_session ON public.run_credential_grants (tenant_id, session_id, id)",
+    "REVOKE ALL ON public.run_credential_grants FROM PUBLIC",
+    "GRANT SELECT, INSERT ON public.run_credential_grants TO cloudagents_app"
+  ]
+}
+
+/// Migration 0011: a grant row can also record a credential delivered through
+/// `request_secret` (source `request_secret`), and says why a configured App did not give
+/// the run its token (`app_fallback`). Privileges are unchanged: INSERT and SELECT only.
+func runCredentialGrantFallbackStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_repo_source_check",
+    "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
+      "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret'))",
+    "ALTER TABLE public.run_credential_grants ADD COLUMN app_fallback text NOT NULL DEFAULT '' " +
+      "CHECK (app_fallback IN ('', 'not_configured', 'no_installation', 'repos_not_covered'))"
   ]
 }
