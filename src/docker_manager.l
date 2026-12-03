@@ -11,6 +11,10 @@ import CloudAgents.Harnesses
 import CloudAgents.DockerPolicy
 import CloudAgents.NetworkPolicy
 import CloudAgents.PgStore.Freezes
+import CloudAgents.PgStore.Sessions
+import CloudAgents.GitHubApp
+import CloudAgents.RunnerBroker
+import CloudAgents.RunnerCredentials
 import CloudAgents.PgStore.WebSessions
 import CloudAgents.WebSessionHandlers
 import CloudAgents.Audit
@@ -264,39 +268,97 @@ pub async func createRunnerContainer(
     }
   }
 
-  // Inject the credentials the profile grants (least privilege): 'selected'
-  // profiles inject only their named grants, 'all'/no-profile inject every
-  // credential. Decrypted here and never logged. Best-effort per credential —
-  // an individual undecryptable secret (rotated ENCRYPTION_KEY, tampered value)
-  // is skipped with a warning so one bad row can't block every run, while a
-  // database-read failure (can't reach the store at all) still aborts the run.
-  // GITHUB_TOKEN in particular flows on to the container's mcp.json via the
-  // entrypoint template, finally wiring up the GitHub MCP server.
+  // Which credentials reach the runner (docs/runner-credentials.md). In order: decide
+  // the mode, decide the repository credential (a per-run GitHub App installation
+  // token restricted to the session's repositories, or today's vault token where the
+  // App is not configured or installed, or a refusal), then read only the vault
+  // credentials that mode allows. The freeze gate above has already run, so a frozen
+  // scope mints and decrypts nothing. Nothing here logs a value or a token.
+  val credScope = CloudAgents.Pg.personalScope(userId)
+  val legacyInjection = CloudAgents.RunnerBroker.legacyInjection()
+  val requireApp = CloudAgents.RunnerBroker.requireAppTokens()
+  val profileInfo = match CloudAgents.Repository.profileCredentialInfo(credScope, profileId) {
+    case Ok(i) -> i
+    case Err(e) -> return Err(error = "Failed to load credentials: " + CloudAgents.Repository.credentialErrorMessage(e))
+  }
+  // A profile id that no longer resolves injects nothing (fail closed, #231).
+  val danglingProfile = profileId.length > 0 and not profileInfo.found
+  val credMode = if danglingProfile { "profile" } else { CloudAgents.RunnerCredentials.resolveMode(legacyInjection, profileId, profileInfo.mode) }
+  val needsRepoCredential = not isObserver and not danglingProfile and
+    CloudAgents.RunnerCredentials.needsRepoCredential(credMode, profileInfo.grants)
+  val appConfig = match CloudAgents.GitHubApp.configFromEnv() {
+    case Ok(c) -> c
+    case Err(msg) -> {
+      println("WARNING: GitHub App configuration is unusable: " + msg)
+      None
+    }
+  }
+  val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredential(
+    CloudAgents.GitHubApp.RealGitHubPort(), appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
+    CloudAgents.Repository.nowMillisLong() / 1000.toLong()
+  )
+  var appTokenInUse = false
+  var vaultRepoCredential = false
+  match repoCredential {
+    case RepoRefused(message) -> return Err(error = message)
+    case AppToken(token, _, _, _, _) -> {
+      appTokenInUse = true
+      envs = CloudAgents.RunnerEnv.withRepoToken(envs, token)
+    }
+    case VaultFallback(reason) -> {
+      vaultRepoCredential = true
+      if reason != "the GitHub App is not configured" {
+        println("NOTE: session " + sessionId + " uses the vault GitHub token: " + reason)
+      }
+    }
+    case NoRepoCredential -> ()
+  }
+
+  // Inject the vault credentials the mode allows. Decrypted here and never logged.
+  // Best-effort per credential: an individual undecryptable secret (rotated
+  // ENCRYPTION_KEY, tampered value) is skipped with a warning so one bad row can't
+  // block every run, while a database-read failure (can't reach the store at all)
+  // still aborts the run. GITHUB_TOKEN in particular flows on to the container's
+  // mcp.json via the entrypoint template, finally wiring up the GitHub MCP server.
   //
-  // The DB/crypto fetch itself can't be unit-tested from CloudAgents.Docker
-  // (same async-package harness limitation as above) but IS covered directly
-  // against CloudAgents.Repository.decryptedCredentialsForProfile in
-  // tests/profile_tests.l ("Selected-mode profile injects only its granted
-  // credentials"). What's tested here, via CloudAgents.RunnerEnv, is the
-  // NAME=VALUE formatting/ordering this function applies to whatever that
-  // call returns (#221).
-  match CloudAgents.Repository.decryptedCredentialsForProfile(CloudAgents.Pg.personalScope(userId), profileId) {
+  // The DB/crypto fetch itself can't be unit-tested from CloudAgents.Docker (same
+  // async-package harness limitation as above), but the DECISION of which names are
+  // allowed is CloudAgents.RunnerCredentials.credentialAllowed (pure, tested), the
+  // fetches are tested in tests/profile_tests.l, and what's tested here, via
+  // CloudAgents.RunnerEnv, is the NAME=VALUE formatting/ordering (#221).
+  val fetched = if isObserver or credMode != "default" {
+    CloudAgents.Repository.decryptedCredentialsForProfile(credScope, profileId)
+  } else {
+    CloudAgents.Repository.decryptedCredentialsByName(
+      CloudAgents.Scope.userScope(userId), CloudAgents.RunnerCredentials.defaultCredentialNames(harness, vaultRepoCredential)
+    )
+  }
+  var deliveredNames: slice[String] = []
+  match fetched {
     case Ok(creds) -> {
-      var credNames: slice[String] = []
-      var credValues: slice[String] = []
+      var allNames: slice[String] = []
+      var allValues: slice[String] = []
       var i = 0
       while i < creds.length {
-        // An observer receives only its harness's model credentials
-        // (docs/session-ledger.md §10): never a repository or cloud token.
-        if not isObserver or CloudAgents.Ledger.ObserverPolicy.observerMayReceiveCredential(harness, creds[i].name) {
-          credNames = credNames.append(creds[i].name)
-          credValues = credValues.append(creds[i].value)
-        }
+        allNames = allNames.append(creds[i].name)
+        allValues = allValues.append(creds[i].value)
         i = i + 1
       }
-      envs = CloudAgents.RunnerEnv.withCredentialEnvs(envs, credNames, credValues)
+      // An observer receives only its harness's model credentials
+      // (docs/session-ledger.md §10): never a repository or cloud token.
+      val chosen = CloudAgents.RunnerCredentials.selectCredentials(
+        isObserver, credMode, harness, allNames, allValues, appTokenInUse, requireApp, profileInfo.grants
+      )
+      envs = CloudAgents.RunnerEnv.withCredentialEnvs(envs, chosen.names, chosen.values)
+      deliveredNames = chosen.names
     }
     case Err(e) -> return Err(error = "Failed to load credentials: " + CloudAgents.Repository.credentialErrorMessage(e))
+  }
+  if appTokenInUse {
+    deliveredNames = deliveredNames.append(CloudAgents.RunnerCredentials.repoCredentialName)
+  }
+  if CloudAgents.RunnerEnv.hasEnvName(envs, "CLOUD_AGENTS_CALLBACK_TOKEN") {
+    deliveredNames = deliveredNames.append("CLOUD_AGENTS_CALLBACK_TOKEN")
   }
 
   // Phase 7 §7 per-profile tool enablement: inject CLOUD_AGENTS_ENABLED_TOOLS
@@ -448,6 +510,18 @@ pub async func createRunnerContainer(
   val refusedBeforeCreate = CloudAgents.PgStore.Freezes.startRefusal(sessionId, routeScope)
   if refusedBeforeCreate.length > 0 {
     return Err(error = refusedBeforeCreate)
+  }
+  // Record what this run receives BEFORE the container exists: a run whose grant cannot
+  // be recorded is not started, so no credential is delivered without a record.
+  val grantRunSeq = match CloudAgents.PgStore.Sessions.currentRunSeq(sessionId, routeScope) {
+    case Ok(Some(n)) -> n
+    case _ -> 0
+  }
+  match CloudAgents.RunnerBroker.recordRunGrant(
+    sessionId, grantRunSeq, routeScope.tenantId, userId, harness, credMode, deliveredNames, repoCredential
+  ) {
+    case Ok(_) -> ()
+    case Err(msg) -> return Err(error = msg)
   }
   val createRes = await createContainerWithNetworkAndDns(client, image, envs, binds, networkMode, dnsServers)
   match createRes {

@@ -28,6 +28,8 @@ import CloudAgents.OrgSync
 import CloudAgents.Audit
 import CloudAgents.SecurityEvents
 import CloudAgents.SourceThrottle
+import CloudAgents.RunnerBroker
+import CloudAgents.CredentialGrantHandlers
 import CloudAgents.Scope
 import CloudAgents.Profiles
 import CloudAgents.Prompts
@@ -2651,6 +2653,18 @@ impl Web.Handler for RouteWebSessionLogout {
   }
 }
 
+// GET /api/sessions/{id}/credential-grants: which credentials each run received
+// (docs/runner-credentials.md D5). Read-only; the owner's runs, or every member's for an
+// organisation owner or admin.
+record RouteCredentialGrants {
+}
+
+impl Web.Handler for RouteCredentialGrants {
+  func handle(req: in Web.Request): Web.Response {
+    return noStore(jsonStringResp(CloudAgents.CredentialGrantHandlers.listGrantsHandler(pparam(req, "id"))))
+  }
+}
+
 record RouteListWebSessions {
 }
 
@@ -2769,6 +2783,9 @@ pub func main(): Unit {
   println(CloudAgents.SourceThrottle.banner())
   println(CloudAgents.WebSessionHandlers.acceptBearerBanner())
   println(CloudAgents.WebSessionHandlers.cookieModeBanner())
+  for line in CloudAgents.RunnerBroker.startupBanners() {
+    println(line)
+  }
 
   // Maintenance routes: say whether the scoped credential is usable.
   val maintTokenEnv = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN")
@@ -3072,6 +3089,7 @@ pub func main(): Unit {
   router = Web.addPost(router, "/api/auth/github/exchange", RouteOAuthExchange())
   router = Web.addPost(router, "/api/auth/github/logout", RouteOAuthLogout())
   router = Web.addPost(router, "/api/auth/github/refresh", RouteOAuthRefresh())
+  router = Web.addGet(router, "/api/sessions/{id}/credential-grants", RouteCredentialGrants())
   router = Web.addGet(router, "/api/auth/session", RouteWebSession())
   router = Web.addPost(router, "/api/auth/session/logout", RouteWebSessionLogout())
   router = Web.addGet(router, "/api/web-sessions", RouteListWebSessions())

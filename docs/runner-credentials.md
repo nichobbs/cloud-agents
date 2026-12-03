@@ -1,7 +1,7 @@
 # Runner credentials: short-lived, repository-scoped, least privilege
 
-Status: design for review. Nothing here is implemented until the code lands in the
-commits that follow this document. Related: `docs/credentials.md` (the vault),
+Status: implemented, off until configured (the credential-mode change is on by default).
+Related: `docs/credentials.md` (the vault),
 `docs/egress-policy.md`, `docs/kill-switch.md`, `docs/security-events.md`,
 `docs/browser-sessions.md`.
 
@@ -168,7 +168,10 @@ not grant a repository credential, and an observer, need no token and are not re
 or remove a row, like `freeze_history` and `security_events`). One row per run:
 
 `id`, `occurred_at`, `session_id`, `run_seq`, `tenant_id`, `user_id`, `harness`, `mode`
-(`default`/`profile`/`all`/`legacy`), `credential_names` (sorted, **names only**),
+(`default`/`profile`/`all`/`legacy`), `credential_names` (sorted, **names only**: every
+credential environment variable delivered, including `GITHUB_TOKEN` whichever way it was
+sourced and the per-run `CLOUD_AGENTS_CALLBACK_TOKEN`; `repo_source` says where
+`GITHUB_TOKEN` came from),
 `repo_credential_source` (`app_token`/`vault`/`none`), `app_repos` (`owner/repo` list),
 `app_permissions` (the requested set), `app_token_expires_at`, `installation_id`, and
 `grant_digest`: the SHA-256 of a canonical JSON form of the fields above (without `id` and
@@ -181,9 +184,14 @@ is delivered without a record. (An App token minted for a run that is then refus
 expires; nothing was delivered.) The same facts go to the security events trail as
 `runner_credentials` (names, source, repos and expiry; never a value).
 
-Read access: `GET /api/sessions/{id}/credential-grants` returns the session's rows to the
-session's owner and to an owner or admin of the session's organisation; anyone else gets
-404. It is read-only.
+A grant row means the credentials were *resolved and recorded for a run attempt*; if a later
+step (the network policy, the container create) then fails, the row stays: the table records
+what was about to be delivered, never less.
+
+Read access: `GET /api/sessions/{id}/credential-grants` returns the rows of the session in
+the tenant the request acts in: the caller's own runs, and every member's runs for an
+owner or admin of the organisation. Anyone else sees an empty list (a session id from
+another tenant lists nothing). It is read-only.
 
 ### D6. Where the token lives in the container, and when it goes
 
@@ -302,6 +310,20 @@ the open decision is whether it holds the key itself (simplest, one more place t
 lives) or calls a minting endpoint on cloud-agents (one place, one more authenticated
 route). This change keeps minting a library inside the API process and exposes no
 endpoint for it.
+
+## Where the code is
+
+`CloudAgents.RunnerCredentials` (pure: repositories, permissions, request body, JWT claims,
+modes, credential selection, the grant record and digest), `CloudAgents.GitHubApp` (RS256
+signing, the `GitHubPort` seam, minting), `CloudAgents.RunnerBroker` (the decision and the
+write-before-start grant record), `CloudAgents.PgStore.CredentialGrants` (migration `0010`),
+`CloudAgents.CredentialGrantHandlers` (the endpoint), the call site in
+`createRunnerContainer`, and `CloudAgents.Audit.ActRunnerCredentials`
+(`runner_credentials`).
+
+The App private key is loaded by parsing the PEM's DER in Lyric and handing .NET the XML form
+(`RSA.FromXmlString`), because `RSA.ImportFromPem` takes a span that an extern binding cannot
+name. PKCS#1 (`BEGIN RSA PRIVATE KEY`, what GitHub issues) and PKCS#8 are both read.
 
 ## Tests
 

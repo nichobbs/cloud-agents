@@ -85,7 +85,7 @@ export function Profiles() {
   const [name, setName] = useState('');
   const [harness, setHarness] = useState('');
   const [networkPolicy, setNetworkPolicy] = useState('restricted');
-  const [credentialMode, setCredentialMode] = useState('all');
+  const [credentialMode, setCredentialMode] = useState('selected');
   const [grants, setGrants] = useState<string[]>([]);
   const [skillGrants, setSkillGrants] = useState<string[]>([]);
   const [subagentGrants, setSubagentGrants] = useState<string[]>([]);
@@ -144,7 +144,7 @@ export function Profiles() {
     setName('');
     setHarness('');
     setNetworkPolicy('restricted');
-    setCredentialMode('all');
+    setCredentialMode('selected');
     setGrants([]);
     setSkillGrants([]);
     setSubagentGrants([]);
@@ -314,8 +314,8 @@ export function Profiles() {
           <label style={fieldStyle}>
             <span style={labelStyle}>Credentials</span>
             <select style={selectStyle} value={credentialMode} onChange={e => setCredentialMode(e.target.value)}>
-              <option value="all">All credentials</option>
-              <option value="selected">Only selected</option>
+              <option value="selected">Only selected (recommended)</option>
+              <option value="all">All credentials (broadest: every vault secret)</option>
             </select>
           </label>
         </div>
@@ -334,6 +334,16 @@ export function Profiles() {
           <div style={hintStyle}>
             Full gives the container unrestricted internet access: anything it can read it can send
             anywhere. Prefer restricted and extend the egress allowlist for the hosts you need.
+          </div>
+        )}
+
+        {credentialMode === 'all' && (
+          <div style={hintStyle}>
+            All credentials hands every secret in your vault to the container, whatever the session needs.
+            Prefer "Only selected" and grant the model key and, if the session should push, GITHUB_TOKEN.
+            A session with no profile gets only its harness's model credentials and its repository
+            credential. When the deployment uses GitHub App tokens, GITHUB_TOKEN is replaced by a
+            short-lived token limited to the session's repositories.
           </div>
         )}
 

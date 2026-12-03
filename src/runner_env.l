@@ -131,3 +131,37 @@ pub func inspectEnvs(mode: in String, path: in String): slice[String] {
   }
   return ["CLOUD_AGENTS_INSPECT_MODE=" + mode]
 }
+
+/// Whether the env list carries an entry for `name` (`NAME=...`). Used to list which
+/// credentials a run was handed without reading any value.
+pub func hasEnvName(envs: in slice[String], name: in String): Bool {
+  val prefix = name + "="
+  for e in envs {
+    if e.startsWith(prefix) {
+      return true
+    }
+  }
+  return false
+}
+
+/// The names of the entries of `envs` whose name is in `names`, in the order of `names`.
+pub func presentEnvNames(envs: in slice[String], names: in slice[String]): slice[String] {
+  var found: slice[String] = []
+  for n in names {
+    if hasEnvName(envs, n) {
+      found = found.append(n)
+    }
+  }
+  return found
+}
+
+/// The complete credential-bearing part of a run's environment: base variables first,
+/// then credentials, then the callback token, as `createRunnerContainer` assembles it.
+/// `names` are the vault credentials delivered; `appToken` (empty for none) is delivered
+/// as `GITHUB_TOKEN`. Exposed so a test can assert exactly what a run is handed.
+pub func withRepoToken(envs: in slice[String], appToken: in String): slice[String] {
+  if appToken.length > 0 {
+    return envs.append("GITHUB_TOKEN=" + appToken)
+  }
+  return envs
+}

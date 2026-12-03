@@ -70,6 +70,18 @@ is the credential vault, encrypted at rest: signing in stores it as your
 tenant's `GITHUB_TOKEN` when `ENCRYPTION_KEY` is configured (see "GitHub
 OAuth setup" below).
 
+## Which credentials a run receives
+
+Not every vault credential: see `docs/runner-credentials.md`. A session **with no profile** gets
+only its harness's model credentials (for `claude`: `ANTHROPIC_API_KEY`,
+`CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CREDENTIALS_JSON`; `codex`: `OPENAI_API_KEY`; and so on)
+plus its repository credential. A profile in `selected` mode gets exactly its grants; a
+profile in `all` mode (and a deployment that sets `CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION=1`)
+still gets every credential. If a run needs a cloud token or a registry token, give it a profile
+that grants it. The repository credential is the vault `GITHUB_TOKEN` unless the deployment
+configures a GitHub App, in which case it is a short-lived token limited to the session's
+repositories. `GET /api/sessions/{id}/credential-grants` shows what each run received (names, not values).
+
 ## GitHub OAuth setup
 
 1. Create a GitHub OAuth app (Settings → Developer settings → OAuth Apps)

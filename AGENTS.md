@@ -265,6 +265,22 @@ GitHub bearers only. The GitHub panels use `CloudAgents.Proxy`'s four allowliste
 tests. Pure core: `CloudAgents.WebSession`. Type names must be unique across packages
 (a duplicate `Verdict` erased a type in another package: T0121).
 
+**Runner credentials** (`docs/runner-credentials.md`): a run no longer receives every vault
+credential. With no profile it gets only its harness's model credentials
+(`CloudAgents.RunnerCredentials.modelCredentialNames`) plus one repository credential;
+a `selected` profile gets exactly its grants; an `all` profile (explicit opt-in) and
+`CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION=1` (exactly `1`) keep the old everything. The repository
+credential is a per-run GitHub App installation token restricted to the session's repositories
+(`CloudAgents.GitHubApp`, `CLOUD_AGENTS_GITHUB_APP_ID` + `_PRIVATE_KEY(_B64)`), minted in
+`createRunnerContainer` AFTER the freeze gate and BEFORE the grant is recorded; no App, or no
+installation, falls back to the vault `GITHUB_TOKEN` unless `CLOUD_AGENTS_REQUIRE_APP_TOKENS=1`
+(exactly `1`), which refuses the run instead, and any other GitHub failure refuses the run
+whatever the setting. Every run's names/source/repos/expiry go to the append-only
+`run_credential_grants` (migration `0010`; **a run whose grant cannot be recorded is not started**)
+and `GET /api/sessions/{id}/credential-grants`. A new credential path must go through
+`RunnerCredentials.selectCredentials` and be recorded; never log or store an installation token,
+a JWT or the App key.
+
 **Kill switch** (`docs/kill-switch.md`): `POST /api/admin/freeze` / `unfreeze` (scope `global`,
 `tenant` or `user`; the operator token for any scope, an org owner or admin for their own
 organisation and its members, never a plain member; an operator-placed freeze only the operator

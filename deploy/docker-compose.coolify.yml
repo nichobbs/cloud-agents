@@ -50,6 +50,14 @@ services:
       - CLOUD_AGENTS_SESSION_TTL_HOURS=${CLOUD_AGENTS_SESSION_TTL_HOURS:-}
       - CLOUD_AGENTS_SESSION_IDLE_HOURS=${CLOUD_AGENTS_SESSION_IDLE_HOURS:-}
       - CLOUD_AGENTS_ALLOWED_ORIGINS=${CLOUD_AGENTS_ALLOWED_ORIGINS:-}
+      # Runner credentials (docs/runner-credentials.md): all optional. The GitHub App gives each
+      # run a token limited to the session's repositories; REQUIRE_APP_TOKENS=1 (exactly) closes
+      # the fallback to the user's own token; LEGACY_CREDENTIAL_INJECTION=1 (exactly) restores
+      # "every vault credential for a run with no profile" while you migrate.
+      - CLOUD_AGENTS_GITHUB_APP_ID=${CLOUD_AGENTS_GITHUB_APP_ID:-}
+      - CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY_B64=${CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY_B64:-}
+      - CLOUD_AGENTS_REQUIRE_APP_TOKENS=${CLOUD_AGENTS_REQUIRE_APP_TOKENS:-}
+      - CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION=${CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION:-}
       # Per-source failed-authentication throttle (docs/auth-throttle.md): credential guesses per
       # source per minute before 429 (default 10, exactly 0 disables) and how many
       # X-Forwarded-For entries from the right to skip to find the client (default 1,

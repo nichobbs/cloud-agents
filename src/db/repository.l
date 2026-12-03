@@ -449,6 +449,14 @@ pub record CredentialValue {
   pub value: String
 }
 
+/// What a profile says about credentials: whether it resolves, its mode (`all` or
+/// `selected`) and, in `selected` mode, the names it grants.
+pub record ProfileCredentialInfo {
+  pub found: Bool
+  pub mode: String
+  pub grants: slice[String]
+}
+
 /// Failure at the credential layer: either the database or the crypto boundary.
 pub union CredentialError {
   case Db(error: CloudAgents.Db.DbError)
@@ -1066,6 +1074,23 @@ pub func decryptedCredentialsForProfile(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
 ): Result[slice[CredentialValue], CredentialError] {
   return CloudAgents.PgStore.Credentials.decryptedCredentialsForProfile(sc, profileId)
+}
+
+/// What the profile `profileId` (empty: none) says about credentials. A non-empty id
+/// that does not resolve is `found = false`: the caller must inject nothing.
+pub func profileCredentialInfo(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String
+): Result[ProfileCredentialInfo, CredentialError] {
+  return CloudAgents.PgStore.Credentials.profileCredentialInfo(sc, profileId)
+}
+
+/// Decrypt only the named credentials of the user (the least-privilege default:
+/// a run asks for exactly what its harness needs). A name the vault lacks is simply
+/// absent; an undecryptable one is skipped with a warning.
+pub func decryptedCredentialsByName(
+  sc: in CloudAgents.Pg.UserScope, names: in slice[String]
+): Result[slice[CredentialValue], CredentialError] {
+  return CloudAgents.PgStore.Credentials.decryptedCredentialsByName(sc, names)
 }
 
 /// The CLOUD_AGENTS_ENABLED_TOOLS value to inject for a profile's session,
