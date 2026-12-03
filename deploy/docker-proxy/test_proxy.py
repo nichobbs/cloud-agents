@@ -465,6 +465,21 @@ class Startup(unittest.TestCase):
         with self.assertRaises(pol.ConfigError):
             prx.parse_listen("nonsense")
 
+    def test_startup_banner_runs_for_a_real_server(self):
+        # main() writes this line before serving; it once read an attribute the policy no
+        # longer had, so the proxy died at startup with every other test green.
+        values = dict(pol.DEFAULTS)
+        values["host_ro_files"] = "/etc/ssl/corp-ca.pem"
+        server = prx.ProxyServer(("127.0.0.1", 0), pol.Policy(values), ("unix", "/nonexistent.sock"))
+        try:
+            line = prx.startup_banner(server)
+        finally:
+            server.server_close()
+        self.assertTrue(line.startswith("docker-proxy: listening on 127.0.0.1:"))
+        self.assertIn("host_ro_files=['/etc/ssl/corp-ca.pem']", line)
+        self.assertIn("host_ro_dirs=[]", line)
+        self.assertTrue(line.endswith("\n"))
+
     def test_upstream_forms(self):
         self.assertEqual(prx.parse_upstream("unix:///var/run/docker.sock"), ("unix", "/var/run/docker.sock"))
         self.assertEqual(prx.parse_upstream("tcp://dockerd:2375"), ("tcp", ("dockerd", 2375)))

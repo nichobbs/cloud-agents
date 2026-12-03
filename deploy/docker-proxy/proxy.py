@@ -365,18 +365,27 @@ def build_server(environ=None):
     return ProxyServer((host, port), policy, upstream)
 
 
+def startup_banner(server):
+    """The one-line startup summary. A function (not inline in main) so a test can
+    run it: it once named a policy attribute that no longer existed and the proxy
+    crashed at startup before serving a single request."""
+    p = server.policy
+    return (
+        "docker-proxy: listening on %s:%d; memory=%d pids=%d nano_cpus=%d images=%s networks=%s "
+        "host_ro_dirs=%s host_ro_files=%s readonly_rootfs=%s caps=%s\n"
+        % (server.server_address[0], server.server_address[1], p.memory, p.pids, p.nano_cpus,
+           sorted(p.images), sorted(p.networks), list(p.host_ro_dirs), list(p.host_ro_files),
+           p.readonly_rootfs, list(p.cap_add))
+    )
+
+
 def main():
     try:
         server = build_server()
     except pol.ConfigError as exc:
         sys.stderr.write("docker-proxy: configuration error: %s\n" % exc)
         sys.exit(2)
-    p = server.policy
-    sys.stderr.write(
-        "docker-proxy: listening on %s:%d; memory=%d pids=%d nano_cpus=%d images=%s networks=%s host_ro_paths=%s readonly_rootfs=%s caps=%s\n"
-        % (server.server_address[0], server.server_address[1], p.memory, p.pids, p.nano_cpus, sorted(p.images),
-           sorted(p.networks), list(p.host_ro_paths), p.readonly_rootfs, list(p.cap_add))
-    )
+    sys.stderr.write(startup_banner(server))
     sys.stderr.flush()
     try:
         server.serve_forever()
