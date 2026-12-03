@@ -60,6 +60,33 @@ Use `- [ ]` pending, `- [~]` in progress, `- [x]` done, one item per line,
 at least two items. Use `notify` (if available) when you finish or become
 blocked.
 
+## Spaces
+
+If the `cloud-agents` MCP server exposes `space_get_context`, this session is
+one of several working on the same feature in a shared space with an approved
+plan and an interface contract. Several sessions and people build on the same
+contract, so changing it is not your call.
+
+- At the start of every run, and after any context compaction, call
+  `space_get_context`. It returns the approved plan, the current contract and
+  its version, open and recently decided proposals, and your `area`: the part
+  of the plan you own. Stay in your area and build to the contract as written.
+  If it says the session is not in a space, ignore this section.
+- Propose, do not decide. When the plan or the contract has to change, or you
+  need a decision from the people in the space, call `space_propose` with a
+  `kind` (`plan_change`, `contract_change` or `question`), a one-line `title`,
+  the `optionsConsidered`, your `recommendation`, and for a plan or contract
+  change the complete new text in `proposedBody`. You cannot approve or reject
+  anything, including your own proposal. Keep working on what the current plan
+  and contract allow while it is open.
+- Before you change or depend on a shared interface, before you open a PR, and
+  now and then on a long run, call `space_check_decisions` with the contract
+  version you last saw (`sinceVersion`). It returns newer contract versions and
+  the proposals decided since. Build on the newest contract, not the one you
+  read at the start.
+- A decision you take inside your own area that a reviewer might have made
+  differently still belongs in the session ledger (`ledger_record_decision`).
+
 ## Installing tools
 
 You have no root, so `apt` is not available, but you may install what a task

@@ -34,6 +34,7 @@ import CloudAgents.Shim.Tools
 import CloudAgents.Shim.V2Transport
 import CloudAgents.Shim.V2Tools
 import CloudAgents.Shim.LedgerTools
+import CloudAgents.Shim.SpaceTools
 import extern System.Environment as Env
 import extern System.String as DotNetString
 
@@ -86,6 +87,7 @@ func main(): Unit {
   val transport = HttpCallbackTransport(baseUrl = apiUrl, sessionId = sessionId, token = token)
   val v2Transport = HttpV2CallbackTransport(baseUrl = apiUrl, sessionId = sessionId, token = token)
   val ledgerTransport = HttpLedgerTransport(baseUrl = apiUrl, sessionId = sessionId, token = token)
+  val spaceTransport = HttpSpaceTransport(baseUrl = apiUrl, sessionId = sessionId, token = token)
 
   val server = newServer(McpImplementation(name = "cloud-agents", version = "0.1.0"))
   // A ledger observer (cloud-agents docs/session-ledger.md §10) gets its two
@@ -117,14 +119,16 @@ func main(): Unit {
     }
     return ()
   }
-  // 24 tools below: 16 addTool calls (request_permission, ask_user,
+  // 27 tools below: 16 addTool calls (request_permission, ask_user,
   // report_progress, request_secret, report_artifact, remember, recall,
   // forget, add_task, list_tasks, complete_task, notify, schedule_job,
   // list_jobs, update_job, cancel_job) plus the 8 session-ledger tools
   // registered from CloudAgents.Shim.LedgerTools.ledgerToolSpecs() at the
   // end (ledger_get_state, ledger_register_items, ledger_set_item_status,
   // ledger_record_decision, ledger_record_deviation, ledger_ask,
-  // ledger_note, ledger_check_feedback). The same name set is kept in
+  // ledger_note, ledger_check_feedback) plus the 3 feature-space tools
+  // (space_get_context, space_propose, space_check_decisions), registered one
+  // addTool block each right after the ledger table. The same name set is kept in
   // cloud-agents' src/handlers/profiles.l (validShimToolNames),
   // frontend/src/pages/Profiles.tsx (SHIM_TOOL_NAMES), src/ledger/schema.l
   // (ledgerToolNames, the ledger subset) and this project's
@@ -339,6 +343,46 @@ func main(): Unit {
       )
     }
     li = li + 1
+  }
+
+  // Feature space (src/space_tools.l): agents read the plan and contract and
+  // propose; the host sets who raised a proposal from this session's token.
+  // Each tool is its own toolIsEnabled block (not a table loop) so CI's
+  // tool-list sync step sees the literal names. The observer branch above
+  // returns before this point, so an observer never gets these tools.
+  val spaceSpecs = spaceToolSpecs()
+  if CloudAgents.Shim.Config.toolIsEnabled(enabledToolsCsv, "space_get_context") {
+    addTool(
+      server,
+      McpToolDef(
+        name = spaceSpecs[0].name,
+        description = spaceSpecs[0].description,
+        inputSchema = schemaForSpaceOp(spaceSpecs[0].op),
+        handler = SpaceTool(transport = spaceTransport, op = spaceSpecs[0].op)
+      )
+    )
+  }
+  if CloudAgents.Shim.Config.toolIsEnabled(enabledToolsCsv, "space_propose") {
+    addTool(
+      server,
+      McpToolDef(
+        name = spaceSpecs[1].name,
+        description = spaceSpecs[1].description,
+        inputSchema = schemaForSpaceOp(spaceSpecs[1].op),
+        handler = SpaceTool(transport = spaceTransport, op = spaceSpecs[1].op)
+      )
+    )
+  }
+  if CloudAgents.Shim.Config.toolIsEnabled(enabledToolsCsv, "space_check_decisions") {
+    addTool(
+      server,
+      McpToolDef(
+        name = spaceSpecs[2].name,
+        description = spaceSpecs[2].description,
+        inputSchema = schemaForSpaceOp(spaceSpecs[2].op),
+        handler = SpaceTool(transport = spaceTransport, op = spaceSpecs[2].op)
+      )
+    )
   }
 
   match serveStdio(server) {

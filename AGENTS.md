@@ -349,7 +349,9 @@ StateMachine,Policy,Summary}` packages (the Testamur port unit);
 `CloudAgents.Ledger.Store` is storage only. The ledger replaced the agent's
 `add_todo`/`update_todo`/`list_todos`/`add_followup_task` tools — don't
 reintroduce parallel agent-reporting tools; extend the ledger. Keep the tool
-name list in sync across `shim/src/ledger_tools.l`, `shim/tests/config_tests.l`,
+name list in sync across `shim/src/ledger_tools.l`, `shim/src/space_tools.l` (the
+three `space_*` feature-space tools: `CloudAgents.SpaceCallbacks`, agents propose
+and never decide), `shim/src/main.l`, `shim/tests/config_tests.l`,
 `src/handlers/profiles.l` and `frontend/src/pages/Profiles.tsx`. GitHub
 reconciliation (§9) is built: `CloudAgents.Ledger.GitHubSync` holds the pure label/comment/inbound rules,
 `CloudAgents.Ledger.Sync` runs a budgeted pass through the `GitHubPort`
