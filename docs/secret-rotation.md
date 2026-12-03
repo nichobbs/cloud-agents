@@ -100,6 +100,10 @@ dotnet bin/CloudAgents.dll --reencrypt --limit 500 # stop after 500 rewrites (re
   each tenant and each batch of 200 web sessions is one transaction.
 - **Refuses to run** (exit 2, changes nothing) when `ENCRYPTION_KEY_PREVIOUS` is not set and values
   exist under a key id that is not the current one; it prints the counts by key id, never a value.
+- **Whom it visits.** Every row of `users` and of `tenants`, because RLS hides everything else. The
+  service provisions a user's and a tenant's row before it stores anything for them, so none is
+  missed in practice; a value owned by an id with no `users`/`tenants` row would not be seen, and the
+  after-count would not include it.
 - **Report**: counts by key id before and after, rewritten, failed. **Exit code**: 0 when every value
   is under the current key and nothing is unreadable (the previous key can go); 1 when something is
   left or unreadable (keep the previous key and look at the counts); 2 when refused or
