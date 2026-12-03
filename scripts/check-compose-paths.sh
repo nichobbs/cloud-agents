@@ -72,7 +72,11 @@ PYEOF
     # resolution). /var/lib/cloud-agents is the default CLOUD_AGENTS_DATA_DIR
     # bind mount, which Docker creates on the host at first start.
     [ "$p" = "/var/run/docker.sock" ] && continue
-    [ "$p" = "/var/lib/cloud-agents" ] && continue
+    # The data dir and the directories init-data creates inside it on a real
+    # host (artifacts/, attachments/), which the docker-proxy mounts read-only.
+    case "$p" in
+      /var/lib/cloud-agents|/var/lib/cloud-agents/artifacts|/var/lib/cloud-agents/attachments) continue ;;
+    esac
     if [ -e "$p" ]; then
       echo "ok ($label): $p"
     else
