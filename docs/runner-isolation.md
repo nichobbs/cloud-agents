@@ -1,0 +1,356 @@
+# Runner container isolation and Docker socket mediation
+
+Status: design for review, then implementation in the commits that follow it. Related:
+`docs/runner-credentials.md` (what a run is handed), `docs/egress-policy.md` (where a run can
+connect), `docs/kill-switch.md`, `docs/credentials.md`.
+
+## Problem
+
+A runner container is where model-chosen commands run, often with approvals bypassed
+(`codex --dangerously-bypass-approvals-and-sandbox`, `gemini --yolo`, delegated Claude workers
+with `--dangerously-skip-permissions`). The container is therefore the only boundary, and today
+the boundary is whatever the library defaults happen to be, and the thing that creates it is
+reachable by anyone who owns the API process.
+
+1. **The create call sets almost nothing.** `Lyric.Docker`'s container-create body carries the
+   image, the environment, the binds, the network mode and DNS, and nothing else (below). No cap
+   drop, no `no-new-privileges`, no memory, CPU or PID limit, no read-only root, no seccomp
+   choice: the effective values are the daemon's defaults. A runaway or hostile run can fork-bomb
+   the host's PID space or exhaust its memory.
+2. **The API holds the Docker socket and runs as root.** `deploy/docker-compose.yml` mounts
+   `/var/run/docker.sock` into the API container and `deploy/api.Dockerfile` has no `USER`. The
+   socket is root on the host: a compromised API process (or a bug in it) can create a privileged
+   container with the host filesystem mounted. Nothing between the API and the daemon says no.
+3. **A cloned repository's `.mcp.json` is trusted.** `docker/entrypoint.sh` pre-accepts the
+   workspace trust dialog so `permissions.allow` is honoured, and that same flag governs
+   whether a repository-root `.mcp.json` is auto-loaded. A repository can define an MCP server
+   whose command is run **at startup, without any tool-permission prompt**, with the run's
+   environment (model keys, `GITHUB_TOKEN`).
+
+## What `Lyric.Docker` sets today (investigated)
+
+`Lyric.Docker` is a NuGet package (`lyric.docker/0.7.16`, `lib/net11.0/Docker.dll`; only the
+assembly ships, no `.l` sources). Its public surface, read from the manifest embedded in the
+assembly and its string literals:
+
+- **Create:** `createContainer`, `createContainerWithNetwork`, `createContainerWithNetworkAndDns`
+  (and the `createContainerBody*` builders). The body is exactly
+  `{"Image":…,"Env":[…],"HostConfig":{"Binds":[…],"NetworkMode":"…","Dns":[…]}}`
+  (the literals `{"Image":"`, `","Env":`, `,"HostConfig":{`, `"Binds":`, `,"NetworkMode":"`,
+  `,"Dns":` are the only body fragments in the assembly). The functions take no other
+  parameter, and there is **no `hostConfigOverride`-style argument**: the assembly has a
+  `hostConfigOverrideSupported` symbol, but no public function accepts an override. So with this
+  package the API **cannot** pass `CapDrop`, `CapAdd`, `SecurityOpt`, `Memory`, `MemorySwap`,
+  `PidsLimit`, `NanoCpus`, `ReadonlyRootfs`, `Privileged`, `Devices`, `Tmpfs`, `UsernsMode`,
+  `Labels`, `Cmd`, `Entrypoint` or `User`, and cannot stop the daemon applying its defaults.
+  It does validate: `allBindsValid` (bind shape), `allEnvEntriesHaveEquals`, a non-empty image.
+- **Other calls**, each at API version prefix `/v1.40` (the literal): `GET /_ping`,
+  `GET /info`, `GET /containers/json`, `GET /images/json`, `POST /containers/{id}/start`,
+  `POST /containers/{id}/stop?t=N`, `POST /containers/{id}/wait`,
+  `DELETE /containers/{id}?force=true`, `GET /containers/{id}/logs?stdout=true&stderr=true`,
+  `GET /containers/{id}/json` (to learn whether the container has a TTY, for log demultiplexing).
+- **Transport:** a unix socket (`/var/run/docker.sock`, `.raw`, rootless) or **plain-HTTP TCP**
+  (`makeDockerClientTcp("host:port")`, `DOCKER_HOST=tcp://host:port`). No TLS, no custom headers.
+
+What this repository actually calls (`src/docker_manager.l`, `src/handlers/freeze*.l`): create
+(`createContainerWithNetworkAndDns` for runs, `createContainerWithNetwork` with network `none` for
+inspect containers), `startContainer`, `stopContainer`, `waitContainer`, `removeContainer`,
+`getContainerLogs`; and one shell-out, `docker volume rm session-…-workspace`
+(`deleteWorkspaceVolume`), which uses the Docker CLI baked into the API image against the same
+daemon. **Nothing in the code lists containers, pulls or builds images, execs, attaches, copies
+files, or creates networks or volumes** (volumes are auto-created by a bind in the create call).
+
+Consequence: closing the gap through `Lyric.Docker` would need an upstream release that adds a
+host-config parameter, and would still leave the socket in the API. The design below does not
+depend on it.
+
+## Threat model
+
+Assumed attacker: (a) code running inside a runner container, with whatever the container can
+reach; (b) an attacker who has achieved code execution **in the API process** (an injection, a
+dependency, a bug in a handler), which is the realistic precondition for abusing the socket.
+Not assumed: a compromised Docker host, a kernel or runtime escape from a correctly configured
+container, a compromised proxy image supply chain beyond the pinned base.
+
+| Threat | Today | After |
+|---|---|---|
+| API compromise creates a privileged container or mounts the host root | yes: it has the socket, as root | the API has no socket; the proxy refuses `Privileged`, host binds, host namespaces, devices, extra capabilities, other images |
+| API compromise stops or removes a non-runner container (the database, the proxy itself) | yes | the proxy acts only on containers it created (label check), so no |
+| A runner forks without limit or allocates all memory | possible | `PidsLimit`, `Memory` (and no swap) and CPU are set on every create, whatever the client sent |
+| A runner gains privilege (setuid binary, file capabilities) | possible | all capabilities dropped but the five the entrypoint's root phase needs, and `no-new-privileges` |
+| A hostile `.mcp.json` runs a command before any prompt | yes (claude) | off by default; a profile must opt in |
+| A runner binds a host path or another tenant's volume | the API chooses the binds | only the runner's own volume-name patterns, fixed targets, and read-only host paths the operator lists |
+
+## Options considered
+
+**A. Extend `Lyric.Docker` upstream** (the ticket's first proposal). Correct in the long run and
+useful to every user of the package, but it needs a release of a package we do not own, a floor
+bump (`MIN_LYRIC_VERSION`/NuGet floor), and it only fixes item 1: the socket stays in the API.
+Kept as a follow-up (it would let the API state the policy itself, with the proxy as the
+enforcement that does not trust it).
+
+**B. A stock socket proxy** (`tecnativa/docker-socket-proxy`, HAProxy based). Allows or denies
+endpoints by path prefix and method. It cannot look inside a request body, so it cannot force
+`CapDrop`, deny `Privileged` or restrict binds: "POST /containers/create allowed" means
+"anything allowed". Rejected: it fails the one requirement that matters.
+
+**C. A purpose-built mediating proxy** (recommended, built here). A small service that exposes
+exactly the endpoints the API calls, **rewrites or rejects `POST /containers/create` bodies to
+the isolation policy whatever the client sent**, and denies everything else. It needs no
+upstream change, can be unit-tested without Docker (a fake daemon on a unix socket), and
+enforces policy even if the API is compromised. Cost: a component we maintain (about 600 lines,
+standard library only).
+
+**Recommendation: C**, with A as a later hardening. Language: **Python 3, standard library only**
+(`http.server`, `http.client` over a unix socket, `json`, `ipaddress`). Chosen over Go and Node
+because it needs no toolchain beyond a pinned `python:3.12-slim` image, has no third-party
+dependencies to pin or audit, is buildable and testable in CI and on a laptop with `python3 -m
+unittest`, and is short enough to review in one sitting. The proxy is not on the hot path of a
+model call (it sees a handful of requests per run), so performance is irrelevant.
+
+## Design
+
+### The proxy (`deploy/docker-proxy/`)
+
+```
+api ──tcp (docker_control network, internal)──▶ docker-proxy ──unix socket──▶ dockerd
+```
+
+- Listens on TCP `0.0.0.0:2375` **inside an internal network** (`docker_control`) that only the
+  `api` and `docker-proxy` services join; no published port. Runner containers are never on it.
+  (The API's client speaks plain HTTP over TCP, so there is no TLS and no credential header; the
+  boundary is the network, exactly as it is for the Postgres connection.)
+- The only service with the daemon socket. It runs as a non-root user with `group_add` of the
+  socket's group, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges`, a small memory cap,
+  and a `tmpfs` for `/tmp`.
+- Default deny. **Endpoints** (after stripping an optional `/v1.NN` prefix; a request that
+  differs by one byte from these is refused with 403):
+
+  | Method and path | Notes |
+  |---|---|
+  | `GET`, `HEAD` `/_ping` | the CLI and the client probe it |
+  | `POST /containers/create` | body validated and **rewritten** (below); no query |
+  | `POST /containers/{id}/start` | |
+  | `POST /containers/{id}/stop?t=N` | `t` an integer 0 to 3600 |
+  | `POST /containers/{id}/wait` | long poll, streamed; `condition` only a known value |
+  | `DELETE /containers/{id}?force=true` | `force` and `v` only |
+  | `GET /containers/{id}/logs?stdout=true&stderr=true` | `follow`, `since`, `until`, `timestamps`, `tail` also |
+  | `GET /containers/{id}/json` | inspect; `size` only |
+  | `DELETE /volumes/{name}` | only names matching the workspace-volume pattern; `force` refused |
+
+  Everything else is refused: `images/*` (no pull, no build, no `images/json`), `exec`, `attach`,
+  `archive`, `kill`, `restart`, `update`, `rename`, `top`, `stats`, `export`, `commit`,
+  `networks/*`, `volumes/create` and the other volume calls, `containers/json` (listing),
+  `info`, `version`, `events`, `system/*`, `swarm`, `secrets`, `plugins`, `build`, `session`.
+  No `Upgrade` or hijacked connection is supported (nothing the API calls needs one).
+- **Container identity.** The proxy stamps every container it creates with the label
+  `cloud-agents.managed=1`, and `start`, `stop`, `wait`, `delete`, `logs` and `json` are refused
+  unless the target carries it (one inspect against the daemon, cached for the positive answer).
+  A compromised API therefore cannot stop, read the logs of or delete the database or the proxy.
+  Containers created before the proxy existed lack the label; they are refused and must be
+  removed by an operator with the host's Docker CLI (documented in the upgrade notes).
+- **Path and query hygiene.** The path must match a strict pattern; a `%`, `..`, `//`, `\`, `;`,
+  NUL or other control character, or a path longer than 256 bytes, is refused before any parsing.
+  Query strings are parsed strictly (no repeated keys, only the listed keys). A container id is
+  hex of 12 to 64 characters or a name matching Docker's own pattern.
+- **Bodies are re-serialised.** The create body is parsed once (duplicate keys refused), checked,
+  rewritten, and the proxy forwards **its own serialisation**, never the client's bytes, so what
+  Docker parses is exactly what was validated. Size cap 4 MiB (the prompt travels in `Env`).
+- **Streaming.** `wait` and `logs` are copied through without buffering and re-chunked for the
+  client; the upstream connection is closed if the client disappears.
+
+### The create policy
+
+Fields the **client may send** (anything else is a 403 naming the field):
+`Image`, `Env`, and in `HostConfig` only `Binds`, `NetworkMode`, `Dns`; plus **policy-owned**
+fields the proxy overwrites. A client that sends a policy-owned field with a *wider* value
+(`Privileged: true`, a `CapAdd` outside the policy) is refused rather than silently narrowed, so
+a bug or an attack shows up as an error; any other value is replaced by the policy's.
+
+| Field | Policy |
+|---|---|
+| `Image` | must equal one of the allowlisted runner images (default `claude-code:base`, `codex:base`, `opencode:base`, `gemini:base`, `antigravity:base`) |
+| `HostConfig.Privileged` | forced `false`; `true` refused |
+| `HostConfig.CapDrop` | forced `["ALL"]` |
+| `HostConfig.CapAdd` | forced to the minimal set below; anything outside it refused |
+| `HostConfig.SecurityOpt` | forced `["no-new-privileges:true"]` |
+| `HostConfig.Memory`, `MemorySwap` | forced to the policy (default **4 GiB**, swap equal to memory, i.e. none) |
+| `HostConfig.PidsLimit` | forced (default **512**) |
+| `HostConfig.NanoCpus` | forced (default **2 CPUs**) |
+| `HostConfig.ReadonlyRootfs` | policy value, default **false** (see below) |
+| `HostConfig.PidMode`, `IpcMode`, `UTSMode`, `UsernsMode`, `CgroupnsMode` | forced to the daemon default (private); host or container modes refused |
+| `HostConfig.NetworkMode` | `""` (the default bridge, used by the explicit `full` policy), `none`, or a network the operator lists (`cloud-agents-egress`, the callback network); `host`, `container:*` and the rest refused |
+| `HostConfig.Binds` | each bind is `source:target[:ro\|rw]`. A **named volume** matching a runner pattern (`session-…-workspace`, `user-…-<harness>-home`, `<harness>-home-default`) may bind only to its own fixed targets (`/workspace`, `/workspace/observed`, `/home/<harness>-user`). A **host path** is allowed only read-only, only under an operator-listed prefix (`…/attachments`, the CA bundle file), only to `/workspace/.attachments` or `/etc/host-ca.pem`. Any other source, any `..`, a relative path, an unlisted target, or an option other than `ro`/`rw` is refused |
+| `HostConfig.Dns` | a list of IP literals |
+| `Devices`, `DeviceCgroupRules`, `Mounts`, `Tmpfs`, `VolumesFrom`, `Links`, `PortBindings`, `PublishAllPorts`, `Sysctls`, `Ulimits`, `ExtraHosts`, `GroupAdd`, `CgroupParent`, `Runtime`, `Init`, `LogConfig`, `RestartPolicy`, `AutoRemove`, `Cmd`, `Entrypoint`, `User`, `WorkingDir`, `Labels`, `ExposedPorts`, `Tty`, `Hostname`… | **refused** if sent (the API sends none of them) |
+| `Labels` | set by the proxy: `cloud-agents.managed=1` |
+
+**The capability set.** The Claude runner image starts as root and does a short root prelude
+(`docker/entrypoint.sh`): `update-ca-certificates`, `chown -R claude-user` on the home volume and
+`/workspace`, `chmod 700`/`600` on files it just chowned, `git config --system`, then
+`exec runuser -u claude-user`. Derived needs: `CHOWN` (chown), `DAC_OVERRIDE` (traverse and
+rewrite directories owned by the agent user, mode 700), `FOWNER` (chmod on files the root user
+does not own, after the chown), `SETUID` and `SETGID` (`runuser`). Nothing binds a low port,
+changes the network, mounts, or loads modules. The other four images start as their own
+non-root user and need none, but they get the same set (one policy, and an unused capability in
+the bounding set of a non-root process is inert). After `runuser`, the agent process holds **no**
+capabilities (a uid change from 0 clears them) and cannot regain any (`no-new-privileges`
+forbids setuid and file-capability gains). `no-new-privileges` is compatible with the
+root-then-drop pattern: dropping is not gaining. This derivation is reasoning plus the
+existing privilege-drop test; **CI verifies it empirically** (the privilege-drop test is re-run
+under exactly these flags, below).
+
+**Read-only root filesystem is off by default.** The Claude entrypoint writes outside the
+volumes (`/usr/local/share/ca-certificates`, `/etc/ssl`, `/etc/gitconfig`, `/tmp`, tool
+caches). Enabling `ReadonlyRootfs` needs a per-image `tmpfs` list verified against each
+entrypoint; the knob exists (`readonly_rootfs`, adds tmpfs for `/tmp` and `/run`) but is **not
+supported for the shipped images until verified**, and the doc says so.
+
+**Resource defaults** (4 GiB, 2 CPUs, 512 PIDs): a Node-based harness plus a language toolchain
+and a test suite routinely uses 1 to 3 GiB; 512 PIDs covers a parallel build without allowing a
+fork bomb to take the host; 2 CPUs keeps one run from monopolising a small VM. They are
+deployment-wide settings (`policy.json` and `DOCKER_PROXY_*` variables); per-profile overrides
+are out of scope.
+
+### Configuration (strict)
+
+`deploy/docker-proxy/policy.json` (mounted read-only) holds the defaults above; each key can be
+overridden by an environment variable (`DOCKER_PROXY_MEMORY`, `DOCKER_PROXY_CPUS`,
+`DOCKER_PROXY_PIDS`, `DOCKER_PROXY_ALLOWED_IMAGES`, `DOCKER_PROXY_ALLOWED_NETWORKS`,
+`DOCKER_PROXY_ALLOWED_HOST_RO_PATHS`, `DOCKER_PROXY_READONLY_ROOTFS`, `DOCKER_PROXY_UPSTREAM`,
+`DOCKER_PROXY_LISTEN`). Parsing is strict: a value that does not parse (`4gb2`, `-1`, `2.x`,
+a relative host path) makes the proxy **refuse to start** (exit 2) rather than guess. Memory
+accepts `<n>[k|m|g]`; CPUs a positive decimal up to 64; PIDs an integer 16 to 65536.
+
+### The API container
+
+- **No socket.** The compose files drop `/var/run/docker.sock` from `api`; the API gets
+  `CLOUD_AGENTS_DOCKER_TCP_HOST=docker-proxy:2375` (the existing switch) and
+  `DOCKER_HOST=tcp://docker-proxy:2375` for the CLI's `volume rm`.
+- **Non-root.** `deploy/api.Dockerfile` creates uid 10001 and sets `USER`. The API writes only
+  `CLOUD_AGENTS_DATA_DIR` (artifacts, attachments; a host directory bind-mounted at the same
+  path) and `/tmp`. A one-shot `init-data` service (root, `cap_drop ALL` plus `CHOWN`) sets the
+  ownership of that directory before the API starts, so existing installs, whose files are
+  root-owned, keep working. The API also gets `cap_drop: [ALL]` and `no-new-privileges`.
+- **No legacy mode in the shipped compose files.** A direct-socket API cannot be made safe
+  and the non-root user cannot read the socket anyway. The API binary still speaks to a socket
+  when `CLOUD_AGENTS_DOCKER_TCP_HOST` is unset (development, tests), and **logs a warning at
+  startup** saying so. Operators who must keep the old topology can do it in their own override
+  file; this is documented as unsupported and unsafe, not shipped.
+
+### Interplay
+
+- **Kill switch.** The sweep and cancel stop and remove containers by the ids stored on the
+  session rows: `stop`, `delete`, `wait`, `logs` and `json` all pass the proxy for labelled
+  containers. The freeze gate still runs before credentials are read; the proxy sits after it.
+- **Egress.** Network modes are validated against the operator's list, which includes the
+  restricted network name the API already passes; the proxy does not change where a run connects.
+- **Credentials.** Unchanged; the proxy sees `Env` (it contains the credentials) only in memory,
+  never logs it, and its access log records method, path and status only.
+
+## `.mcp.json` and the repository-controlled configuration
+
+### The decision
+
+**Default off; a profile opts in** (`trust_repo_mcp`, a checkbox labelled "Trust the repository's
+MCP servers (they run commands when a session starts)"), with a deployment switch
+`CLOUD_AGENTS_REPO_MCP_TRUST`: unset or `profile` (a profile's opt-in decides, the default),
+`always` (every session trusts it, the old behaviour, for deployments that need time) or
+`never` (nothing can opt in). An unrecognised value is treated as `never` and warned about.
+Sessions with no profile get the default (off). The runner receives
+`CLOUD_AGENTS_TRUST_REPO_MCP=1` only when trust is on.
+
+### What each harness does with a cloned repository's own config
+
+| Harness | Repository-controlled MCP/config it reads | Default today | Stance here |
+|---|---|---|---|
+| **claude** | repo-root `.mcp.json` (project-scope MCP servers: a stdio server's command **runs at startup, with no tool prompt**); `.claude/settings.json` and `settings.local.json` (hooks run commands) | the entrypoint pre-accepts workspace trust, which also trusts these | `enableAllProjectMcpServers` is set explicitly in the settings the entrypoint renders each run: `false` plus the repo's server names in `disabledMcpjsonServers` when off; `true` when on; and the root prelude writes a **managed** setting (highest precedence, not overridable by the repo) with `enableAllProjectMcpServers: false` when off. This is the substantive case: the Claude runner restricts tools through a permission prompt, and a repo MCP server bypasses it |
+| **codex** | `CODEX_HOME=/workspace/.codex` is **inside the checkout**, so a committed `.codex/config.toml` (MCP servers, `notify` command) is read | auto-loaded | documented residual (below): codex runs with approvals and sandbox bypassed, so a repo-defined server adds no capability the agent does not already have in the container |
+| **gemini** | `.gemini/settings.json` in the workspace (MCP servers) | loaded; `--yolo` | residual, same reasoning |
+| **opencode** | `opencode.json`, `.opencode/` in the repository | loaded | residual, same reasoning |
+| **antigravity** | not documented upstream; assumed to read workspace config like gemini | `--yolo` | residual, unverified |
+
+For the harnesses that already run commands unprompted, a repository-defined server runs in the
+same container with the same environment as the agent's own tools: it gains nothing the agent
+did not have, so the control that matters for them is the container boundary (this document) and
+the credentials they are handed (`docs/runner-credentials.md`), not trust prompts.
+
+### Residual repository-controlled auto-execution (what the runner does, and does not)
+
+- **Git hooks** (`.git/hooks`, `core.hooksPath`): a clone does not copy hooks, and the runner
+  does not set `core.hooksPath`; a hook the *agent* writes runs on its own `git` commands.
+  Not mitigated.
+- **`.claude/settings.json` hooks / `settings.local.json`** from the repository: the entrypoint
+  overwrites `/workspace/.claude/settings.json` each run (so a committed one is replaced), but
+  does not delete a committed `settings.local.json`, which has higher precedence. Residual for
+  claude; the managed `enableAllProjectMcpServers: false` still holds because managed settings
+  outrank it. Hooks in a committed `settings.local.json` are not blocked.
+- **devcontainer** (`.devcontainer`): never read; the runner does not use it.
+- **`AGENTS.md`/`CLAUDE.md` and other instruction files**: prompt content, not code; a
+  prompt-injection surface, not an execution one, and out of scope here.
+- **Package-manager lifecycle scripts** (`npm install`, a Makefile) run when the agent runs them.
+  Not mitigated; the answer is the container boundary and the credentials policy.
+
+## Compatibility and upgrade plan
+
+- **Existing containers** (created before the proxy) carry no label and are refused by the
+  proxy; the reaper reports them. Remove them once with the host's Docker CLI
+  (`docker rm -f $(docker ps -aq --filter name=…)`); new runs are unaffected.
+- **`docker compose up`** now starts `docker-proxy` and `init-data`; set
+  `CLOUD_AGENTS_DOCKER_GID` to the host's docker group id (`stat -c %g /var/run/docker.sock`;
+  the default 999 is the Debian/Ubuntu package default). Coolify: the same variable.
+- **Runs that needed more than the policy allows** (more than 4 GiB, more than 512 processes)
+  must raise the limits (`DOCKER_PROXY_MEMORY`, `DOCKER_PROXY_PIDS`) in `.env`; a build that
+  does heavy parallel work is the usual case.
+- **A repository that depends on its own `.mcp.json`** under claude stops loading those servers
+  until its profile ticks the box (or the deployment sets `CLOUD_AGENTS_REPO_MCP_TRUST=always`).
+- **The API's data directory** is chowned to uid 10001 on first start.
+- **Observers and inspect containers** go through the same policy (network `none`, read-only
+  binds where they have them).
+
+## What this does NOT cover
+
+- **A kernel or container-runtime escape.** Capability drop, `no-new-privileges`, limits and
+  the default seccomp and AppArmor profiles reduce the surface; they are not a hypervisor. The
+  next step up is gVisor or Kata (`runtime`), a deployment choice this policy deliberately
+  refuses to let a client select.
+- **A compromised proxy.** It holds the socket; it is small, non-root, read-only, network
+  isolated, and has no secrets, but a bug in it is a host compromise. It is the one component
+  to review closely.
+- **The default bridge for `full` sessions.** A run with the explicit `full` network policy can
+  reach the host's other bridge containers and the internet; this change does not alter that
+  (see `docs/egress-policy.md`).
+- **Residual repository-controlled execution** listed above.
+- **Per-profile resource limits**, a read-only root filesystem for the shipped images, user
+  namespaces and a custom seccomp profile.
+- **Existing mounted named volumes' contents** (a login written by an earlier run persists:
+  `docs/runner-credentials.md` D6).
+
+## Tests and CI
+
+- **Unit (no Docker):** `deploy/docker-proxy/test_policy.py` and `test_proxy.py`, run with
+  `python3 -m unittest`: a table of hostile create bodies (privileged, host pid, ipc or network,
+  device, cap add, extra binds, host binds, `..`, wrong image, huge memory, missing limits,
+  duplicate keys, unknown fields) that must be refused or rewritten, the endpoint allowlist
+  (every disallowed method and path, traversal, encoded slashes, version prefixes), and an
+  end-to-end pass through the proxy against a fake daemon on a unix socket (rewritten body
+  observed by the fake, label enforcement, streaming `logs` and `wait`, refused methods never
+  reach the fake).
+- **Lyric side:** the repository-MCP-trust decision (`CloudAgents.RunnerEnv`), the profile field,
+  the banner for a direct-socket API.
+- **Shell:** `scripts/test-repo-mcp-trust.sh` runs the entrypoint's settings logic with `jq`.
+- **CI (needs Docker):** `scripts/check-docker-proxy.sh` builds the proxy and API images, starts
+  the proxy against the runner's dockerd, creates a runner-like container through it, and
+  asserts with `docker inspect` the dropped capabilities, limits, `no-new-privileges` and
+  labels; asserts a privileged create, a host bind, a host network and a wrong image are
+  refused, and a `containers/json` and `exec` are refused; re-runs
+  `scripts/test-entrypoint-privsep.sh` under the policy's flags (the empirical check of the
+  capability set); and checks that the API image runs as a non-root uid.
+
+## Not verified without a real deployment
+
+- The proxy against a long-lived real daemon under load, and `wait` for runs of hours.
+- That Claude Code honours `enableAllProjectMcpServers` in managed settings exactly as
+  documented in every version; the shell logic is tested, the CLI's behaviour is not.
+- The Coolify topology end to end (the compose file is checked structurally only).
+- The capability set on arm64 hosts and on rootless Docker.
