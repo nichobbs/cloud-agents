@@ -22,6 +22,7 @@ import CloudAgents.SessionStore
 import CloudAgents.Db
 import CloudAgents.Streaming
 import CloudAgents.Capture.Render
+import CloudAgents.Spaces
 import CloudAgents.Text
 import CloudAgents.Webhooks
 import Std.Uuid
@@ -200,6 +201,38 @@ pub func patchMissingAttachmentsField(body: in String): String {
     return body
   }
   return body.substring(0, closeIdx) + ",\"attachments\":[]" + body.substring(closeIdx, body.length - closeIdx)
+}
+
+/// Same technique and reason as `patchMissingAttachmentsField`, for the two
+/// optional feature-space fields appended to CreateSessionRequest: a client
+/// that predates them (or simply has no space) sends a body with no `spaceId`
+/// / `area` key, which the derived decoder would reject (verified: without
+/// this patch such a body fails to decode, see tests/spaces_handlers_tests.l).
+/// Patches `"spaceId":""` and/or `"area":""` in only when the key is absent;
+/// a body that already carries both is returned byte-identical.
+pub func patchMissingSpaceFields(body: in String): String {
+  val doc = match Std.Json.tryParseJson(body) { case Ok(d) -> d; case Err(_) -> return body }
+  defer {
+    Std.Json.disposeJson(doc)
+  }
+  val root = Std.Json.rootElement(doc)
+  var extra = ""
+  match Std.Json.tryGetProperty(root, "spaceId") {
+    case Some(_) -> ()
+    case None -> { extra = extra + ",\"spaceId\":\"\"" }
+  }
+  match Std.Json.tryGetProperty(root, "area") {
+    case Some(_) -> ()
+    case None -> { extra = extra + ",\"area\":\"\"" }
+  }
+  if extra.length == 0 {
+    return body
+  }
+  val closeIdx = lastIndexOfChar(body, "}")
+  if closeIdx < 0 {
+    return body
+  }
+  return body.substring(0, closeIdx) + extra + body.substring(closeIdx, body.length - closeIdx)
 }
 
 /// One ASCII letter, uppercase -> lowercase; anything else unchanged. An
@@ -421,6 +454,10 @@ pub record CreateSessionRequest {
   pub branch: String
   pub harness: String
   pub model: String
+  /// Optional (default ""): create the session inside this feature space.
+  pub spaceId: String = ""
+  /// Optional (default ""): the session's area in that space; required with spaceId.
+  pub area: String = ""
 }
 
 @generate(Json)
@@ -564,6 +601,17 @@ pub func createSession(req: in CreateSessionRequest): Result[CreateSessionRespon
     return Err(Web.badRequest("model contains invalid characters or is too long"))
   }
 
+  // Feature-space plan gate. After the existing validation and before any row
+  // exists (the container only starts at send time), so a refused request
+  // leaves no session. A request without spaceId never reaches the spaces store.
+  val inSpace = req.spaceId.length > 0
+  if inSpace {
+    CloudAgents.Spaces.spaceGateForNewSession(req.spaceId, req.area)?
+  } else {
+    if req.area.length > 0 {
+      return Err(Web.badRequest("area requires spaceId"))
+    }
+  }
   val sessionId = generateSessionId()
   val harness = if req.harness.length == 0 { "claude" } else { req.harness }
   // CLOUD_AGENTS_ENABLED_HARNESSES (#523) was UI-only — nothing server-side
@@ -589,9 +637,25 @@ pub func createSession(req: in CreateSessionRequest): Result[CreateSessionRespon
   )  // pre-assigned so every run gets a stable resume ID
 
   match addSession(session, CloudAgents.Auth.requestScope()) {
-    case Ok(_) -> return Ok(CreateSessionResponse(sessionId = sessionId))
+    case Ok(_) -> ()
     case Err(e) -> return Err(Web.internalError("failed to persist session: " + CloudAgents.Db.dbErrorMessage(e)))
   }
+  if inSpace {
+    // Same request: attach right after the row exists. A failure here must not
+    // be reported as success, so remove the half-created row (best effort; the
+    // row is the caller's own and unattached, never a runnable session).
+    match CloudAgents.Spaces.attachNewSession(req.spaceId, sessionId, req.area) {
+      case Ok(_) -> ()
+      case Err(e) -> {
+        match CloudAgents.SessionStore.deleteSessionRecord(sessionId, CloudAgents.Auth.requestScope()) {
+          case Ok(_) -> ()
+          case Err(_) -> println("WARN: could not remove unattached session " + sessionId)
+        }
+        return Err(e)
+      }
+    }
+  }
+  return Ok(CreateSessionResponse(sessionId = sessionId))
 }
 
 /// Branch an existing session from a specified message turn into a new child session (thread).

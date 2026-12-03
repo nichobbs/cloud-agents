@@ -716,7 +716,7 @@ record RouteCreateSession {
 
 impl Web.Handler for RouteCreateSession {
   func handle(req: in Web.Request): Web.Response {
-    val decoded = match CreateSessionRequest.fromJson(req.body) { case Ok(d) -> d; case Err(_) -> return badBody() }
+    val decoded = match CreateSessionRequest.fromJson(CloudAgents.Handlers.patchMissingSpaceFields(req.body)) { case Ok(d) -> d; case Err(_) -> return badBody() }
     return createSessionResp(CloudAgents.Handlers.createSession(decoded))
   }
 }

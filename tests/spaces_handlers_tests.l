@@ -30,6 +30,7 @@ import CloudAgents.PgStore.Spaces
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.SessionStore
 import CloudAgents.Spaces
+import CloudAgents.Handlers
 
 func live(): Bool {
   val ok = CloudAgents.Pg.serviceConfigured() and
@@ -935,4 +936,189 @@ test "Test pauseSessionHandler by the space owner marks another member's running
   assertTrue(cancelFlag(sid, w.a, w.org), "marker set, read under the session owner's scope")
   // The owner-filtered original still cannot be used by the space owner on it.
   assertFalse(match CloudAgents.SessionStore.requestCancel(sid, CloudAgents.Auth.requestScope()) { case Ok(b) -> b; case Err(_) -> true }, "original stays owner-filtered")
+}
+
+// ── Plan gate on session creation (task 9) ───────────────────────────────────
+func newReq(spaceId: in String, area: in String): CloudAgents.Handlers.CreateSessionRequest {
+  return CloudAgents.Handlers.CreateSessionRequest(
+    repoUrl = "https://github.com/nic/repo",
+    branch = "main",
+    harness = "claude",
+    model = "claude-opus-4-8",
+    spaceId = spaceId,
+    area = area
+  )
+}
+
+func createdId(r: in Result[CloudAgents.Handlers.CreateSessionResponse, Web.ApiError]): String {
+  return match r {
+    case Ok(v) -> v.sessionId
+    case Err(e) -> panic("createSession failed with status " + toString(e.status) + ": " + e.message)
+  }
+}
+
+func createStatus(r: in Result[CloudAgents.Handlers.CreateSessionResponse, Web.ApiError]): Int {
+  return match r {
+    case Ok(_) -> 200
+    case Err(e) -> e.status
+  }
+}
+
+/// The caller's session list as text (changes iff a session row is created).
+func sessionList(): String {
+  return match CloudAgents.SessionStore.sessionSummariesJson(CloudAgents.Auth.requestScope()) {
+    case Ok(j) -> j
+    case Err(e) -> panic("list failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func spaceOf(sid: in String): Option[String] {
+  return match CloudAgents.PgStore.Spaces.spaceOfSession(sid, CloudAgents.Auth.requestScope()) {
+    case Ok(o) -> o
+    case Err(e) -> panic("spaceOfSession failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func isNone(o: in Option[String]): Bool {
+  return match o {
+    case Some(_) -> false
+    case None -> true
+  }
+}
+
+func activeSpace(name: in String): String {
+  val id = mustCreate(name)
+  mustSaveDraft(id, "plan")
+  assertEqualInt(statusOf(approvePlanHandler(id, "1")), 200, "approve")
+  assertTrue(okBody(getSpaceHandler(id)).contains("\"status\":\"active\""), "space is active")
+  return id
+}
+
+test "Test createSession without spaceId behaves as before" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val sid = createdId(CloudAgents.Handlers.createSession(newReq("", "")))
+  assertTrue(sid.length > 0, "a session id is returned")
+  assertTrue(isNone(spaceOf(sid)), "the session is in no space")
+  assertTrue(sessionList().contains(sid), "the session row exists")
+  // An area with no space is a client mistake, not a silent no-op, and writes nothing.
+  val before = sessionList()
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq("", "frontend"))), 400, "area without space")
+  assertEqual(sessionList(), before, "nothing created")
+  // Existing validation still answers first and unchanged.
+  val bad = CloudAgents.Handlers.CreateSessionRequest(repoUrl = "", branch = "main", harness = "claude", model = "m")
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(bad)), 400, "empty repoUrl")
+}
+
+test "Test createSession decodes a body that omits spaceId and area" {
+  val body = "{\"repoUrl\":\"https://github.com/nic/repo\",\"branch\":\"main\",\"harness\":\"claude\",\"model\":\"m\"}"
+  // Evidence: the raw derived decoder rejects the old body (no per-field defaults).
+  match CloudAgents.Handlers.CreateSessionRequest.fromJson(body) {
+    case Ok(_) -> assertTrue(false, "raw decoder unexpectedly accepted; the patch would be unnecessary")
+    case Err(_) -> ()
+  }
+  // The real boundary (src/main.l) patches the absent keys in first.
+  match CloudAgents.Handlers.CreateSessionRequest.fromJson(CloudAgents.Handlers.patchMissingSpaceFields(body)) {
+    case Ok(r) -> {
+      assertEqual(r.spaceId, "", "spaceId defaults to empty")
+      assertEqual(r.area, "", "area defaults to empty")
+      assertEqual(r.repoUrl, "https://github.com/nic/repo", "other fields decoded")
+    }
+    case Err(_) -> assertTrue(false, "a body without spaceId/area must still decode once patched")
+  }
+  val full = "{\"repoUrl\":\"https://github.com/nic/repo\",\"branch\":\"main\",\"harness\":\"claude\",\"model\":\"m\",\"spaceId\":\"sp1\",\"area\":\"planner\"}"
+  assertEqual(CloudAgents.Handlers.patchMissingSpaceFields(full), full, "a complete body is passed through unchanged")
+  match CloudAgents.Handlers.CreateSessionRequest.fromJson(CloudAgents.Handlers.patchMissingSpaceFields(full)) {
+    case Ok(r) -> {
+      assertEqual(r.spaceId, "sp1", "spaceId decoded")
+      assertEqual(r.area, "planner", "area decoded")
+    }
+    case Err(_) -> assertTrue(false, "a body with spaceId/area decodes")
+  }
+}
+
+test "Test createSession in a planning space is 409 for a non-planner area" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Gate space")
+  val before = sessionList()
+  val r = CloudAgents.Handlers.createSession(newReq(id, "frontend"))
+  assertEqualInt(createStatus(r), 409, "non-planner area in a planning space")
+  match r {
+    case Err(e) -> assertEqual(e.message, "space plan not approved", "exact message")
+    case Ok(_) -> assertTrue(false, "must be refused")
+  }
+  assertEqual(sessionList(), before, "a refused request leaves no session row")
+  assertFalse(okBody(listSpaceSessionsHandler(id)).contains("session_id") or okBody(listSpaceSessionsHandler(id)).contains("sessionId"), "nothing attached")
+}
+
+test "Test createSession in a planning space allows the planner area" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Planner space")
+  val sid = createdId(CloudAgents.Handlers.createSession(newReq(id, "planner")))
+  assertTrue(spaceOf(sid) == Some(value = id), "attached to the space")
+  assertTrue(okBody(listSpaceSessionsHandler(id)).contains(sid), "listed in the space")
+}
+
+test "Test createSession in an active space attaches the session" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = activeSpace("Active gate")
+  val s1 = createdId(CloudAgents.Handlers.createSession(newReq(id, "frontend")))
+  assertTrue(spaceOf(s1) == Some(value = id), "attached")
+  assertTrue(okBody(listSpaceSessionsHandler(id)).contains("\"area\":\"frontend\""), "area stored")
+  // A planner session in an active space is allowed too.
+  val s2 = createdId(CloudAgents.Handlers.createSession(newReq(id, "planner")))
+  assertTrue(spaceOf(s2) == Some(value = id), "planner attached")
+  // A contributor may create too.
+  mustAddMember(id, w.a, "contributor")
+  actAs(w.a, w.org)
+  val s3 = createdId(CloudAgents.Handlers.createSession(newReq(id, "api")))
+  assertTrue(spaceOf(s3) == Some(value = id), "contributor attached")
+  // Two spaces: the session is in exactly the one it was created in.
+  actAs(w.owner, w.org)
+  val other = activeSpace("Other space")
+  assertFalse(okBody(listSpaceSessionsHandler(other)).contains(s1), "not in a second space")
+  val second = CloudAgents.PgStore.Spaces.attachSession(other, s1, "x", CloudAgents.Auth.requestScope())
+  assertTrue(second == Ok(value = false), "the store refuses a second space")
+}
+
+test "Test createSession in a space is 404 for a non-member and 403 for a viewer and creates nothing" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = activeSpace("Role gate")
+  mustAddMember(id, w.a, "viewer")
+  actAs(w.a, w.org)
+  val before = sessionList()
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, "frontend"))), 403, "viewer")
+  assertEqual(sessionList(), before, "viewer created nothing")
+  actAs(w.b, w.org)
+  val beforeB = sessionList()
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, "frontend"))), 404, "non-member")
+  assertEqual(sessionList(), beforeB, "non-member created nothing")
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq("no-such-space", "x"))), 404, "unknown space")
+}
+
+test "Test createSession with a spaceId needs a sane area" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = activeSpace("Area gate")
+  val before = sessionList()
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, ""))), 400, "empty area")
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, "   "))), 400, "blank area")
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, longName(101)))), 400, "overlong area")
+  assertEqual(sessionList(), before, "nothing created")
 }

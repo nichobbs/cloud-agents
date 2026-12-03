@@ -256,6 +256,60 @@ pub func attachSessionHandler(spaceId: in String, req: in AttachSessionRequest):
   )
 }
 
+/// Plan gate for a NEW session (`createSession` with a `spaceId`), sync and
+/// side-effect free so it runs before any session row exists. Order of
+/// refusals, none of which writes anything: area (400: non-blank, at most
+/// `maxAreaLen`, the limit `attachSessionHandler` uses), membership (404
+/// non-member or unknown space), role (403 below contributor), space status
+/// (409 "space plan not approved" while `planning` unless the area is
+/// `planner`). A space that is `done`/`archived` is refused 409 as well.
+pub func spaceGateForNewSession(spaceId: in String, area: in String): Result[Unit, Web.ApiError] {
+  if area.trim().length == 0 {
+    return Err(error = Web.badRequest("area is required when spaceId is set"))
+  }
+  if area.length > maxAreaLen {
+    return Err(error = Web.badRequest("area is too long (max " + toString(maxAreaLen) + " characters)"))
+  }
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayContribute(role) {
+    return Err(error = Web.forbidden("Only an owner or contributor can create sessions in a space"))
+  }
+  val space = match CloudAgents.PgStore.Spaces.getSpace(spaceId, sc) {
+    case Ok(Some(sp)) -> sp
+    case Ok(None) -> return Err(error = Web.notFound("Space not found"))
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  if space.status == "planning" {
+    if area != "planner" {
+      return Err(error = Web.conflict("space plan not approved"))
+    }
+    return Ok(value = ())
+  }
+  if space.status != "active" {
+    return Err(error = Web.conflict("space is not accepting new sessions"))
+  }
+  return Ok(value = ())
+}
+
+/// Attach the session `createSession` just created (the second half of the
+/// gate, same request). The session is the caller's own plain session (just
+/// made by them, never an observer or imported one), so the ownership and
+/// shareable checks `attachSessionHandler` makes are trivially true and are not
+/// repeated; the membership check is inside `attachSession` itself. False from
+/// the store (already in a space) cannot happen for a fresh id but is an error
+/// here, never a success.
+pub func attachNewSession(spaceId: in String, sessionId: in String, area: in String): Result[Unit, Web.ApiError] {
+  val attached = match CloudAgents.PgStore.Spaces.attachSession(spaceId, sessionId, area, CloudAgents.Auth.requestScope()) {
+    case Ok(b) -> b
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  if not attached {
+    return Err(error = Web.conflict("Session is already attached to a space"))
+  }
+  return Ok(value = ())
+}
+
 /// `GET /api/spaces/{id}/sessions`: the attached sessions with area, status,
 /// harness and last activity; any member may read, a non-member gets 404.
 pub func listSpaceSessionsHandler(spaceId: in String): Result[String, Web.ApiError] {
