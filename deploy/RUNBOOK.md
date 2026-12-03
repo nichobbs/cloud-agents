@@ -7,7 +7,19 @@ containers managed by `docker-compose.yml`:
 
 - **caddy** — TLS termination + reverse proxy (ports 80/443).
 - **api** — the Lyric API server; launches ephemeral `claude-code:*` runner
-  containers via the mounted Docker socket.
+  containers through the **docker-proxy** (it holds no Docker socket and runs
+  as uid 10001).
+- **docker-proxy** — the only service with `/var/run/docker.sock`
+  (`deploy/docker-proxy/`, `docs/runner-isolation.md`). It forwards only the calls
+  the API makes and rewrites every container-create to the isolation policy
+  (dropped capabilities, `no-new-privileges`, memory/CPU/PID limits, host binds only to two read-only shapes (see docs/runner-isolation.md),
+  the runner images only). Set `CLOUD_AGENTS_DOCKER_GID` in `.env` to the output of
+  `stat -c %g /var/run/docker.sock` (the default 999 is the usual Debian/Ubuntu
+  value) or the proxy cannot reach the daemon. Limits: `DOCKER_PROXY_MEMORY` (4g),
+  `DOCKER_PROXY_CPUS` (2), `DOCKER_PROXY_PIDS` (512) in `.env` (per-runner limits, not the proxy's own), or
+  `deploy/docker-proxy/policy.json`; a build that needs more raises them. Check it with
+  `docker compose logs docker-proxy` (one line per request: method, path, status; never a body).
+- **init-data** — a one-shot that makes `CLOUD_AGENTS_DATA_DIR` writable by the API's uid.
 - **frontend** — the Vite/React app, built in a Docker multi-stage build
   (`frontend/Dockerfile`) and served as static files by nginx.
 - **postgres** — the Postgres database (`pg_data` volume); see "Postgres".
@@ -64,14 +76,25 @@ Set your domain in `Caddyfile` (replace `agent.example.com`) before starting.
 > have every ephemeral runner container trust a corporate/proxy root CA (e.g.
 > Zscaler TLS inspection) at session start — `docker_manager.l`'s
 > `createRunnerContainer` reads both from the `api` service's own process
-> environment and forwards them into each runner it spawns. `api` talks to
-> Docker over the host socket mount (`/var/run/docker.sock`), a
+> environment and forwards them into each runner it spawns. Runner containers are
+> created on the host's own daemon (through the docker-proxy), a
 > docker-outside-of-docker topology — so `NODE_EXTRA_CA_CERTS` must be set to
 > a path that exists **on this VM's own filesystem** (the Docker host), not a
 > path inside the `api` container; that value is bind-mounted straight into
 > each runner as `/etc/host-ca.pem:ro`, and the bind-mount source is resolved
 > by the host's `dockerd`, which never sees `api`'s container filesystem.
 > Leave both unset (the default) for no change from today's behavior.
+
+## Upgrading to the Docker proxy (docs/runner-isolation.md)
+
+1. Pull, then set `CLOUD_AGENTS_DOCKER_GID` in `.env` (see above). Optionally review `DOCKER_PROXY_*`.
+2. `docker compose up -d --build`. `docker-proxy` and `init-data` start first; the API starts after both.
+3. Runner containers created before the upgrade carry no `cloud-agents.managed` label and the proxy refuses
+   to act on them (`docker compose logs docker-proxy` shows the 403s). Remove them once with the host's
+   Docker: `docker ps -aq --filter name=session- | xargs -r docker rm -f`. New runs are unaffected.
+4. Runs that need more than 4 GiB of memory or 512 processes must raise the limits.
+5. A repository that relies on its own `.mcp.json` under the Claude harness stops loading its servers
+   until its profile ticks "Trust the repository's MCP servers" (or `CLOUD_AGENTS_REPO_MCP_TRUST=always`).
 
 ## Routine operations
 

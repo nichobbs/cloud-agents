@@ -30,6 +30,8 @@ import CloudAgents.OrgSync
 import CloudAgents.Audit
 import CloudAgents.SecurityEvents
 import CloudAgents.SourceThrottle
+import CloudAgents.NetworkPolicy
+import CloudAgents.RunnerEnv
 import CloudAgents.RunnerBroker
 import CloudAgents.CredentialGrantHandlers
 import CloudAgents.Scope
@@ -2916,6 +2918,25 @@ impl Web.Handler for RouteCredentialGrants {
   }
 }
 
+record RouteGetRepoMcpTrust {
+}
+
+impl Web.Handler for RouteGetRepoMcpTrust {
+  func handle(req: in Web.Request): Web.Response {
+    return noStore(jsonStringResp(CloudAgents.Profiles.getRepoMcpTrustHandler(pparam(req, "pid"))))
+  }
+}
+
+record RouteSetRepoMcpTrust {
+}
+
+impl Web.Handler for RouteSetRepoMcpTrust {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Profiles.RepoMcpTrustRequest.fromJson(req.body) { case Ok(d) -> d; case Err(_) -> return badBody() }
+    return noStore(jsonStringResp(CloudAgents.Profiles.setRepoMcpTrustHandler(pparam(req, "pid"), decoded)))
+  }
+}
+
 record RouteListWebSessions {
 }
 
@@ -3034,6 +3055,8 @@ pub func main(): Unit {
   println(CloudAgents.SourceThrottle.banner())
   println(CloudAgents.WebSessionHandlers.acceptBearerBanner())
   println(CloudAgents.WebSessionHandlers.cookieModeBanner())
+  println(CloudAgents.NetworkPolicy.dockerTransportBannerNow())
+  println(CloudAgents.RunnerEnv.repoMcpTrustBannerNow())
   for line in CloudAgents.RunnerBroker.startupBanners() {
     println(line)
   }
@@ -3192,6 +3215,8 @@ pub func main(): Unit {
   router = Web.addPost(router, "/api/profiles", RouteAddProfile())
   router = Web.addPost(router, "/api/profiles/{pid}", RouteUpdateProfile())
   router = Web.addDelete(router, "/api/profiles/{pid}", RouteDeleteProfile())
+  router = Web.addGet(router, "/api/profiles/{pid}/repo-mcp-trust", RouteGetRepoMcpTrust())
+  router = Web.addPost(router, "/api/profiles/{pid}/repo-mcp-trust", RouteSetRepoMcpTrust())
   router = Web.addGet(router, "/api/profiles/{pid}/observer", RouteGetObserverSettings())
   router = Web.addPost(router, "/api/profiles/{pid}/observer", RouteSaveObserverSettings())
 

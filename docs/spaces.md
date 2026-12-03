@@ -13,7 +13,7 @@ Everything below is checkable in the code. Paths:
 | Piece | File |
 |---|---|
 | Pure model and rules (vocabularies, `mayApprove`, `mayContribute`, needs-you ordering) | `src/spaces/model.l` |
-| Migration `0012_spaces` | `src/pg/schema.l` |
+| Migration `0013_spaces` | `src/pg/schema.l` |
 | Store (membership gate in SQL, locking) | `src/pgstore/spaces.l`, plus space-scoped reads in `src/pgstore/sessions.l`, `src/pgstore/messages.l`, `src/pgstore/ledger.l` |
 | HTTP handlers | `src/handlers/spaces.l` (package `CloudAgents.Spaces`) |
 | Agent callbacks | `src/handlers/space_callbacks.l` (package `CloudAgents.SpaceCallbacks`) |

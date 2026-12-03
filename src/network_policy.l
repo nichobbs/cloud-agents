@@ -412,6 +412,26 @@ pub func dockerTransportFor(hostPortVar: in Option[String]): DockerTransport {
   }
 }
 
+/// One startup line stating how the API reaches Docker (docs/runner-isolation.md). Through
+/// `CLOUD_AGENTS_DOCKER_TCP_HOST` it talks to the mediating proxy, which enforces the runner
+/// isolation policy; without it the API talks to the daemon socket directly, where nothing
+/// does: development only.
+pub func dockerTransportBanner(hostPortVar: in Option[String]): String {
+  return match dockerTransportFor(hostPortVar) {
+    case Tcp(hostPort) -> "Docker transport: tcp://" + hostPort + " (the runner isolation policy is enforced by the Docker proxy there; nothing here checks that it is one)"
+    case Socket -> "WARNING: Docker transport: the daemon socket DIRECTLY (CLOUD_AGENTS_DOCKER_TCP_HOST is not set): no proxy enforces the runner isolation policy (capabilities, limits, binds, images) and this process can start a privileged container. Fine for development; production must use the docker-proxy service (docs/runner-isolation.md)"
+  }
+}
+
+/// `dockerTransportBanner` over the process environment.
+pub func dockerTransportBannerNow(): String {
+  val v = Env.GetEnvironmentVariable("CLOUD_AGENTS_DOCKER_TCP_HOST")
+  if DotNetString.IsNullOrEmpty(v) {
+    return dockerTransportBanner(None)
+  }
+  return dockerTransportBanner(Some(value = v))
+}
+
 // ─── DNS-based SSRF bypass guard for repoUrl (#300) ─────────────────────────
 //
 // `CloudAgents.Handlers.isBlockedRepoHost` only ever inspected the LITERAL

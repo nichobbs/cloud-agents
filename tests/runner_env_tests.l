@@ -205,3 +205,41 @@ test "presentEnvNames lists the delivered names without reading a value" {
   assertEqual(found[1], "A", "in the order asked")
   assertFalse(hasEnvName(envs, "C"), "a prefix of a name is not the name")
 }
+
+// ─── Repository MCP trust (docs/runner-isolation.md) ─────────────────────────
+test "a repository's .mcp.json is trusted only when the deployment and the profile say so" {
+  assertFalse(repoMcpTrusted("", false), "default: no profile opt-in, off")
+  assertFalse(repoMcpTrusted("profile", false), "profile mode, no opt-in")
+  assertTrue(repoMcpTrusted("", true), "default: the profile opts in")
+  assertTrue(repoMcpTrusted("profile", true), "profile mode: the profile opts in")
+  assertTrue(repoMcpTrusted("always", false), "always: every session, the old behaviour")
+  assertTrue(repoMcpTrusted("always", true), "always, with an opt-in")
+  assertFalse(repoMcpTrusted("never", true), "never: a profile cannot opt in")
+  assertFalse(repoMcpTrusted("never", false), "never")
+}
+
+test "an unrecognised deployment value fails closed" {
+  for v in ["ALWAYS", "Always", "1", "true", "yes", "on", " always", "always ", "off", "none"] {
+    assertFalse(repoMcpTrusted(v, true), "treated as never even with a profile opt-in: '" + v + "'")
+    assertFalse(repoMcpTrustSettingValid(v), "reported as invalid: '" + v + "'")
+  }
+  for v in ["", "profile", "always", "never"] {
+    assertTrue(repoMcpTrustSettingValid(v), "valid: '" + v + "'")
+  }
+}
+
+test "the runner is told about trust only when it is on, as exactly 1" {
+  val base: slice[String] = ["A=b"]
+  assertEqual(toString(withRepoMcpTrust(base, false).length.toInt()), "1", "untrusted adds nothing: absent means untrusted")
+  val on = withRepoMcpTrust(base, true)
+  assertEqual(toString(on.length.toInt()), "2", "trusted adds one entry")
+  assertEqual(on[1], "CLOUD_AGENTS_TRUST_REPO_MCP=1", "exactly the variable the entrypoint reads")
+}
+
+test "the startup line states the repository MCP trust setting, and warns on a bad value" {
+  assertTrue(repoMcpTrustBanner("").contains("off unless a profile opts in"), "default")
+  assertTrue(repoMcpTrustBanner("profile").contains("off unless a profile opts in"), "profile")
+  assertTrue(repoMcpTrustBanner("always").contains("ALWAYS"), "always is loud")
+  assertTrue(repoMcpTrustBanner("never").contains("NEVER"), "never")
+  assertTrue(repoMcpTrustBanner("yes").startsWith("WARNING"), "a typo is a warning")
+}

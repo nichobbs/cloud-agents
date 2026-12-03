@@ -26,6 +26,8 @@ vi.mock('../lib/api', () => ({
     deleteProfile: vi.fn(),
     getObserverSettings: vi.fn(),
     saveObserverSettings: vi.fn(),
+    getRepoMcpTrust: vi.fn(),
+    setRepoMcpTrust: vi.fn(),
   },
 }));
 
@@ -67,6 +69,8 @@ const EXISTING_PROFILE: Profile = {
 };
 
 beforeEach(() => {
+  vi.mocked(api.getRepoMcpTrust).mockReset().mockResolvedValue({ trust: false, deployment: 'profile', effective: false });
+  vi.mocked(api.setRepoMcpTrust).mockReset().mockResolvedValue({ trust: false, deployment: 'profile', effective: false });
   vi.mocked(api.getProfiles).mockReset().mockResolvedValue([]);
   vi.mocked(api.getCredentialNames).mockReset().mockResolvedValue([]);
   vi.mocked(api.getSkills).mockReset().mockResolvedValue([]);
@@ -147,6 +151,36 @@ describe('Profiles tool enablement (#614/#615/#616)', () => {
     expect(api.addProfile).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'least-privilege', credentialMode: 'selected', credentials: [] }),
     );
+  });
+
+  it('leaves the repository MCP trust off by default and saves it only when ticked', async () => {
+    const user = userEvent.setup();
+    render(<Profiles />);
+    await screen.findByText('No profiles yet — create one above.');
+
+    const box = screen.getByLabelText(/Trust the repository's MCP servers/);
+    expect(box).not.toBeChecked();
+    await user.type(screen.getByLabelText('Profile name'), 'mcp-off');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
+    expect(api.setRepoMcpTrust).toHaveBeenLastCalledWith('p1', false);
+
+    await user.click(box);
+    expect(box).toBeChecked();
+    await user.type(screen.getByLabelText('Profile name'), 'mcp-on');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
+    expect(api.setRepoMcpTrust).toHaveBeenLastCalledWith('p1', true);
+  });
+
+  it('shows the stored repository MCP trust when editing, and cannot be ticked when the deployment says never', async () => {
+    vi.mocked(api.getProfiles).mockResolvedValue([EXISTING_PROFILE]);
+    vi.mocked(api.getRepoMcpTrust).mockResolvedValue({ trust: true, deployment: 'never', effective: false });
+    const user = userEvent.setup();
+    render(<Profiles />);
+    await user.click(await screen.findByRole('button', { name: /edit/i }));
+    const box = screen.getByLabelText(/Trust the repository's MCP servers/);
+    await waitFor(() => expect(box).toBeChecked());
+    expect(box).toBeDisabled();
+    expect(screen.getByText(/does not allow it/)).toBeInTheDocument();
   });
 
   it('rejects a selected-mode profile with no tools, client-side, before any save', async () => {

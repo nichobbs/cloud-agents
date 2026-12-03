@@ -19,6 +19,8 @@
 package CloudAgents.RunnerEnv
 
 import Std.Core
+import extern System.Environment as Env
+import extern System.String as DotNetString
 
 /// Build the base runner env list, in the order createRunnerContainer has
 /// always emitted it. Order is not cosmetic: Docker keeps the LAST value for
@@ -164,4 +166,65 @@ pub func withRepoToken(envs: in slice[String], appToken: in String): slice[Strin
     return envs.append("GITHUB_TOKEN=" + appToken)
   }
   return envs
+}
+
+// ─── Repository MCP trust (docs/runner-isolation.md) ─────────────────────────
+/// Whether a session trusts the cloned repository's own `.mcp.json`. `setting` is the
+/// deployment's `CLOUD_AGENTS_REPO_MCP_TRUST`: `""` or `profile` (the default: the profile's
+/// opt-in decides), `always` (every session, the old behaviour) or `never` (nothing can opt in).
+/// An unrecognised value fails closed to `never`.
+pub func repoMcpTrusted(setting: in String, profileOptsIn: in Bool): Bool {
+  if setting == "always" {
+    return true
+  }
+  if setting == "" or setting == "profile" {
+    return profileOptsIn
+  }
+  return false
+}
+
+/// Whether the deployment's setting is one of the recognised values.
+pub func repoMcpTrustSettingValid(setting: in String): Bool {
+  return setting == "" or setting == "profile" or setting == "always" or setting == "never"
+}
+
+/// Append `CLOUD_AGENTS_TRUST_REPO_MCP=1` only when the session trusts the repository's MCP
+/// config. Absent means untrusted: docker/repo-mcp-trust.sh reads exactly `1`.
+pub func withRepoMcpTrust(envs: in slice[String], trusted: in Bool): slice[String] {
+  if trusted {
+    return envs.append("CLOUD_AGENTS_TRUST_REPO_MCP=1")
+  }
+  return envs
+}
+
+/// One startup line stating the deployment's repository-MCP-trust setting.
+pub func repoMcpTrustBanner(setting: in String): String {
+  if setting == "always" {
+    return "Repository MCP trust: ALWAYS (CLOUD_AGENTS_REPO_MCP_TRUST=always): every session trusts a cloned repository's own .mcp.json, whose servers run commands at startup; the default is off with a per-profile opt-in"
+  }
+  if setting == "never" {
+    return "Repository MCP trust: NEVER (CLOUD_AGENTS_REPO_MCP_TRUST=never): no profile can opt in"
+  }
+  if setting == "" or setting == "profile" {
+    return "Repository MCP trust: off unless a profile opts in (CLOUD_AGENTS_REPO_MCP_TRUST=always trusts every session's repository; =never closes the opt-in)"
+  }
+  return "WARNING: CLOUD_AGENTS_REPO_MCP_TRUST is set to an unrecognised value, so it is treated as never (use profile, always or never)"
+}
+
+/// `repoMcpTrustBanner` over `CLOUD_AGENTS_REPO_MCP_TRUST` in the process environment.
+pub func repoMcpTrustBannerNow(): String {
+  val v = Env.GetEnvironmentVariable("CLOUD_AGENTS_REPO_MCP_TRUST")
+  if DotNetString.IsNullOrEmpty(v) {
+    return repoMcpTrustBanner("")
+  }
+  return repoMcpTrustBanner(v)
+}
+
+/// The deployment's `CLOUD_AGENTS_REPO_MCP_TRUST` setting, "" when unset.
+pub func repoMcpTrustSettingNow(): String {
+  val v = Env.GetEnvironmentVariable("CLOUD_AGENTS_REPO_MCP_TRUST")
+  if DotNetString.IsNullOrEmpty(v) {
+    return ""
+  }
+  return v
 }

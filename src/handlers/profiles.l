@@ -10,9 +10,12 @@ import Std.Core
 import Std.Json
 import Web
 import CloudAgents.Auth
+import CloudAgents.Audit
+import CloudAgents.SecurityEvents
 import CloudAgents.Harnesses
 import CloudAgents.Repository
 import CloudAgents.Db
+import CloudAgents.RunnerEnv
 
 val maxProfileNameLen = 200
 // A setup script reaches the container as one base64 environment variable,
@@ -595,4 +598,57 @@ pub func deleteProfileHandler(pid: in String): Result[Unit, Web.ApiError] {
     return Err(Web.notFound("profile not found"))
   }
   return Ok(())
+}
+
+// ─── Repository MCP trust (docs/runner-isolation.md) ─────────────────────────
+@generate(Json)
+pub record RepoMcpTrustRequest {
+  pub trust: Bool
+}
+
+func repoMcpTrustJson(stored: in Bool): String {
+  val setting = CloudAgents.RunnerEnv.repoMcpTrustSettingNow()
+  val shown = if setting == "" { "profile" } else { setting }
+  return "{\"trust\":" + (if stored { "true" } else { "false" }) + ",\"deployment\":\"" + shown + "\",\"effective\":" +
+    (if CloudAgents.RunnerEnv.repoMcpTrusted(setting, stored) { "true" } else { "false" }) +
+    "}"
+}
+
+/// GET /api/profiles/{pid}/repo-mcp-trust: whether the profile trusts a cloned repository's own
+/// `.mcp.json`, the deployment's setting, and what the two make of it.
+pub func getRepoMcpTrustHandler(pid: in String): Result[String, Web.ApiError] {
+  if pid.length == 0 {
+    return Err(Web.badRequest("profile id is required"))
+  }
+  val sc = CloudAgents.Auth.requestScope()
+  match getProfile(pid, sc) {
+    case Ok(Some(_)) -> ()
+    case Ok(None) -> return Err(Web.notFound("profile not found"))
+    case Err(e) -> return Err(dbError(e))
+  }
+  return match profileRepoMcpTrust(sc, pid) {
+    case Ok(b) -> Ok(value = repoMcpTrustJson(b))
+    case Err(e) -> Err(error = dbError(e))
+  }
+}
+
+/// POST /api/profiles/{pid}/repo-mcp-trust {"trust": bool}.
+pub func setRepoMcpTrustHandler(pid: in String, req: in RepoMcpTrustRequest): Result[String, Web.ApiError] {
+  if pid.length == 0 {
+    return Err(Web.badRequest("profile id is required"))
+  }
+  val sc = CloudAgents.Auth.requestScope()
+  val n = match setProfileRepoMcpTrust(sc, pid, req.trust) {
+    case Ok(n) -> n
+    case Err(e) -> return Err(dbError(e))
+  }
+  if n == 0 {
+    return Err(Web.notFound("profile not found"))
+  }
+  // Names the profile and the new value only: turning trust on lets a repository's own .mcp.json run commands.
+  CloudAgents.SecurityEvents.recordRequestOk(
+    CloudAgents.Audit.ActRepoMcpTrustChange,
+    "profile:" + pid + ";trust:" + (if req.trust { "on" } else { "off" })
+  )
+  return Ok(value = repoMcpTrustJson(req.trust))
 }

@@ -62,12 +62,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0009_web_sessions", statements = webSessionStatements()),
     PgMigration(version = "0010_run_credential_grants", statements = runCredentialGrantStatements()),
     PgMigration(version = "0011_run_credential_grants_fallback", statements = runCredentialGrantFallbackStatements()),
-    PgMigration(version = "0012_spaces", statements = spaceStatements())
+    PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements()),
+    PgMigration(version = "0013_spaces", statements = spaceStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0012_spaces"
+  return "0013_spaces"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1238,7 +1239,13 @@ func runCredentialGrantFallbackStatements(): slice[String] {
   ]
 }
 
-/// Migration 0012: spaces (docs/superpowers feature-space-mvp). A space groups sessions
+/// Migration 0012: whether a profile's sessions trust the cloned repository's own `.mcp.json`
+/// (docs/runner-isolation.md). Off by default, for every existing profile too.
+func profileRepoMcpTrustStatements(): slice[String] {
+  return ["ALTER TABLE public.profiles ADD COLUMN trust_repo_mcp boolean NOT NULL DEFAULT false"]
+}
+
+/// Migration 0013: spaces (docs/superpowers feature-space-mvp). A space groups sessions
 /// around one plan and one contract; every table is tenant-owned (forced RLS) and, like the
 /// rest of the tenant tables, carries no foreign keys: ids are matched in the store. The
 /// CHECK constraints mirror the vocabularies in `CloudAgents.Spaces.Model`. A session is in

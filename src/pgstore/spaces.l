@@ -1,5 +1,5 @@
 //! CloudAgents.PgStore.Spaces — the Postgres store for feature spaces, their
-//! members and the sessions attached to them (migration 0012_spaces).
+//! members and the sessions attached to them (migration 0013_spaces).
 //!
 //! Spaces are tenant-scoped (forced RLS on `tenant_id`); within a tenant a
 //! space is visible only to its members. That is enforced here, in SQL, by

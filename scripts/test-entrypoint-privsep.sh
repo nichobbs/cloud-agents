@@ -37,6 +37,12 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
     exit 0
 fi
 
+# Extra `docker run` flags for every RUNNER container below (not the helper `in_image` runs): set
+# PRIVSEP_RUN_FLAGS to the isolation policy's flags (docs/runner-isolation.md) to prove the entrypoint's
+# root prelude and privilege drop work under dropped capabilities, no-new-privileges and limits.
+# scripts/check-docker-proxy.sh does this in CI.
+read -r -a PRIVSEP_FLAGS <<< "${PRIVSEP_RUN_FLAGS:-}"
+
 IMAGE="cloud-agents-entrypoint-privsep-test:$$"
 BUILD_CTX="$(mktemp -d)"
 WORK="$(mktemp -d)"
@@ -81,6 +87,7 @@ cp "$REPO_ROOT/docker/entrypoint.sh" \
    "$REPO_ROOT/docker/user-tools.sh" \
    "$REPO_ROOT/docker/render-branch-policy.sh" \
    "$REPO_ROOT/docker/register-callbacks-mcp.sh" \
+   "$REPO_ROOT/docker/repo-mcp-trust.sh" \
    "$REPO_ROOT/docker/split-ca-bundle.sh" \
    "$REPO_ROOT/docker/sanitize-empty-node-extra-ca-certs.sh" \
    "$REPO_ROOT/docker/mcp-callbacks.json.template" \
@@ -144,6 +151,7 @@ COPY inject-library.sh /usr/local/bin/inject-library.sh
 COPY user-tools.sh /usr/local/bin/user-tools.sh
 COPY render-branch-policy.sh /usr/local/bin/render-branch-policy.sh
 COPY register-callbacks-mcp.sh /usr/local/bin/register-callbacks-mcp.sh
+COPY repo-mcp-trust.sh /usr/local/bin/repo-mcp-trust.sh
 COPY split-ca-bundle.sh /usr/local/bin/split-ca-bundle.sh
 COPY sanitize-empty-node-extra-ca-certs.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh
 COPY mcp-callbacks.json.template /etc/claude/mcp-callbacks.json.template
@@ -159,7 +167,7 @@ RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/reconcile-repos.sh \
     /usr/local/bin/create-fallback-branch.sh /usr/local/bin/inject-library.sh \
     /usr/local/bin/render-branch-policy.sh /usr/local/bin/register-callbacks-mcp.sh \
     /usr/local/bin/split-ca-bundle.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh \
-    /usr/local/bin/claude
+    /usr/local/bin/repo-mcp-trust.sh /usr/local/bin/claude
 
 # Deliberately NO `USER claude-user` — the exact condition #652 is about:
 # the container starts as root, and entrypoint.sh itself must drop to
@@ -202,7 +210,7 @@ in_image chown -R "$CLAUDE_USER_UID" /work/repo.git
 
 run_container() {
     local prompt="$1"
-    docker run --rm --network none \
+    docker run --rm --network none ${PRIVSEP_FLAGS[@]+"${PRIVSEP_FLAGS[@]}"} \
         -v "$WORK/workspace:/workspace" \
         -v "$WORK/home:/home/claude-user" \
         -v "$WORK/repo.git:/repo.git:ro" \
@@ -224,7 +232,7 @@ run_container() {
 # volumes rather than reusing message 1/2's already-initialized ones.
 run_container_ex() {
     local prompt="$1" wsDir="$2" homeDir="$3"; shift 3
-    docker run --rm --network none \
+    docker run --rm --network none ${PRIVSEP_FLAGS[@]+"${PRIVSEP_FLAGS[@]}"} \
         -v "$wsDir:/workspace" \
         -v "$homeDir:/home/claude-user" \
         -v "$WORK/repo.git:/repo.git:ro" \
@@ -341,7 +349,7 @@ check "nested heal: the whole workspace is claude-user-owned" \
 # ── Inspect mode: unrelated to the privilege drop above, must keep behaving
 # exactly as before (root, no home volume, network none) ────────────────────
 echo "test-entrypoint-privsep: inspect mode..." >&2
-INSPECT_OUT="$(docker run --rm --network none \
+INSPECT_OUT="$(docker run --rm --network none ${PRIVSEP_FLAGS[@]+"${PRIVSEP_FLAGS[@]}"} \
     -v "$WORK/workspace:/workspace" \
     -e CLOUD_AGENTS_INSPECT_MODE=diff \
     "$IMAGE")"

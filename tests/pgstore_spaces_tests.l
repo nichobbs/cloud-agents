@@ -1,4 +1,4 @@
-//! Live-Postgres tests for the spaces tables (migration 0012_spaces): the
+//! Live-Postgres tests for the spaces tables (migration 0013_spaces): the
 //! migration applies and records its version, and every space table is
 //! tenant-isolated by forced row-level security. Runs iff the Postgres DSNs are
 //! set (see tests/pg_live_tests.l). Per-run unique ids keep it re-runnable.
@@ -126,21 +126,21 @@ func countScoped(sc: in CloudAgents.Pg.TenantScope, table: in String): String {
   return LyricDb.dbGetString(rows[0], "n")
 }
 
-test "Test migration 0012 applies and records its version" {
+test "Test migration 0013 applies and records its version" {
   if not live() {
     return
   }
   migrate()
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0012_spaces", "0012 is the latest migration")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0013_spaces", "0013 is the latest migration")
   val conn = serviceConn()
   defer {
     conn.close()
   }
-  val rows = match conn.query(LyricDb.sql("SELECT version FROM public.schema_migrations WHERE version = @p0"), ["0012_spaces"]) {
+  val rows = match conn.query(LyricDb.sql("SELECT version FROM public.schema_migrations WHERE version = @p0"), ["0013_spaces"]) {
     case Ok(r) -> r
     case Err(e) -> panic("query failed: " + e.message)
   }
-  assertEqual(toString(rows.length), "1", "0012_spaces is recorded once")
+  assertEqual(toString(rows.length), "1", "0013_spaces is recorded once")
   // Applying again is a no-op: migrate() is idempotent.
   migrate()
 }
