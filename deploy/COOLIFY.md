@@ -167,7 +167,7 @@ redeploy, crash or Docker restart, a session whose run was cut off stays
 Only the `docker-proxy` service mounts `/var/run/docker.sock`; `api` has no socket, runs as a
 non-root user and reaches Docker through the proxy (`docs/runner-isolation.md`). The proxy
 forwards only the calls the API makes and rewrites every container-create to the isolation policy
-(dropped capabilities, `no-new-privileges`, memory, CPU and PID limits, no host binds, runner
+(dropped capabilities, `no-new-privileges`, memory, CPU and PID limits, host binds only to two read-only shapes, runner
 images only), so a compromised `api` can no longer start a privileged container or touch your
 other Coolify projects' containers: the proxy acts only on containers it created itself. The
 blast radius of the **proxy** is still the whole host (it holds the socket), which is why it is a
@@ -176,7 +176,7 @@ matters more than convenience, put this app on its own VM instead of a shared Co
 
 Set `CLOUD_AGENTS_DOCKER_GID` in the environment variables tab to the host's docker group id
 (`stat -c %g /var/run/docker.sock`; the default 999 is common on Debian and Ubuntu). Tune the
-limits with `DOCKER_PROXY_MEMORY` (default 4g), `DOCKER_PROXY_CPUS` (2) and `DOCKER_PROXY_PIDS` (512).
+per-runner limits (they apply to each runner container, not to the proxy) with `DOCKER_PROXY_MEMORY` (default 4g), `DOCKER_PROXY_CPUS` (2) and `DOCKER_PROXY_PIDS` (512).
 
 Coolify has had bugs where a file-path bind mount lands as a directory instead of the real
 file/socket. After the first deploy, confirm it worked on the **proxy**:

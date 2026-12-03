@@ -285,8 +285,7 @@ a JWT or the App key.
 `deploy/docker-proxy/` (Python, standard library only) is the only service with the socket: it allows the
 few calls the API makes (create, start, stop, wait, logs, inspect, remove a container; remove a workspace
 volume; ping), **rewrites every `POST /containers/create` body to the policy** (all capabilities dropped but
-CHOWN/DAC_OVERRIDE/FOWNER/SETUID/SETGID, `no-new-privileges`, memory/CPU/PID limits, no host binds or
-privileged mode, the runner images and volume patterns only) and acts only on containers it labelled
+CHOWN/DAC_OVERRIDE/FOWNER/SETUID/SETGID, `no-new-privileges`, memory/CPU/PID limits, forced log cap, no privileged mode, host binds only as `<attachments root>/<session id>` (lstat-checked, no symlinks) and one CA file, the runner images and volume patterns only) and acts only on containers it labelled
 `cloud-agents.managed`. A new Docker call in `docker_manager.l` needs its endpoint added to
 `deploy/docker-proxy/policy.py` with a test; a new bind or network a runner needs goes in the policy
 (`DOCKER_PROXY_*`), never as a wider allowlist. `Lyric.Docker`'s create sets only image, env, binds,

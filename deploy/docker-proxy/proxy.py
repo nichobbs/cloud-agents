@@ -12,15 +12,21 @@ it labelled itself. Standard library only.
 import http.client
 import json
 import os
+import re
+import select
 import socket
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import policy as pol
 
 RELAYED_HEADERS = ("Content-Type", "Api-Version", "Docker-Experimental", "Ostype")
-LABEL_CACHE_MAX = 5000
+MAX_CONNECTIONS = 64
+CLIENT_TIMEOUT_SECONDS = 30
+_CHUNK_SIZE_RE = re.compile(rb"[0-9a-fA-F]{1,8}")
+_FULL_ID_RE = re.compile(r"[0-9a-f]{64}")
 
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -62,12 +68,12 @@ class ProxyServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 64
 
-    def __init__(self, address, policy, upstream):
+    def __init__(self, address, policy, upstream, max_connections=MAX_CONNECTIONS, client_timeout=CLIENT_TIMEOUT_SECONDS):
         super().__init__(address, Handler)
         self.policy = policy
         self.upstream = upstream
-        self._managed = set()
-        self._lock = threading.Lock()
+        self.client_timeout = client_timeout
+        self._slots = threading.BoundedSemaphore(max_connections)
 
     def connect_upstream(self, timeout=None):
         kind, where = self.upstream
@@ -75,25 +81,34 @@ class ProxyServer(ThreadingHTTPServer):
             return UnixHTTPConnection(where, timeout=timeout)
         return http.client.HTTPConnection(where[0], where[1], timeout=timeout)
 
-    def remember_managed(self, cid):
-        with self._lock:
-            if len(self._managed) >= LABEL_CACHE_MAX:
-                self._managed.clear()
-            self._managed.add(cid)
+    # A bounded number of concurrent connections: each costs a thread (and a PID of the proxy's own
+    # pids limit). Beyond the bound the answer is a bare 503 written without starting a thread.
+    def process_request(self, request, client_address):
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
 
-    def is_known_managed(self, cid):
-        with self._lock:
-            return cid in self._managed
-
-    def forget(self, cid):
-        with self._lock:
-            self._managed.discard(cid)
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "docker-proxy"
     sys_version = ""
+    timeout = CLIENT_TIMEOUT_SECONDS
+
+    def setup(self):
+        self.timeout = self.server.client_timeout
+        super().setup()
 
     # ── plumbing ────────────────────────────────────────────────────────────
     def log_message(self, fmt, *args):  # access log: method, path, status; never a body
@@ -119,27 +134,37 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Transfer-Encoding", "").lower() == "chunked":
             data = b""
             while True:
-                line = self.rfile.readline(64)
-                try:
-                    size = int(line.split(b";")[0].strip() or b"0", 16)
-                except ValueError:
+                line = self.rfile.readline(32)
+                size_text = line.rstrip(b"\r\n")
+                # Only a plain hex size: no sign, no 0x, no underscore, no chunk extension.
+                if not line.endswith(b"\n") or not _CHUNK_SIZE_RE.fullmatch(size_text):
                     raise pol.PolicyError(400, "malformed chunked body")
+                size = int(size_text, 16)
                 if size == 0:
-                    while self.rfile.readline(64) not in (b"\r\n", b"\n", b""):
-                        pass
+                    while True:
+                        trailer = self.rfile.readline(64)
+                        if trailer in (b"\r\n", b"\n", b""):
+                            break
                     return data
                 if len(data) + size > limit:
                     raise pol.PolicyError(413, "the request body is too large")
-                data += self.rfile.read(size)
-                self.rfile.readline(4)
+                chunk = self.rfile.read(size)
+                if len(chunk) != size:
+                    raise pol.PolicyError(400, "malformed chunked body")
+                data += chunk
+                if self.rfile.readline(4) not in (b"\r\n", b"\n"):
+                    raise pol.PolicyError(400, "malformed chunked body")
         length = self.headers.get("Content-Length")
         if length is None:
             return b""
-        if not length.isdigit():
+        if not length.isdigit() or len(length) > 12:
             raise pol.PolicyError(400, "malformed Content-Length")
         if int(length) > limit:
             raise pol.PolicyError(413, "the request body is too large")
-        return self.rfile.read(int(length))
+        data = self.rfile.read(int(length))
+        if len(data) != int(length):
+            raise pol.PolicyError(400, "the request body ended early")
+        return data
 
     # ── the one handler ─────────────────────────────────────────────────────
     def _handle(self):
@@ -147,7 +172,8 @@ class Handler(BaseHTTPRequestHandler):
             self._dispatch()
         except pol.PolicyError as exc:
             self._reply(exc.status, exc.message)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, http.client.HTTPException):
+            # The client went away, timed out, or the watchdog closed the upstream connection.
             self.close_connection = True
         except OSError as exc:
             self._reply(502, "the Docker daemon could not be reached")
@@ -164,44 +190,102 @@ class Handler(BaseHTTPRequestHandler):
         if route.kind == "create":
             body = self._read_body(policy.max_create_body_bytes)
             forward_body = pol.rewrite_create(body, policy)
-            self._forward(route, forward_body, remember_created=True)
+            self._check_container_budget()
+            self._forward(route, forward_body)
             return
         extra = self._read_body(1024)
-        if extra:
+        # A client library may send an empty JSON object on these (and nothing else is accepted).
+        if extra and not (route.kind in ("start", "stop", "wait") and extra.strip() == b"{}"):
             raise pol.PolicyError(403, "this request takes no body")
         if route.kind not in ("ping", "volume_rm"):
-            self._authorize_container(route.target)
+            if policy.require_label:
+                route.target = self._authorize_container(route.target)
         self._forward(route, None)
 
     # ── container identity ─────────────────────────────────────────────────
-    def _authorize_container(self, cid):
-        if not self.server.policy.require_label:
-            return
-        if self.server.is_known_managed(cid):
-            return
+    def _inspect(self, ref):
         conn = self.server.connect_upstream(timeout=30)
         try:
-            conn.request("GET", "/containers/%s/json" % cid, headers={"Host": "docker"})
+            conn.request("GET", "/containers/%s/json" % ref, headers={"Host": "docker"})
             resp = conn.getresponse()
             data = resp.read(4 * 1024 * 1024)
-            if resp.status == 404:
-                raise pol.PolicyError(404, "no such container")
-            if resp.status != 200:
-                raise pol.PolicyError(502, "the Docker daemon could not describe that container")
+            return resp.status, data
         finally:
             conn.close()
+
+    def _authorize_container(self, ref):
+        """The FULL id of the labelled container the client's string names, or a refusal. Asked of
+        the daemon on every call (no cache: nothing to go stale, and a local socket round trip is
+        cheap next to a docker run), and the action then goes to that full id, never to the
+        client's string, so a name or prefix cannot resolve differently at the action."""
+        status, data = self._inspect(ref)
+        if status == 404:
+            raise pol.PolicyError(404, "no such container")
+        if status != 200:
+            raise pol.PolicyError(502, "the Docker daemon could not describe that container")
         try:
-            labels = json.loads(data.decode("utf-8")).get("Config", {}).get("Labels") or {}
-        except ValueError:
+            doc = json.loads(data.decode("utf-8"))
+        except (ValueError, RecursionError):
+            raise pol.PolicyError(502, "the Docker daemon sent an unreadable answer")
+        full = doc.get("Id") if isinstance(doc, dict) else None
+        labels = (doc.get("Config") or {}).get("Labels") or {}
+        if not isinstance(full, str) or not _FULL_ID_RE.fullmatch(full):
             raise pol.PolicyError(502, "the Docker daemon sent an unreadable answer")
         if labels.get(pol.MANAGED_LABEL) != "1":
             raise pol.PolicyError(403, "that container is not a Cloud Agents runner")
-        self.server.remember_managed(cid)
+        return full
+
+    def _check_container_budget(self):
+        """Refuse a create when this proxy's labelled containers already number the policy's cap."""
+        cap = self.server.policy.max_containers
+        conn = self.server.connect_upstream(timeout=30)
+        try:
+            query = urllib.parse.urlencode({"all": "1", "filters": json.dumps({"label": [pol.MANAGED_LABEL + "=1"]}, separators=(",", ":"))})
+            conn.request("GET", "/containers/json?" + query, headers={"Host": "docker"})
+            resp = conn.getresponse()
+            data = resp.read(8 * 1024 * 1024)
+            if resp.status != 200:
+                raise pol.PolicyError(502, "the Docker daemon could not list its containers")
+        finally:
+            conn.close()
+        try:
+            count = len(json.loads(data.decode("utf-8")))
+        except (ValueError, RecursionError, TypeError):
+            raise pol.PolicyError(502, "the Docker daemon sent an unreadable answer")
+        if count >= cap:
+            raise pol.PolicyError(429, "too many runner containers (the proxy's limit is %d)" % cap)
 
     # ── forwarding ──────────────────────────────────────────────────────────
-    def _forward(self, route, body, remember_created=False):
-        # No timeout: wait is a long poll. The client closing ends the relay.
+    def _watch_client(self, conn, stop):
+        """While an upstream answer is awaited (a wait can take hours), notice the client going away
+        (an orderly close or a reset) and shut the upstream connection, which ends the blocked read."""
+        sock = self.connection
+        while not stop.is_set():
+            gone = False
+            try:
+                readable, _, _ = select.select([sock], [], [], 2.0)
+                if readable:
+                    try:
+                        gone = sock.recv(1, socket.MSG_PEEK) == b""
+                    except OSError:
+                        gone = True
+                    if not gone:
+                        stop.wait(1.0)
+            except (OSError, ValueError):
+                gone = True
+            if gone:
+                if conn.sock is not None:
+                    try:
+                        conn.sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                return
+
+    def _forward(self, route, body):
+        # No timeout: wait is a long poll. A watchdog ends the relay when the client disconnects.
         conn = self.server.connect_upstream(timeout=None)
+        stop = threading.Event()
+        watcher = None
         try:
             headers = {"Host": "docker"}
             if body is not None:
@@ -210,23 +294,17 @@ class Handler(BaseHTTPRequestHandler):
             elif self.command in ("POST", "PUT"):
                 headers["Content-Length"] = "0"
             conn.request(self.command, route.upstream_path(), body=body, headers=headers)
+            if route.kind in ("wait", "logs"):
+                watcher = threading.Thread(target=self._watch_client, args=(conn, stop), daemon=True)
+                watcher.start()
             resp = conn.getresponse()
-            created_id = None
-            if remember_created:
+            if route.kind == "create":
                 payload = resp.read(1024 * 1024)
-                if resp.status == 201:
-                    try:
-                        created_id = json.loads(payload.decode("utf-8")).get("Id")
-                    except ValueError:
-                        created_id = None
                 self._send_buffered(resp, payload)
-                if created_id:
-                    self.server.remember_managed(created_id)
                 return
-            if route.kind == "delete" and resp.status in (204, 404):
-                self.server.forget(route.target)
             self._relay(resp)
         finally:
+            stop.set()
             conn.close()
 
     def _send_head(self, resp, length):

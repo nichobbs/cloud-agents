@@ -74,12 +74,16 @@ container, a compromised proxy image supply chain beyond the pinned base.
 
 | Threat | Today | After |
 |---|---|---|
-| API compromise creates a privileged container or mounts the host root | yes: it has the socket, as root | the API has no socket; the proxy refuses `Privileged`, host binds, host namespaces, devices, extra capabilities, other images |
+| API compromise creates a privileged container or mounts the host root | yes: it has the socket, as root | the API has no socket; the proxy refuses `Privileged`, host binds other than two exact read-only shapes (below), host namespaces, devices, extra capabilities, other images |
 | API compromise stops or removes a non-runner container (the database, the proxy itself) | yes | the proxy acts only on containers it created (label check), so no |
 | A runner forks without limit or allocates all memory | possible | `PidsLimit`, `Memory` (and no swap) and CPU are set on every create, whatever the client sent |
 | A runner gains privilege (setuid binary, file capabilities) | possible | all capabilities dropped but the five the entrypoint's root phase needs, and `no-new-privileges` |
 | A hostile `.mcp.json` runs a command before any prompt | yes (claude) | off by default; a profile must opt in |
-| A runner binds a host path or another tenant's volume | the API chooses the binds | only the runner's own volume-name patterns, fixed targets, and read-only host paths the operator lists |
+| A runner binds a host path or another tenant's volume | the API chooses the binds | only volume names matching the runner patterns with fixed targets, plus two read-only host shapes: `<attachments root>/<session id>` and one exact CA file |
+| A compromised API mounts ANOTHER user's workspace or home volume read-write | yes | **still possible**: the proxy checks the name pattern, not who owns it. Names carry user and session ids; the proxy cannot know which belong together |
+| A compromised API starts many containers or creates many volumes | yes | containers: capped by `DOCKER_PROXY_MAX_CONTAINERS` (default 64, 429 beyond). Volumes: **not capped** (a bind auto-creates a volume); disk exhaustion is a residual |
+| A runner reaches other containers on the default bridge | yes | **still true** unless the runner network allowlist pins a dedicated network (`DOCKER_PROXY_ALLOWED_NETWORKS`); the default bridge is the Lyric.Docker default |
+| A compromised API plants a symlink in the attachments directory | not applicable | refused: every component is `lstat`ed, symlinks are refused (below); a swap between check and the daemon's resolution is a documented residual |
 
 ## Options considered
 
@@ -217,7 +221,8 @@ are out of scope.
 `deploy/docker-proxy/policy.json` (mounted read-only) holds the defaults above; each key can be
 overridden by an environment variable (`DOCKER_PROXY_MEMORY`, `DOCKER_PROXY_CPUS`,
 `DOCKER_PROXY_PIDS`, `DOCKER_PROXY_ALLOWED_IMAGES`, `DOCKER_PROXY_ALLOWED_NETWORKS`,
-`DOCKER_PROXY_ALLOWED_HOST_RO_PATHS`, `DOCKER_PROXY_READONLY_ROOTFS`, `DOCKER_PROXY_UPSTREAM`,
+`DOCKER_PROXY_ALLOWED_HOST_RO_DIRS`, `DOCKER_PROXY_ALLOWED_HOST_RO_FILES`, `DOCKER_PROXY_MAX_CONTAINERS`,
+`DOCKER_PROXY_LOG_MAX_SIZE`, `DOCKER_PROXY_LOG_MAX_FILE`, `DOCKER_PROXY_READONLY_ROOTFS`, `DOCKER_PROXY_UPSTREAM`,
 `DOCKER_PROXY_LISTEN`). Parsing is strict: a value that does not parse (`4gb2`, `-1`, `2.x`,
 a relative host path) makes the proxy **refuse to start** (exit 2) rather than guess. Memory
 accepts `<n>[k|m|g]`; CPUs a positive decimal up to 64; PIDs an integer 16 to 65536.
@@ -370,3 +375,60 @@ the credentials they are handed (`docs/runner-credentials.md`), not trust prompt
   documented in every version; the shell logic is tested, the CLI's behaviour is not.
 - The Coolify topology end to end (the compose file is checked structurally only).
 - The capability set on arm64 hosts and on rootless Docker.
+
+## Review round: host binds, proxy limits, mcp trust
+
+**Host binds are not a string prefix.** The only host paths a runner create may bind are, read-only:
+
+1. `<root>/<name>` at `/workspace/.attachments`, where `<root>` is an entry of
+   `DOCKER_PROXY_ALLOWED_HOST_RO_DIRS`, `<name>` matches `[A-Za-z0-9][A-Za-z0-9_-]{0,127}` (one
+   component, no `..`, no `/`) and the proxy `lstat`s `<root>` and `<root>/<name>`: both must exist,
+   be directories and not be symbolic links. The proxy mounts each root read-only at the same path
+   (compose does this), so it sees what the daemon will resolve.
+2. One exact file from `DOCKER_PROXY_ALLOWED_HOST_RO_FILES` at `/etc/host-ca.pem`. It must lie
+   outside every directory root (else the proxy refuses to start). It is not mounted into the proxy,
+   so it cannot be `lstat`ed: the operator owns that path.
+
+The data directory stays root-owned; only `artifacts/` and `attachments/` are chowned to the API's
+uid, so a compromised API cannot swap `attachments/` itself, only entries inside it.
+
+**Residual (TOCTOU).** The API can rename or replace `<root>/<name>` between the proxy's check and
+the daemon's resolution of the bind. The window is small, the target stays read-only and the
+mount point inside the runner is fixed, but a symlink swapped in that window would expose what it
+points at read-only. Closing it needs the proxy to resolve and pass a file descriptor or a
+bind-by-inode, which the Docker API does not offer; mounting the attachments root as a dedicated
+volume the API cannot write would close it.
+
+**Proxy limits.** Chunked request bodies accept only hex sizes (no sign, no `0x`, no extensions),
+with a cumulative cap; client sockets time out (`client_timeout`, 30 s); streaming calls (wait,
+logs) run a watchdog that closes the upstream when the client goes away; at most 64 concurrent
+connections (503 beyond); a JSON answer nested deeper than the interpreter allows is a 400.
+`pids_limit: 256` for the proxy: 64 connections, each possibly with a watchdog thread, plus the
+main and interpreter threads, is under 140; the rest is headroom.
+
+**Authorisation.** Every action on a container inspects it, requires the `cloud-agents.managed`
+label on the FULL id and then forwards to that full id; there is no cache, so a prefix, a reused
+name or a removed-and-recreated container cannot borrow an earlier verdict.
+
+**Logs.** `HostConfig.LogConfig` is forced to `json-file` with `max-size` and `max-file`
+(`DOCKER_PROXY_LOG_MAX_SIZE` default 100m, `_FILE` default 3), so a runner cannot fill the disk
+through the log driver or switch it to one that ships output elsewhere.
+
+**Repository `.mcp.json` trust is defence in depth, not a boundary.** After the clone the entrypoint,
+as the runner user, neutralises `.claude/settings.local.json`, strips approvals from
+`~/.claude.json` (`projects["/workspace"]`) and `~/.claude/settings.json`, and writes the managed
+settings file (a tmpfs `/etc/claude-code` under a read-only rootfs). A failure in any of these is
+fatal for the run. The residual: the repository is cloned by, and its files are readable and
+writable by, the same user that runs the harness, so a repository's own hooks that run before the
+entrypoint's neutralisation, or a harness version that reads another settings location, are not
+covered. Not verified against every Claude Code release.
+
+**Runbook note.** Dropped capabilities and `no-new-privileges` break: Chromium/Playwright sandboxes
+needing user namespaces (use `--no-sandbox` inside the runner, accepted risk), `ping` (needs
+`NET_RAW`), binding ports below 1024, and setuid helpers (`sudo`, `su`). Raise nothing in the
+proxy to fix these without a review; change the workload.
+
+**Unlabelled containers.** Runner containers created before the proxy have no label, so the proxy
+answers 403 for them. `scripts/remove-unlabelled-runners.sh` (dry run by default, `--yes` to
+remove) lists and removes them on the Docker host once; the API's sweep and stop report such a 403
+as "unlabelled, remove manually".

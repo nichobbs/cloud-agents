@@ -9,8 +9,8 @@
 #   4. runs deploy/docker-proxy/test_live.py against it: a runner-like create comes out with the
 #      dropped capabilities, no-new-privileges, memory, PID and CPU limits and the label (read back with
 #      `docker inspect`), start/wait/logs/stop/remove pass through, hostile creates (privileged, host binds,
-#      docker.sock, host network and PID, extra capabilities, devices, a foreign image) are refused and create
-#      nothing, the rest of the daemon API is unreachable, a container the proxy did not label cannot be started or
+#      docker.sock, a symlink planted in the attachments directory, host network and PID, extra capabilities, devices,
+#      a foreign image) are refused and create nothing, the log driver and its size cap are forced, the rest of the daemon API is unreachable, a container the proxy did not label cannot be started or
 #      removed, and the proxy runs unprivileged;
 #   5. re-runs scripts/test-entrypoint-privsep.sh (the REAL docker/entrypoint.sh) under the policy's flags, the
 #      empirical check that the capability set it grants is enough for the root prelude and the drop to the agent
@@ -35,8 +35,9 @@ PROXY_NAME="ca-docker-proxy-ci-$SUFFIX"
 PORT="${DOCKER_PROXY_CI_PORT:-12375}"
 WORK="$(mktemp -d)"
 RO_DIR="$WORK/attachments"
-mkdir -p "$RO_DIR"
-chmod 755 "$WORK" "$RO_DIR"
+mkdir -p "$RO_DIR/s1"
+ln -s / "$RO_DIR/evil"   # what a compromised API could plant: the daemon would follow it
+chmod 755 "$WORK" "$RO_DIR" "$RO_DIR/s1"
 
 cleanup() {
     docker rm -f "$PROXY_NAME" >/dev/null 2>&1 || true
@@ -74,10 +75,11 @@ docker run -d --name "$PROXY_NAME" \
     --user 10002:10002 --group-add "$SOCKET_GID" \
     --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges:true \
     -v /var/run/docker.sock:/var/run/docker.sock \
+    -v "$RO_DIR:$RO_DIR:ro" \
     -p "127.0.0.1:$PORT:2375" \
     -e DOCKER_PROXY_ALLOWED_IMAGES="$TEST_IMAGE" \
     -e DOCKER_PROXY_ALLOWED_NETWORKS="default,none" \
-    -e DOCKER_PROXY_ALLOWED_HOST_RO_PATHS="$RO_DIR" \
+    -e DOCKER_PROXY_ALLOWED_HOST_RO_DIRS="$RO_DIR" \
     "$PROXY_IMAGE" >/dev/null
 for _ in $(seq 1 30); do
     if python3 - "$PORT" <<'PY' 2>/dev/null

@@ -183,12 +183,20 @@ services:
       # policy and full isolation), the restricted egress network, and the callback network
       # when one is configured.
       - DOCKER_PROXY_ALLOWED_NETWORKS=default,none,${CLOUD_AGENTS_RESTRICTED_NETWORK:-cloud-agents-egress}${CLOUD_AGENTS_CALLBACK_NETWORK:+,${CLOUD_AGENTS_CALLBACK_NETWORK}}
-      # The only host paths a runner may mount, read-only: chat attachments and the
-      # corporate CA bundle (NODE_EXTRA_CA_CERTS), exactly as the API binds them.
-      - DOCKER_PROXY_ALLOWED_HOST_RO_PATHS=${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}/attachments${NODE_EXTRA_CA_CERTS:+,${NODE_EXTRA_CA_CERTS}}
+      # The only host paths a runner may mount, read-only: chat attachments (a directory the proxy checks
+      # for symlinks, hence the mount below) and the corporate CA bundle (NODE_EXTRA_CA_CERTS: an exact
+      # file, which must live outside the data directory).
+      - DOCKER_PROXY_ALLOWED_HOST_RO_DIRS=${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}/attachments
+      - DOCKER_PROXY_ALLOWED_HOST_RO_FILES=${NODE_EXTRA_CA_CERTS:-}
       - DOCKER_PROXY_ALLOWED_IMAGES=${DOCKER_PROXY_ALLOWED_IMAGES:-}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      # The attachments directory the API writes, read-only and at the same path as on the host, so the
+      # proxy can refuse a bind whose path goes through a symlink the API planted.
+      - ${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}/attachments:${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}/attachments:ro
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
     networks:
       - docker_control
     read_only: true
@@ -199,19 +207,23 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: 128m
-    pids_limit: 128
+    # Each connection is a thread and every thread counts as a PID: 64 connections, up to 64 client
+    # watchdogs for streaming calls, the main thread and the interpreter's own: 256 leaves headroom.
+    pids_limit: 256
     restart: unless-stopped
 
   # One-shot: the API runs as uid 10001 and writes artifacts and attachments under
-  # CLOUD_AGENTS_DATA_DIR, a host directory created by an earlier (root) install. Make it
-  # writable by that uid, then exit; the API starts after it.
+  # CLOUD_AGENTS_DATA_DIR, a host directory created by an earlier (root) install. Make its two
+  # subdirectories writable by that uid and keep the directory ITSELF root-owned: the API can then
+  # create entries inside attachments/ but cannot replace attachments/ with a symlink to somewhere
+  # else (the proxy's symlink check depends on that). Then exit; the API starts after it.
   init-data:
     image: busybox:1.37
     user: "0:0"
     command:
       - sh
       - -c
-      - mkdir -p "$$DATA_DIR/artifacts" "$$DATA_DIR/attachments" && chown -R 10001:10001 "$$DATA_DIR"
+      - mkdir -p "$$DATA_DIR/artifacts" "$$DATA_DIR/attachments" && chown -R 10001:10001 "$$DATA_DIR/artifacts" "$$DATA_DIR/attachments" && chown 0:0 "$$DATA_DIR" && chmod 755 "$$DATA_DIR"
     environment:
       - DATA_DIR=${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}
     volumes:

@@ -9,6 +9,7 @@ import json
 import os
 import posixpath
 import re
+import stat
 
 MANAGED_LABEL = "cloud-agents.managed"
 
@@ -35,7 +36,11 @@ DEFAULTS = {
     "pids": "512",
     "images": "claude-code:base,codex:base,opencode:base,gemini:base,antigravity:base",
     "networks": "default,none",
-    "host_ro_paths": "",
+    "host_ro_dirs": "",
+    "host_ro_files": "",
+    "log_max_size": "100m",
+    "log_max_file": "3",
+    "max_containers": "100",
     "readonly_rootfs": "0",
     "cap_add": "CHOWN,DAC_OVERRIDE,FOWNER,SETUID,SETGID",
     "max_create_body_bytes": "4194304",
@@ -48,7 +53,11 @@ ENV_NAMES = {
     "pids": "DOCKER_PROXY_PIDS",
     "images": "DOCKER_PROXY_ALLOWED_IMAGES",
     "networks": "DOCKER_PROXY_ALLOWED_NETWORKS",
-    "host_ro_paths": "DOCKER_PROXY_ALLOWED_HOST_RO_PATHS",
+    "host_ro_dirs": "DOCKER_PROXY_ALLOWED_HOST_RO_DIRS",
+    "host_ro_files": "DOCKER_PROXY_ALLOWED_HOST_RO_FILES",
+    "log_max_size": "DOCKER_PROXY_LOG_MAX_SIZE",
+    "log_max_file": "DOCKER_PROXY_LOG_MAX_FILE",
+    "max_containers": "DOCKER_PROXY_MAX_CONTAINERS",
     "readonly_rootfs": "DOCKER_PROXY_READONLY_ROOTFS",
     "cap_add": "DOCKER_PROXY_CAP_ADD",
     "max_create_body_bytes": "DOCKER_PROXY_MAX_CREATE_BODY_BYTES",
@@ -151,6 +160,15 @@ def parse_networks(text):
     return frozenset(allowed)
 
 
+_LOG_SIZE_RE = re.compile(r"^[1-9][0-9]{0,3}[kmg]$")
+
+
+def parse_log_size(text):
+    if not _LOG_SIZE_RE.fullmatch(text):
+        raise ConfigError("log_max_size must look like 50m or 1g, got %r" % text)
+    return text
+
+
 def parse_host_paths(text):
     paths = []
     for item in split_list(text):
@@ -183,7 +201,15 @@ class Policy:
         self.pids = parse_pids(values["pids"])
         self.images = parse_images(values["images"])
         self.networks = parse_networks(values["networks"])
-        self.host_ro_paths = parse_host_paths(values["host_ro_paths"])
+        self.host_ro_dirs = parse_host_paths(values["host_ro_dirs"])
+        self.host_ro_files = parse_host_paths(values["host_ro_files"])
+        for f in self.host_ro_files:
+            for d in self.host_ro_dirs:
+                if f == d or f.startswith(d + "/") or d.startswith(f + "/"):
+                    raise ConfigError("the file %r must not be inside, or contain, the directory %r: files cannot be checked for symlinks" % (f, d))
+        self.log_max_size = parse_log_size(values["log_max_size"])
+        self.log_max_file = str(parse_positive_int(values["log_max_file"], "log_max_file", 1, 20))
+        self.max_containers = parse_positive_int(values["max_containers"], "max_containers", 1, 10000)
         self.readonly_rootfs = parse_flag(values["readonly_rootfs"], "readonly_rootfs")
         self.cap_add = parse_caps(values["cap_add"])
         self.max_create_body_bytes = parse_positive_int(
@@ -358,6 +384,24 @@ def _check_text(value, what):
         _refuse(400, "%s must be a string without NUL" % what)
 
 
+_SESSION_DIR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+
+
+def check_real_directory(root, name):
+    """The root and root/name must be real directories as this process sees them: no symlink in
+    either component, and not a file. (A residual window remains between this check and the
+    daemon resolving the path: docs/runner-isolation.md.)"""
+    for path in (root, root + "/" + name):
+        try:
+            st = os.lstat(path)
+        except OSError:
+            _refuse(403, "that host directory does not exist for the proxy")
+        if stat.S_ISLNK(st.st_mode):
+            _refuse(403, "a symbolic link is not allowed in a host bind path")
+        if not stat.S_ISDIR(st.st_mode):
+            _refuse(403, "a host bind source must be a directory")
+
+
 def validate_bind(bind, policy):
     _check_text(bind, "a bind")
     parts = bind.split(":")
@@ -378,9 +422,22 @@ def validate_bind(bind, policy):
             _refuse(403, "that host path is not allowed")
         if target not in _HOST_TARGETS:
             _refuse(403, "a host path may only be bound to %s" % " or ".join(_HOST_TARGETS))
-        if not any(source == p or source.startswith(p + "/") for p in policy.host_ro_paths):
-            _refuse(403, "that host path is not on the allowlist")
-        return
+        if source in policy.host_ro_files:
+            if target != "/etc/host-ca.pem":
+                _refuse(403, "that file may only be bound to /etc/host-ca.pem")
+            return
+        # A directory the API itself writes (chat attachments): exactly <root>/<session id>, and
+        # the path must be real, as the proxy sees it, all the way down.
+        if target != "/workspace/.attachments":
+            _refuse(403, "that host path may only be bound to /workspace/.attachments")
+        for root in policy.host_ro_dirs:
+            if source.startswith(root + "/"):
+                name = source[len(root) + 1:]
+                if not _SESSION_DIR_RE.fullmatch(name):
+                    _refuse(403, "a host directory must be <allowed root>/<session id>")
+                check_real_directory(root, name)
+                return
+        _refuse(403, "that host path is not on the allowlist")
     if _VOLUME_WORKSPACE_RE.fullmatch(source):
         if target not in _WORKSPACE_TARGETS:
             _refuse(403, "a workspace volume may only be bound to /workspace or /workspace/observed")
@@ -413,7 +470,7 @@ def rewrite_create(body, policy):
         doc = json.loads(body.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except PolicyError:
         raise
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         _refuse(400, "the create body is not valid JSON")
     if not isinstance(doc, dict):
         _refuse(400, "the create body must be a JSON object")
@@ -484,10 +541,16 @@ def rewrite_create(body, policy):
         "NanoCpus": policy.nano_cpus,
         "ReadonlyRootfs": policy.readonly_rootfs,
         "IpcMode": "private",
+        "LogConfig": {"Type": "json-file", "Config": {"max-size": policy.log_max_size, "max-file": policy.log_max_file}},
     }
     if dns:
         out_host["Dns"] = list(dns)
     if policy.readonly_rootfs:
-        out_host["Tmpfs"] = {"/tmp": "rw,nosuid,size=256m", "/run": "rw,nosuid,size=16m"}
+        out_host["Tmpfs"] = {
+            "/tmp": "rw,nosuid,size=256m",
+            "/run": "rw,nosuid,size=16m",
+            # The Claude runner's root prelude writes the managed MCP policy here (docker/repo-mcp-trust.sh).
+            "/etc/claude-code": "rw,nosuid,size=1m",
+        }
     out = {"Image": image, "Env": list(env), "Labels": {MANAGED_LABEL: "1"}, "HostConfig": out_host}
     return json.dumps(out, separators=(",", ":")).encode("utf-8")

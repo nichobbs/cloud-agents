@@ -12,11 +12,11 @@ containers managed by `docker-compose.yml`:
 - **docker-proxy** — the only service with `/var/run/docker.sock`
   (`deploy/docker-proxy/`, `docs/runner-isolation.md`). It forwards only the calls
   the API makes and rewrites every container-create to the isolation policy
-  (dropped capabilities, `no-new-privileges`, memory/CPU/PID limits, no host binds,
+  (dropped capabilities, `no-new-privileges`, memory/CPU/PID limits, host binds only to two read-only shapes (see docs/runner-isolation.md),
   the runner images only). Set `CLOUD_AGENTS_DOCKER_GID` in `.env` to the output of
   `stat -c %g /var/run/docker.sock` (the default 999 is the usual Debian/Ubuntu
   value) or the proxy cannot reach the daemon. Limits: `DOCKER_PROXY_MEMORY` (4g),
-  `DOCKER_PROXY_CPUS` (2), `DOCKER_PROXY_PIDS` (512) in `.env`, or
+  `DOCKER_PROXY_CPUS` (2), `DOCKER_PROXY_PIDS` (512) in `.env` (per-runner limits, not the proxy's own), or
   `deploy/docker-proxy/policy.json`; a build that needs more raises them. Check it with
   `docker compose logs docker-proxy` (one line per request: method, path, status; never a body).
 - **init-data** — a one-shot that makes `CLOUD_AGENTS_DATA_DIR` writable by the API's uid.

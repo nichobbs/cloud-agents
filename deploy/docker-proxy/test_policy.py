@@ -5,9 +5,19 @@ import unittest
 import policy as pol
 
 
+import os
+import tempfile
+
+_TMP = tempfile.mkdtemp()
+ATT_ROOT = os.path.join(_TMP, "attachments")
+os.makedirs(os.path.join(ATT_ROOT, "s1"))
+os.makedirs(os.path.join(ATT_ROOT, "sess-2"))
+
+
 def make_policy(**overrides):
     values = dict(pol.DEFAULTS)
-    values["host_ro_paths"] = "/var/lib/cloud-agents/attachments,/etc/ssl/corp-ca.pem"
+    values["host_ro_dirs"] = ATT_ROOT
+    values["host_ro_files"] = "/etc/ssl/corp-ca.pem"
     values["networks"] = "default,none,cloud-agents-egress"
     values.update(overrides)
     return pol.Policy(values)
@@ -138,7 +148,7 @@ class CreateRewrite(unittest.TestCase):
                         "Binds": [
                             "session-gh-1-abc-workspace:/workspace",
                             "user-gh-1-codex-home:/home/codex-user",
-                            "/var/lib/cloud-agents/attachments/s1:/workspace/.attachments:ro",
+                            ATT_ROOT + "/s1:/workspace/.attachments:ro",
                             "/etc/ssl/corp-ca.pem:/etc/host-ca.pem:ro",
                         ],
                         "NetworkMode": "cloud-agents-egress",
@@ -213,14 +223,21 @@ class CreateRewrite(unittest.TestCase):
             "auto remove": with_host(AutoRemove=True),
             "log config": with_host(LogConfig={"Type": "syslog"}),
             "host bind root": with_host(Binds=["/:/host"]),
-            "host bind rw": with_host(Binds=["/var/lib/cloud-agents/attachments/s1:/workspace/.attachments"]),
-            "host bind rw explicit": with_host(Binds=["/var/lib/cloud-agents/attachments/s1:/workspace/.attachments:rw"]),
+            "host bind rw": with_host(Binds=[ATT_ROOT + "/s1:/workspace/.attachments"]),
+            "host bind rw explicit": with_host(Binds=[ATT_ROOT + "/s1:/workspace/.attachments:rw"]),
             "host bind unlisted": with_host(Binds=["/etc:/workspace/.attachments:ro"]),
             "host bind docker sock": with_host(Binds=["/var/run/docker.sock:/var/run/docker.sock"]),
-            "host bind traversal": with_host(Binds=["/var/lib/cloud-agents/attachments/../../../etc:/workspace/.attachments:ro"]),
-            "host bind prefix lookalike": with_host(Binds=["/var/lib/cloud-agents/attachments-evil/x:/workspace/.attachments:ro"]),
-            "host bind wrong target": with_host(Binds=["/var/lib/cloud-agents/attachments/s1:/etc/passwd:ro"]),
+            "host bind traversal": with_host(Binds=[ATT_ROOT + "/../../../etc:/workspace/.attachments:ro"]),
+            "host bind prefix lookalike": with_host(Binds=[ATT_ROOT + "-evil/s1:/workspace/.attachments:ro"]),
+            "host bind wrong target": with_host(Binds=[ATT_ROOT + "/s1:/etc/passwd:ro"]),
             "host bind wrong target 2": with_host(Binds=["/etc/ssl/corp-ca.pem:/etc/shadow:ro"]),
+            "attachments root itself": with_host(Binds=[ATT_ROOT + ":/workspace/.attachments:ro"]),
+            "attachments free-form depth": with_host(Binds=[ATT_ROOT + "/s1/sub:/workspace/.attachments:ro"]),
+            "attachments name with dot": with_host(Binds=[ATT_ROOT + "/s1.x:/workspace/.attachments:ro"]),
+            "attachments missing dir": with_host(Binds=[ATT_ROOT + "/nope:/workspace/.attachments:ro"]),
+            "attachments dir to ca target": with_host(Binds=[ATT_ROOT + "/s1:/etc/host-ca.pem:ro"]),
+            "ca file to attachments target": with_host(Binds=["/etc/ssl/corp-ca.pem:/workspace/.attachments:ro"]),
+            "ca lookalike": with_host(Binds=["/etc/ssl/corp-ca.pem.evil:/etc/host-ca.pem:ro"]),
             "relative host bind": with_host(Binds=["./x:/workspace:ro"]),
             "volume option z": with_host(Binds=["session-s-workspace:/workspace:z"]),
             "volume option shared": with_host(Binds=["session-s-workspace:/workspace:rw,shared"]),
@@ -293,6 +310,27 @@ class CreateRewrite(unittest.TestCase):
         out = self.rewrite(with_host(CapAdd=["CHOWN", "cap_setuid"], SecurityOpt=["no-new-privileges:true"]))
         self.assertEqual(sorted(out["HostConfig"]["CapAdd"]), ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"])
 
+    def test_more_than_eight_dns_entries_are_refused(self):
+        with self.assertRaises(pol.PolicyError):
+            pol.rewrite_create(with_host(Dns=["10.0.0.%d" % i for i in range(9)]), P)
+        self.assertEqual(len(self.rewrite(with_host(Dns=["10.0.0.%d" % i for i in range(8)]))["HostConfig"]["Dns"]), 8)
+
+    def test_the_log_driver_is_forced_with_a_size_cap(self):
+        out = self.rewrite(body())
+        self.assertEqual(out["HostConfig"]["LogConfig"], {"Type": "json-file", "Config": {"max-size": "100m", "max-file": "3"}})
+        out = self.rewrite(body(), make_policy(log_max_size="10m", log_max_file="2"))
+        self.assertEqual(out["HostConfig"]["LogConfig"]["Config"], {"max-size": "10m", "max-file": "2"})
+
+    def test_a_client_log_config_is_refused(self):
+        with self.assertRaises(pol.PolicyError):
+            pol.rewrite_create(with_host(LogConfig={"Type": "none"}), P)
+
+    def test_deeply_nested_json_is_a_refusal_not_a_crash(self):
+        deep = b'{"Image":"claude-code:base","Env":' + b"[" * 100000 + b"]" * 100000 + b"}"
+        with self.assertRaises(pol.PolicyError) as ctx:
+            pol.rewrite_create(deep, P)
+        self.assertEqual(ctx.exception.status, 400)
+
     def test_too_large_body(self):
         small = make_policy(max_create_body_bytes="1024")
         big = body(Env=["A=" + "x" * 2000])
@@ -306,9 +344,90 @@ class CreateRewrite(unittest.TestCase):
         self.assertIn("/tmp", out["HostConfig"]["Tmpfs"])
 
     def test_host_binds_need_a_configured_prefix(self):
-        none = make_policy(host_ro_paths="")
+        none = make_policy(host_ro_files="", host_ro_dirs="")
         with self.assertRaises(pol.PolicyError):
             pol.rewrite_create(with_host(Binds=["/etc/ssl/corp-ca.pem:/etc/host-ca.pem:ro"]), none)
+
+
+class HostBinds(unittest.TestCase):
+    """The host-path binds are the one place a runner is handed something outside its volumes, so every
+    component is checked on the real filesystem the proxy sees (symlinks refused)."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.att = os.path.join(self.root, "attachments")
+        os.makedirs(os.path.join(self.att, "s1"))
+        os.makedirs(os.path.join(self.root, "secret"))
+        open(os.path.join(self.root, "secret", "x"), "w").write("x")
+        self.p = make_policy(host_ro_dirs=self.att, host_ro_files="/etc/ssl/corp-ca.pem")
+
+    def bind(self, source, target="/workspace/.attachments", mode="ro"):
+        return with_host(Binds=["%s:%s:%s" % (source, target, mode)])
+
+    def test_a_real_session_directory_is_accepted(self):
+        out = json.loads(pol.rewrite_create(self.bind(self.att + "/s1"), self.p))
+        self.assertEqual(out["HostConfig"]["Binds"], [self.att + "/s1:/workspace/.attachments:ro"])
+
+    def test_a_symlink_as_the_session_directory_is_refused(self):
+        os.symlink("/", os.path.join(self.att, "evil-root"))
+        os.symlink(os.path.join(self.root, "secret"), os.path.join(self.att, "evil-secret"))
+        os.symlink("../secret", os.path.join(self.att, "evil-rel"))
+        os.symlink("s1", os.path.join(self.att, "evil-sibling"))
+        for name in ("evil-root", "evil-secret", "evil-rel", "evil-sibling"):
+            with self.assertRaises(pol.PolicyError, msg=name):
+                pol.rewrite_create(self.bind(self.att + "/" + name), self.p)
+
+    def test_a_symlinked_root_is_refused(self):
+        link = os.path.join(self.root, "att-link")
+        os.symlink(self.att, link)
+        p = make_policy(host_ro_dirs=link, host_ro_files="")
+        with self.assertRaises(pol.PolicyError):
+            pol.rewrite_create(self.bind(link + "/s1"), p)
+
+    def test_a_dangling_symlink_a_file_and_a_missing_name_are_refused(self):
+        os.symlink("/nonexistent", os.path.join(self.att, "dangling"))
+        open(os.path.join(self.att, "afile"), "w").write("x")
+        for name in ("dangling", "afile", "missing"):
+            with self.assertRaises(pol.PolicyError, msg=name):
+                pol.rewrite_create(self.bind(self.att + "/" + name), self.p)
+
+    def test_a_dotdot_through_a_symlink_never_reaches_the_filesystem_check(self):
+        os.symlink(self.root, os.path.join(self.att, "up"))
+        for source in (self.att + "/up/secret", self.att + "/up/../secret", self.att + "/s1/../up"):
+            with self.assertRaises(pol.PolicyError, msg=source):
+                pol.rewrite_create(self.bind(source), self.p)
+
+    def test_the_shape_is_exactly_root_slash_session_id(self):
+        for bad in (self.att, self.att + "/", self.att + "/s1/", self.att + "/s1/sub", self.att + "//s1", self.att + "/.s1", self.att + "/s 1"):
+            with self.assertRaises(pol.PolicyError, msg=bad):
+                pol.rewrite_create(self.bind(bad), self.p)
+
+    def test_a_prefix_lookalike_is_not_inside_the_root(self):
+        os.makedirs(self.att + "-evil/s1")
+        with self.assertRaises(pol.PolicyError):
+            pol.rewrite_create(self.bind(self.att + "-evil/s1"), self.p)
+
+    def test_the_ca_file_is_an_exact_path_and_never_a_directory_root(self):
+        out = json.loads(pol.rewrite_create(self.bind("/etc/ssl/corp-ca.pem", "/etc/host-ca.pem"), self.p))
+        self.assertEqual(out["HostConfig"]["Binds"], ["/etc/ssl/corp-ca.pem:/etc/host-ca.pem:ro"])
+        with self.assertRaises(pol.PolicyError):
+            pol.rewrite_create(self.bind("/etc/ssl/corp-ca.pem/x", "/etc/host-ca.pem"), self.p)
+
+    def test_a_ca_file_inside_a_writable_directory_root_is_a_configuration_error(self):
+        with self.assertRaises(pol.ConfigError):
+            make_policy(host_ro_dirs=self.att, host_ro_files=self.att + "/ca.pem")
+        with self.assertRaises(pol.ConfigError):
+            make_policy(host_ro_dirs=self.att + "/deeper", host_ro_files=self.att)
+
+
+class PathCharacters(unittest.TestCase):
+    """Defence in depth: the character whitelist, directly (the route patterns would refuse most of these anyway)."""
+
+    def test_the_whitelist_refuses_what_a_path_never_needs(self):
+        for ch in "%;\\\n\r\t\x00 :*?'\"<>|$`!&=,~^()[]{}@#+":
+            with self.assertRaises(pol.PolicyError, msg=repr(ch)):
+                pol.match_endpoint("GET", "/containers/abc" + ch + "def/json")
+        self.assertEqual(pol.match_endpoint("GET", "/containers/abc.def_g-h/json").kind, "inspect")
 
 
 class Configuration(unittest.TestCase):
@@ -328,8 +447,9 @@ class Configuration(unittest.TestCase):
             ("pids", "8"), ("pids", "70000"), ("pids", "-5"), ("pids", "5.5"),
             ("images", ""), ("images", "Bad Image"), ("images", "x:"), ("images", "UPPER:tag"),
             ("networks", "host"), ("networks", "container"), ("networks", "bad net"), ("networks", "bridge"),
-            ("host_ro_paths", "relative/path"), ("host_ro_paths", "/"), ("host_ro_paths", "/a/../b"), ("host_ro_paths", "/a//b"),
-            ("host_ro_paths", "/a b"), ("host_ro_paths", "/a/"),
+            ("host_ro_dirs", "relative/path"), ("host_ro_dirs", "/"), ("host_ro_dirs", "/a/../b"), ("host_ro_dirs", "/a//b"),
+            ("host_ro_dirs", "/a b"), ("host_ro_dirs", "/a/"), ("host_ro_files", "relative"), ("log_max_size", "huge"),
+            ("log_max_size", "0m"), ("log_max_file", "0"), ("log_max_file", "99"), ("max_containers", "0"), ("max_containers", "x"),
             ("readonly_rootfs", "true"), ("readonly_rootfs", "yes"), ("readonly_rootfs", "2"),
             ("require_label", "on"), ("cap_add", "SYS_ADMIN"), ("cap_add", "NOPE"), ("cap_add", "net_admin"),
             ("max_create_body_bytes", "10"), ("max_create_body_bytes", "x"),

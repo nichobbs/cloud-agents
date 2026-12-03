@@ -6,7 +6,8 @@ dockerd, and these tests talk to it over HTTP and read the truth back with `dock
 
     DOCKER_PROXY_LIVE_URL        host:port of the proxy
     DOCKER_PROXY_LIVE_IMAGE      the one image its policy allows (a small runner-like test image)
-    DOCKER_PROXY_LIVE_RO_DIR     a host directory its policy allows to be bound read-only
+    DOCKER_PROXY_LIVE_RO_DIR     the allowed host directory root; the script creates RO_DIR/s1 (a real directory) and
+                                 RO_DIR/evil, a symlink to /, and mounts RO_DIR read-only into the proxy
     DOCKER_PROXY_LIVE_CONTAINER  the proxy's own container name (to assert how it runs)
 """
 import http.client
@@ -56,7 +57,7 @@ def container_count():
 
 def runner_body(volume, **host):
     h = {
-        "Binds": [volume + ":/workspace", RO_DIR + ":/workspace/.attachments:ro"],
+        "Binds": [volume + ":/workspace", RO_DIR + "/s1:/workspace/.attachments:ro"],
         "NetworkMode": "none",
         "Dns": [],
     }
@@ -102,6 +103,8 @@ class Live(unittest.TestCase):
         self.assertFalse(h["ReadonlyRootfs"])
         self.assertEqual(h["IpcMode"], "private")
         self.assertEqual(info["Config"]["Labels"].get("cloud-agents.managed"), "1")
+        self.assertEqual(h["LogConfig"]["Type"], "json-file")
+        self.assertEqual(h["LogConfig"]["Config"], {"max-size": "100m", "max-file": "3"})
         self.assertEqual(sorted(m["Destination"] for m in info["Mounts"]), ["/workspace", "/workspace/.attachments"])
         self.assertFalse([m for m in info["Mounts"] if m["Destination"] == "/workspace/.attachments" and m["RW"]])
 
@@ -127,7 +130,11 @@ class Live(unittest.TestCase):
             runner_body(self.volume, Privileged=True),
             runner_body(self.volume, Binds=["/:/host"]),
             runner_body(self.volume, Binds=["/var/run/docker.sock:/var/run/docker.sock"]),
-            runner_body(self.volume, Binds=[RO_DIR + ":/workspace/.attachments"]),
+            runner_body(self.volume, Binds=[RO_DIR + "/s1:/workspace/.attachments"]),
+            runner_body(self.volume, Binds=[RO_DIR + "/evil:/workspace/.attachments:ro"]),
+            runner_body(self.volume, Binds=[RO_DIR + "/evil/etc:/workspace/.attachments:ro"]),
+            runner_body(self.volume, Binds=[RO_DIR + ":/workspace/.attachments:ro"]),
+            runner_body(self.volume, LogConfig={"Type": "none"}),
             runner_body(self.volume, NetworkMode="host"),
             runner_body(self.volume, PidMode="host"),
             runner_body(self.volume, CapAdd=["SYS_ADMIN"]),
@@ -140,6 +147,19 @@ class Live(unittest.TestCase):
             status, payload = call("POST", "/v1.40/containers/create", body)
             self.assertIn(status, (400, 403), (body, payload))
         self.assertEqual(container_count(), before, "no container was created by a refused request")
+
+    def test_a_real_symlink_planted_in_the_attachments_directory_is_refused(self):
+        # RO_DIR/evil is a symlink to / (made by the script as the "API" would). The daemon would follow it.
+        before = container_count()
+        status, payload = call("POST", "/v1.40/containers/create", runner_body(self.volume, Binds=[RO_DIR + "/evil:/workspace/.attachments:ro"]))
+        self.assertEqual(status, 403, payload)
+        self.assertIn(b"symbolic link", payload)
+        self.assertEqual(container_count(), before)
+
+    def test_a_runner_is_found_by_prefix_but_acted_on_by_its_full_id(self):
+        cid = self.create()
+        self.assertEqual(call("POST", "/v1.40/containers/%s/start" % cid[:12])[0], 204)
+        self.assertEqual(call("POST", "/v1.40/containers/%s/wait" % cid[:12])[0], 200)
 
     def test_the_rest_of_the_daemon_api_is_unreachable(self):
         for method, path in (
@@ -157,6 +177,7 @@ class Live(unittest.TestCase):
             ("POST", "/containers/%s/start" % cid), ("POST", "/containers/%s/stop?t=1" % cid),
             ("DELETE", "/containers/%s?force=true" % cid), ("GET", "/containers/%s/logs?stdout=true" % cid),
             ("GET", "/containers/%s/json" % cid), ("POST", "/containers/%s/wait" % name),
+            ("POST", "/containers/%s/start" % cid[:12]), ("DELETE", "/containers/%s?force=true" % cid[:12]),
         ):
             self.assertEqual(call(method, path)[0], 403, (method, path))
         self.assertEqual(inspect(cid)["State"]["Status"], "created", "it was neither started nor removed")
