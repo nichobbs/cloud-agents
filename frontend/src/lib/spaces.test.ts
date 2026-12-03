@@ -38,7 +38,7 @@ describe('wire types', () => {
       recommendation: '', proposedBody: '', raisedBySession: 's1', raisedByUser: '', decision: '', decidedBy: '',
       reason: '', createdAt: '1', decidedAt: '',
     };
-    const h: PlanHistory = { latest: null, history: [] };
+    const h: PlanHistory = { latest: null, versions: [] };
     expect(p.decision).toBe('');
     expect(h.latest).toBeNull();
   });

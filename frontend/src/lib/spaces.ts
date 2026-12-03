@@ -42,14 +42,16 @@ export interface ContractVersion {
   createdAt: string;
 }
 
-/** GET /plan and /contract: the latest version (null before the first) and the history. */
+/** GET /plan and /contract: the latest version (null before the first) and every version, oldest first. */
 export interface PlanHistory {
+  /** The governing (approved) version, or null. */
+  approved?: PlanVersion | null;
   latest: PlanVersion | null;
-  history: PlanVersion[];
+  versions: PlanVersion[];
 }
 export interface ContractHistory {
   latest: ContractVersion | null;
-  history: ContractVersion[];
+  versions: ContractVersion[];
 }
 
 export interface Proposal {

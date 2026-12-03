@@ -42,6 +42,10 @@ export function SpaceDetail() {
   const [contract, setContract] = useState<ContractHistory | null>(null);
   const [proposals, setProposals] = useState<Proposal[]>([]);
   const [actionError, setActionError] = useState('');
+  // Load state of the tab data (plan, contract, proposals): empty states only
+  // show after a successful load. A reload keeps the data already shown.
+  const [tabsStatus, setTabsStatus] = useState<'loading' | 'ready' | 'failed'>('loading');
+  const [tabsError, setTabsError] = useState('');
 
   const loadTabs = useCallback(async () => {
     try {
@@ -49,12 +53,19 @@ export function SpaceDetail() {
       setPlan(pl);
       setContract(co);
       setProposals([...pr].sort((a, b) => asNumber(b.createdAt) - asNumber(a.createdAt)));
+      setTabsStatus('ready');
+      setTabsError('');
     } catch (e) {
-      setActionError(e instanceof Error ? e.message : String(e));
+      setTabsStatus('failed');
+      setTabsError(e instanceof Error ? e.message : String(e));
     }
   }, [id]);
 
   useEffect(() => {
+    setTabsStatus('loading');
+    setPlan(null);
+    setContract(null);
+    setProposals([]);
     void loadTabs();
   }, [loadTabs]);
 
@@ -114,7 +125,14 @@ export function SpaceDetail() {
           ))}
         </div>
         <div role="tabpanel" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          {tab === 'Plan' &&
+          {tabsStatus === 'loading' && <div style={mutedStyle}>Loading...</div>}
+          {tabsStatus === 'failed' && (
+            <>
+              <div style={errorStyle}>{tabsError}</div>
+              <button type="button" style={smallBtnStyle} onClick={() => void loadTabs()}>Retry</button>
+            </>
+          )}
+          {tabsStatus === 'ready' && tab === 'Plan' &&
             (plan?.latest ? (
               <>
                 <div style={headerStyle}>Version {plan.latest.version} · {plan.latest.status}</div>
@@ -123,7 +141,7 @@ export function SpaceDetail() {
             ) : (
               <div style={mutedStyle}>No plan yet.</div>
             ))}
-          {tab === 'Contract' &&
+          {tabsStatus === 'ready' && tab === 'Contract' &&
             (contract?.latest ? (
               <>
                 <div style={headerStyle}>Version {contract.latest.version}</div>
@@ -132,13 +150,13 @@ export function SpaceDetail() {
             ) : (
               <div style={mutedStyle}>No contract yet.</div>
             ))}
-          {tab === 'Decisions' &&
+          {tabsStatus === 'ready' && tab === 'Decisions' &&
             (decided.length === 0 ? (
               <div style={mutedStyle}>No decisions yet.</div>
             ) : (
               decided.map(p => <ProposalCard key={p.id} p={p} showReason />)
             ))}
-          {tab === 'Activity' &&
+          {tabsStatus === 'ready' && tab === 'Activity' &&
             (proposals.length === 0 ? (
               <div style={mutedStyle}>No activity yet.</div>
             ) : (

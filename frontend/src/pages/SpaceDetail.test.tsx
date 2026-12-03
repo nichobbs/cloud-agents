@@ -47,8 +47,8 @@ describe('SpaceDetail', () => {
   beforeEach(() => {
     refresh.mockReset().mockResolvedValue(undefined);
     vi.mocked(useSpace).mockReturnValue(base as never);
-    vi.mocked(api.getPlan).mockReset().mockResolvedValue({ latest: { spaceId: 'sp1', version: '2', body: 'Ship the MVP', status: 'approved', createdBy: '', approvedBy: '', createdAt: '1', approvedAt: '1' }, history: [] });
-    vi.mocked(api.getContract).mockReset().mockResolvedValue({ latest: null, history: [] });
+    vi.mocked(api.getPlan).mockReset().mockResolvedValue({ latest: { spaceId: 'sp1', version: '2', body: 'Ship the MVP', status: 'approved', createdBy: '', approvedBy: '', createdAt: '1', approvedAt: '1' }, versions: [] });
+    vi.mocked(api.getContract).mockReset().mockResolvedValue({ latest: null, versions: [] });
     vi.mocked(api.listProposals).mockReset().mockResolvedValue([
       proposal({ id: 'old', title: 'Old one', createdAt: '1' }),
       proposal({ id: 'dec', title: 'Pick queue', status: 'decided', decision: 'approved', decidedBy: 'alice', reason: 'Simplest option', createdAt: '2' }),
@@ -83,5 +83,43 @@ describe('SpaceDetail', () => {
     expect(screen.queryByText('Old one')).toBeNull();
     fireEvent.click(screen.getByRole('tab', { name: 'Activity' }));
     expect(await screen.findByText('Old one')).toBeInTheDocument();
+  });
+
+  describe('Decisions tab load states', () => {
+    const openDecisions = () => fireEvent.click(screen.getByRole('tab', { name: 'Decisions' }));
+
+    it('shows loading, not the empty message, while proposals load', async () => {
+      vi.mocked(api.listProposals).mockReturnValue(new Promise(() => {}) as never);
+      renderPage();
+      openDecisions();
+      expect(await screen.findByText('Loading...', { selector: '[role="tabpanel"] *' })).toBeInTheDocument();
+      expect(screen.queryByText('No decisions yet.')).toBeNull();
+    });
+
+    it('shows the error with retry, not the empty message, after a failed load', async () => {
+      vi.mocked(api.listProposals).mockRejectedValueOnce(new Error('boom'));
+      renderPage();
+      openDecisions();
+      expect(await screen.findByText('boom')).toBeInTheDocument();
+      expect(screen.queryByText('No decisions yet.')).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText('Simplest option')).toBeInTheDocument();
+      expect(screen.queryByText('boom')).toBeNull();
+    });
+
+    it('shows the empty message after a successful load with no decided proposals', async () => {
+      vi.mocked(api.listProposals).mockResolvedValue([proposal({ id: 'o', title: 'Open one' })] as never);
+      renderPage();
+      openDecisions();
+      expect(await screen.findByText('No decisions yet.')).toBeInTheDocument();
+    });
+
+    it('lists decided proposals with their recorded reason', async () => {
+      renderPage();
+      openDecisions();
+      expect(await screen.findByText('Simplest option')).toBeInTheDocument();
+      expect(screen.getByText('Pick queue')).toBeInTheDocument();
+      expect(screen.queryByText('No decisions yet.')).toBeNull();
+    });
   });
 });
