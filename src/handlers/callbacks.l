@@ -32,6 +32,7 @@ import CloudAgents.Repository
 import CloudAgents.Scope
 import CloudAgents.RepoKey
 import CloudAgents.PgStore.Freezes
+import CloudAgents.RunnerBroker
 import CloudAgents.SessionStore
 import CloudAgents.Db
 import CloudAgents.Text
@@ -557,6 +558,16 @@ pub func createSecretRequestHandler(
     case Ok(None) -> return Err(Web.notFound("Session not found"))
     case Err(e) -> return Err(dbError(e))
   }
+  // The credential policy (docs/runner-credentials.md D5): no GitHub token while App tokens are
+  // required or in use, and nothing outside a selected profile's grants.
+  val policyRefusal = CloudAgents.RunnerBroker.secretRequestRefusal(id, sc.tenantId, req.name)
+  if policyRefusal.length > 0 {
+    CloudAgents.SecurityEvents.recordWithMechanism(
+      sc.tenantId, sc.userId, CloudAgents.Audit.ActSecretDelivery, "credential:" + req.name + " session:" + id,
+      CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsNotAllowed, CloudAgents.Audit.MechCallbackToken
+    )
+    return Err(Web.forbidden(policyRefusal))
+  }
   val credentialExists = match CloudAgents.Repository.credentialNameExists(CloudAgents.Scope.userScope(ownerUserId), req.name) {
     case Ok(b) -> b
     case Err(e) -> return Err(dbError(e))
@@ -650,6 +661,28 @@ pub func getSecretRequestHandler(
     case Err(e) -> return Err(dbError(e))
   }
   val deliveryTarget = "credential:" + sr.name + " session:" + id
+  // The same policy as at request time (it may have changed since), then the grant record:
+  // no value is read, let alone returned, unless the delivery is recorded first. The slot is
+  // already consumed, so a refusal or a failed record means the agent must ask again.
+  val deliveryRefusal = CloudAgents.RunnerBroker.secretRequestRefusal(id, sc.tenantId, sr.name)
+  if deliveryRefusal.length > 0 {
+    CloudAgents.SecurityEvents.recordWithMechanism(
+      sc.tenantId, ownerUserId, CloudAgents.Audit.ActSecretDelivery, deliveryTarget, CloudAgents.Audit.OutFailure,
+      CloudAgents.Audit.RsNotAllowed, CloudAgents.Audit.MechCallbackToken
+    )
+    return Ok(SecretDecision(status = "approved", value = ""))
+  }
+  match CloudAgents.RunnerBroker.recordSecretGrant(id, sc.tenantId, ownerUserId, sr.name) {
+    case Ok(_) -> ()
+    case Err(m) -> {
+      println("ERROR: " + m + " (session " + id + "); the secret was not delivered")
+      CloudAgents.SecurityEvents.recordWithMechanism(
+        sc.tenantId, ownerUserId, CloudAgents.Audit.ActSecretDelivery, deliveryTarget, CloudAgents.Audit.OutFailure,
+        CloudAgents.Audit.RsInvalid, CloudAgents.Audit.MechCallbackToken
+      )
+      return Ok(SecretDecision(status = "approved", value = ""))
+    }
+  }
   return match CloudAgents.Repository.decryptedCredentialValue(CloudAgents.Scope.userScope(ownerUserId), sr.name) {
     case Ok(Some(v)) -> {
       // The audit row names the credential and session, never the value.

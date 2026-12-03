@@ -60,12 +60,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0007_security_events", statements = securityEventStatements()),
     PgMigration(version = "0008_kill_switch", statements = killSwitchStatements()),
     PgMigration(version = "0009_web_sessions", statements = webSessionStatements()),
-    PgMigration(version = "0010_run_credential_grants", statements = runCredentialGrantStatements())
+    PgMigration(version = "0010_run_credential_grants", statements = runCredentialGrantStatements()),
+    PgMigration(version = "0011_run_credential_grants_fallback", statements = runCredentialGrantFallbackStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0010_run_credential_grants"
+  return "0011_run_credential_grants_fallback"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1220,5 +1221,18 @@ func runCredentialGrantStatements(): slice[String] {
     "CREATE INDEX run_credential_grants_session ON public.run_credential_grants (tenant_id, session_id, id)",
     "REVOKE ALL ON public.run_credential_grants FROM PUBLIC",
     "GRANT SELECT, INSERT ON public.run_credential_grants TO cloudagents_app"
+  ]
+}
+
+/// Migration 0011: a grant row can also record a credential delivered through
+/// `request_secret` (source `request_secret`), and says why a configured App did not give
+/// the run its token (`app_fallback`). Privileges are unchanged: INSERT and SELECT only.
+func runCredentialGrantFallbackStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_repo_source_check",
+    "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
+      "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret'))",
+    "ALTER TABLE public.run_credential_grants ADD COLUMN app_fallback text NOT NULL DEFAULT '' " +
+      "CHECK (app_fallback IN ('', 'not_configured', 'no_installation', 'repos_not_covered'))"
   ]
 }

@@ -15,6 +15,7 @@ import CloudAgents.CredentialGrantHandlers
 import CloudAgents.Db
 import CloudAgents.Pg
 import CloudAgents.Pg.Migrate
+import CloudAgents.Pg.Schema
 import CloudAgents.Pg.SelfCheck
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.Orgs
@@ -23,6 +24,7 @@ import CloudAgents.PgStore.Tenancy
 import CloudAgents.RunnerBroker
 import CloudAgents.RunnerCredentials
 import CloudAgents.Scope
+import extern System.Environment as Env
 
 func live(): Bool {
   val ok = CloudAgents.Pg.serviceConfigured() and
@@ -87,7 +89,7 @@ func grant(sessionId: in String, runSeq: in Int, tenantId: in String, userId: in
   return CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sessionId, runSeq = runSeq, tenantId = tenantId, userId = userId, harness = "claude", mode = "default",
     credentialNames = names, repoSource = "app_token", appRepos = repos, appPermissions = permissionsJson(),
-    appTokenExpiresAt = "2026-12-03T10:00:00Z", installationId = "42"
+    appTokenExpiresAt = "2026-12-03T10:00:00Z", installationId = "42", appFallback = ""
   )
 }
 
@@ -230,7 +232,7 @@ test "a run whose grant cannot be recorded is not started: the write fails close
   val u = newUser()
   val t = CloudAgents.Scope.personalTenantId(u)
   val names: slice[String] = ["ANTHROPIC_API_KEY"]
-  val repo = VaultFallback(reason = "test")
+  val repo = VaultFallback(kind = "no_installation", reason = "test")
   ownerSql("REVOKE INSERT ON public.run_credential_grants FROM cloudagents_app")
   var refused = false
   match recordRunGrant("s-" + uid(), 1, t, u, "claude", "default", names, repo) {
@@ -350,4 +352,170 @@ test "only an owner or admin may see other members' runs" {
   assertFalse(mayViewOthers("member"), "member")
   assertFalse(mayViewOthers(""), "no membership")
   assertFalse(mayViewOthers("viewer"), "anything else")
+}
+
+// ─── Review round ────────────────────────────────────────────────────────────
+func allSql(migration: in CloudAgents.Pg.Schema.PgMigration): String {
+  var acc = ""
+  for stmt in migration.statements {
+    acc = acc + stmt + "\n"
+  }
+  return acc
+}
+
+test "the migrations that create and change run_credential_grants grant the service role INSERT and SELECT only" {
+  var seen = 0
+  for m in CloudAgents.Pg.Schema.migrations() {
+    val text = allSql(m)
+    if text.contains("run_credential_grants") {
+      seen = seen + 1
+      val upper = text.replace("\n", " ")
+      assertFalse(upper.contains("GRANT UPDATE"), m.version + ": no UPDATE grant")
+      assertFalse(upper.contains("GRANT DELETE"), m.version + ": no DELETE grant")
+      assertFalse(upper.contains("TRUNCATE"), m.version + ": no TRUNCATE")
+      assertFalse(upper.contains("GRANT ALL"), m.version + ": no blanket grant")
+      assertFalse(upper.contains("SELECT, INSERT, UPDATE"), m.version + ": not the read-write grant the other tables get")
+      assertFalse(upper.contains("ENABLE ROW LEVEL"), m.version + ": a global table, like security_events")
+    }
+  }
+  assertEqual(toString(seen), "2", "migrations 0010 and 0011")
+  var creates = ""
+  for m in CloudAgents.Pg.Schema.migrations() {
+    if m.version == "0010_run_credential_grants" {
+      creates = allSql(m)
+    }
+  }
+  assertTrue(creates.contains("GRANT SELECT, INSERT ON public.run_credential_grants TO cloudagents_app"), "the one grant it makes")
+}
+
+test "on a migrated database the service role holds INSERT and SELECT on the grants and nothing that changes a row" {
+  if not live() {
+    return
+  }
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  val none: slice[String] = []
+  val rows = match conn.query(
+    LyricDb.sql(
+      "SELECT has_table_privilege('cloudagents_app', 'public.run_credential_grants', 'INSERT')::text AS ins, has_table_privilege('cloudagents_app', 'public.run_credential_grants', 'SELECT')::text AS sel, (has_table_privilege('cloudagents_app', 'public.run_credential_grants', 'UPDATE') OR has_table_privilege('cloudagents_app', 'public.run_credential_grants', 'DELETE') OR has_table_privilege('cloudagents_app', 'public.run_credential_grants', 'TRUNCATE'))::text AS bad"
+    ),
+    none
+  ) {
+    case Ok(r) -> r
+    case Err(e) -> panic(e.message)
+  }
+  assertEqual(LyricDb.dbGetString(rows[0], "ins"), "true", "INSERT")
+  assertEqual(LyricDb.dbGetString(rows[0], "sel"), "true", "SELECT")
+  assertEqual(LyricDb.dbGetString(rows[0], "bad"), "false", "no UPDATE, DELETE or TRUNCATE")
+}
+
+func baseGrant(
+  sessionId: in String, runSeq: in Int, tenantId: in String, userId: in String, mode: in String, names: in slice[String], source: in String, fallback: in String
+): CloudAgents.RunnerCredentials.GrantRecord {
+  val none: slice[String] = []
+  return CloudAgents.RunnerCredentials.GrantRecord(
+    sessionId = sessionId, runSeq = runSeq, tenantId = tenantId, userId = userId, harness = "claude", mode = mode,
+    credentialNames = names, repoSource = source, appRepos = none, appPermissions = "", appTokenExpiresAt = "",
+    installationId = "", appFallback = fallback
+  )
+}
+
+func put(g: in CloudAgents.RunnerCredentials.GrantRecord): Unit {
+  match CloudAgents.PgStore.CredentialGrants.record(g) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "the reason a configured App fell back is stored and shown" {
+  if not live() {
+    return
+  }
+  val u = newUser()
+  val t = CloudAgents.Scope.personalTenantId(u)
+  val s = "s-" + uid()
+  val names: slice[String] = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]
+  put(baseGrant(s, 1, t, u, "default", names, "vault", "no_installation"))
+  val rows = mustList(s, t)
+  assertEqual(rows[0].appFallback, "no_installation", "stored")
+  assertEqual(rows[0].repoSource, "vault", "the source")
+  asUser(u, t)
+  assertTrue(listFor(s).contains("\"appFallback\":\"no_installation\""), "and returned by the endpoint: " + listFor(s))
+  asUser("", "")
+}
+
+test "recordRunGrant records the fallback reason of a vault fallback" {
+  if not live() {
+    return
+  }
+  val u = newUser()
+  val t = CloudAgents.Scope.personalTenantId(u)
+  val s = "s-" + uid()
+  val names: slice[String] = ["GITHUB_TOKEN"]
+  match recordRunGrant(s, 2, t, u, "claude", "default", names, VaultFallback(kind = "repos_not_covered", reason = "two owners")) {
+    case Ok(_) -> ()
+    case Err(m) -> panic(m)
+  }
+  assertEqual(mustList(s, t)[0].appFallback, "repos_not_covered", "the reason")
+}
+
+test "request_secret policy reads the run's grant: GitHub names, selected profiles, unreadable state" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "")
+  val u = newUser()
+  val t = CloudAgents.Scope.personalTenantId(u)
+  val none: slice[String] = []
+  val noRows = "s-" + uid()
+  assertEqual(CloudAgents.RunnerBroker.secretRequestRefusal(noRows, t, "NPM_TOKEN"), "", "no grant yet: a default run, a human decides")
+  assertEqual(CloudAgents.RunnerBroker.secretRequestRefusal(noRows, t, "GITHUB_TOKEN"), "", "and GITHUB_TOKEN is allowed with no App in play, as before")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "1")
+  assertTrue(CloudAgents.RunnerBroker.secretRequestRefusal(noRows, t, "gh_token").length.toInt() > 0, "required: a GitHub token under any case is refused")
+  assertEqual(CloudAgents.RunnerBroker.secretRequestRefusal(noRows, t, "NPM_TOKEN"), "", "required: other names are not")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "")
+
+  val appSession = "s-" + uid()
+  put(baseGrant(appSession, 1, t, u, "default", none, "app_token", ""))
+  assertTrue(CloudAgents.RunnerBroker.secretRequestRefusal(appSession, t, "COPILOT_GITHUB_TOKEN").length.toInt() > 0, "an App token is in use: no GitHub token")
+  assertEqual(CloudAgents.RunnerBroker.secretRequestRefusal(appSession, t, "NPM_TOKEN"), "", "other names pass")
+
+  val profileSession = "s-" + uid()
+  val granted: slice[String] = ["ANTHROPIC_API_KEY", "CLOUD_AGENTS_CALLBACK_TOKEN"]
+  put(baseGrant(profileSession, 1, t, u, "profile", granted, "none", ""))
+  assertEqual(CloudAgents.RunnerBroker.secretRequestRefusal(profileSession, t, "ANTHROPIC_API_KEY"), "", "a granted name")
+  assertTrue(CloudAgents.RunnerBroker.secretRequestRefusal(profileSession, t, "NPM_TOKEN").length.toInt() > 0, "a selected profile's run cannot ask for more")
+  // A request_secret row of an earlier delivery does not become the run's mode.
+  val extra: slice[String] = ["NPM_TOKEN"]
+  put(baseGrant(profileSession, 1, t, u, "default", extra, "request_secret", ""))
+  assertTrue(CloudAgents.RunnerBroker.secretRequestRefusal(profileSession, t, "NPM_TOKEN").length.toInt() > 0, "the base grant still decides")
+
+  val legacySession = "s-" + uid()
+  put(baseGrant(legacySession, 1, t, u, "legacy", none, "vault", ""))
+  assertEqual(CloudAgents.RunnerBroker.secretRequestRefusal(legacySession, t, "NPM_TOKEN"), "", "legacy and all runs may ask, with an approval")
+}
+
+test "a credential delivered through request_secret is recorded as a grant of the run, names only" {
+  if not live() {
+    return
+  }
+  val u = newUser()
+  val t = CloudAgents.Scope.personalTenantId(u)
+  val s = "s-" + uid()
+  val none: slice[String] = []
+  put(baseGrant(s, 4, t, u, "default", none, "none", ""))
+  match recordSecretGrant(s, t, u, "NPM_TOKEN") {
+    case Ok(_) -> ()
+    case Err(m) -> panic(m)
+  }
+  val rows = mustList(s, t)
+  assertEqual(toString(rows.length.toInt()), "2", "the run's grant and the delivery")
+  assertEqual(rows[1].repoSource, "request_secret", "source")
+  assertEqual(rows[1].credentialNames, "[\"NPM_TOKEN\"]", "the one name")
+  assertEqualInt(rows[1].runSeq, 4, "the same run")
+  assertEqual(rows[1].mode, "default", "the run's mode")
+  assertEqual(rows[1].harness, "claude", "the run's harness")
+  assertEqual(toString(rows[1].grantDigest.length.toInt()), "64", "attestable like any other row")
 }

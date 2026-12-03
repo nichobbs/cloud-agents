@@ -14,6 +14,7 @@ import Std.Core
 import CloudAgents.Audit
 import CloudAgents.Db
 import CloudAgents.GitHubApp
+import CloudAgents.KeyCache
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.RunnerCredentials
 import CloudAgents.SecurityEvents
@@ -43,7 +44,7 @@ pub union RepoCredential {
   // A token restricted to `repos` (owner/name), with `permissions` (JSON), valid until `expiresAt`.
   case AppToken(token: String, expiresAt: String, installationId: String, permissions: String, repos: slice[String])
   // No App token: use the user's vault GITHUB_TOKEN exactly as before. `reason` is for the log.
-  case VaultFallback(reason: String)
+  case VaultFallback(kind: String, reason: String)
   // This run needs no repository credential (an observer, or a profile that grants none).
   case NoRepoCredential
   // The run must not start: `message` says why (it never contains a token).
@@ -72,7 +73,7 @@ pub func resolveRepoCredential(
           message = "CLOUD_AGENTS_REQUIRE_APP_TOKENS=1 but the GitHub App is not configured (CLOUD_AGENTS_GITHUB_APP_ID and a private key): the user's own GitHub token is never given to a runner, so this run was not started"
         )
       }
-      return VaultFallback(reason = "the GitHub App is not configured")
+      return VaultFallback(kind = "not_configured", reason = "the GitHub App is not configured")
     }
   }
   val plan = CloudAgents.RunnerCredentials.planRepos(repoUrl, extraRepos)
@@ -80,7 +81,7 @@ pub func resolveRepoCredential(
     if requireApp {
       return RepoRefused(message = "CLOUD_AGENTS_REQUIRE_APP_TOKENS=1 and the session cannot get an App token: " + plan.reason + ", so this run was not started")
     }
-    return VaultFallback(reason = plan.reason)
+    return VaultFallback(kind = "repos_not_covered", reason = plan.reason)
   }
   return match CloudAgents.GitHubApp.mintForRepos(port, cfg, plan, nowSeconds) {
     case Minted(token, expiresAt, installationId) -> AppToken(
@@ -89,7 +90,7 @@ pub func resolveRepoCredential(
     )
     case MintFailed(kind, message) -> {
       if CloudAgents.RunnerCredentials.mayFallBack(kind, requireApp) {
-        VaultFallback(reason = message)
+        VaultFallback(kind = if kind == "no_installation" { "no_installation" } else { "repos_not_covered" }, reason = message)
       } else {
         RepoRefused(message = "no GitHub App token for this run (" + message + "), so it was not started")
       }
@@ -102,7 +103,7 @@ pub func resolveRepoCredential(
 pub func sourceName(c: in RepoCredential): String {
   return match c {
     case AppToken(_, _, _, _, _) -> "app_token"
-    case VaultFallback(_) -> "vault"
+    case VaultFallback(_, _) -> "vault"
     case NoRepoCredential -> "none"
     case RepoRefused(_) -> "none"
   }
@@ -121,6 +122,15 @@ pub func startupBanners(): slice[String] {
     lines = lines.append(
       "Runner credentials: least privilege: a run with no profile receives only its harness's model credentials and its repository credential (CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION=1 restores the old default)"
     )
+  }
+  for name in ["CLOUD_AGENTS_REQUIRE_APP_TOKENS", "CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION"] {
+    if CloudAgents.RunnerCredentials.switchValueSuspicious(envOr(name)) {
+      lines = lines.append(
+        "WARNING: " + name + " is set but not to exactly 1, so it is OFF (" +
+          (if name == "CLOUD_AGENTS_REQUIRE_APP_TOKENS" { "runs may fall back to the user's own GitHub token" } else { "the least-privilege default applies" }) +
+          "); only the value 1 turns it on"
+      )
+    }
   }
   val require = requireAppTokens()
   val strictText = "NO fallback to the user's token (CLOUD_AGENTS_REQUIRE_APP_TOKENS=1)"
@@ -178,6 +188,7 @@ pub func recordRunGrant(
   var permissions = ""
   var expiresAt = ""
   var installationId = ""
+  var fallback = ""
   match repo {
     case AppToken(_, exp, inst, perms, rs) -> {
       repos = rs
@@ -185,12 +196,15 @@ pub func recordRunGrant(
       expiresAt = exp
       installationId = inst
     }
+    case VaultFallback(kind, _) -> {
+      fallback = kind
+    }
     case _ -> ()
   }
   val g = CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sessionId, runSeq = runSeq, tenantId = tenantId, userId = userId, harness = harness, mode = mode,
     credentialNames = names, repoSource = sourceName(repo), appRepos = repos, appPermissions = permissions,
-    appTokenExpiresAt = expiresAt, installationId = installationId
+    appTokenExpiresAt = expiresAt, installationId = installationId, appFallback = fallback
   )
   match CloudAgents.PgStore.CredentialGrants.record(g) {
     case Ok(_) -> ()
@@ -205,6 +219,7 @@ pub func recordRunGrant(
   }
   val target = "session:" + sessionId + ";run:" + toString(runSeq) + ";mode:" + mode + ";source:" + sourceName(repo) + ";digest:" +
     CloudAgents.RunnerCredentials.grantDigest(g).substring(0, 16) +
+    (if fallback.length.toInt() > 0 { ";fallback:" + fallback } else { "" }) +
     ";names:" +
     list
   val _ = CloudAgents.SecurityEvents.record(
@@ -212,4 +227,124 @@ pub func recordRunGrant(
     CloudAgents.Audit.RsNone
   )
   return Ok(value = ())
+}
+
+// ─── Revoking a run's token ──────────────────────────────────────────────────
+/// The installation tokens of runs in flight, by session id, in this process's memory ONLY:
+/// never persisted, never logged. A run's own end path takes its token out and revokes it
+/// at GitHub. A run that ends in another process (or after a restart) is not revoked here;
+/// its token simply expires within the hour.
+protected type RunTokens {
+  var table: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
+  entry put(key: in String, token: in String): Unit {
+    if CloudAgents.KeyCache.countIn(table) < 2000 {
+      CloudAgents.KeyCache.putTextIn(table, key, token)
+    }
+  }
+  entry take(key: in String): String {
+    val t = CloudAgents.KeyCache.textIn(table, key)
+    CloudAgents.KeyCache.forgetIn(table, key)
+    return t
+  }
+}
+
+val runTokens = RunTokens()
+
+/// Remember the token of the run now starting for `sessionId` so its end path can revoke it.
+pub func stashRunToken(sessionId: in String, token: in String): Unit {
+  runTokens.put(sessionId, token)
+}
+
+/// Revoke the stashed token of `sessionId`'s run, if any. `none` (nothing stashed), `revoked`,
+/// or `failed` (logged without the token; it expires within the hour regardless).
+pub func revokeRunTokenWith(port: in CloudAgents.GitHubApp.GitHubPort, sessionId: in String): String {
+  val token = runTokens.take(sessionId)
+  if token.length.toInt() == 0 {
+    return "none"
+  }
+  match CloudAgents.GitHubApp.revokeToken(port, token) {
+    case Ok(_) -> return "revoked"
+    case Err(e) -> {
+      println("WARNING: could not revoke the GitHub App token of a run of session " + sessionId + " (it expires on its own): " + e)
+      return "failed"
+    }
+  }
+}
+
+/// `revokeRunTokenWith` against GitHub.
+pub func revokeRunToken(sessionId: in String): String {
+  return revokeRunTokenWith(CloudAgents.GitHubApp.RealGitHubPort(), sessionId)
+}
+
+// ─── request_secret ──────────────────────────────────────────────────────────
+/// The base grant of the run now in progress for `sessionId` (the latest row that is not a
+/// request_secret row), if any.
+func currentRunGrant(
+  sessionId: in String, tenantId: in String
+): Result[Option[CloudAgents.PgStore.CredentialGrants.StoredGrant], CloudAgents.Db.DbError] {
+  val rows = CloudAgents.PgStore.CredentialGrants.listForSession(sessionId, tenantId)?
+  var found: Option[CloudAgents.PgStore.CredentialGrants.StoredGrant] = None
+  for r in rows {
+    if r.repoSource != "request_secret" {
+      found = Some(value = r)
+    }
+  }
+  return Ok(value = found)
+}
+
+/// Why the credential `name` may not be offered or delivered through request_secret for this
+/// session's current run, or "" (see `CloudAgents.RunnerCredentials.secretRequestRefusal`).
+/// Fails closed: a grant that cannot be read refuses.
+pub func secretRequestRefusal(sessionId: in String, tenantId: in String, name: in String): String {
+  val current = match currentRunGrant(sessionId, tenantId) {
+    case Ok(c) -> c
+    case Err(e) -> {
+      println("ERROR: could not read the credential grant for a secret request: " + CloudAgents.Db.dbErrorMessage(e))
+      return "the session's credential grant could not be read"
+    }
+  }
+  var mode = "default"
+  var delivered: slice[String] = []
+  var appToken = false
+  match current {
+    case Some(g) -> {
+      mode = g.mode
+      delivered = CloudAgents.RunnerCredentials.namesFromJsonArray(g.credentialNames)
+      appToken = g.repoSource == "app_token"
+    }
+    case None -> ()
+  }
+  return CloudAgents.RunnerCredentials.secretRequestRefusal(name, mode, delivered, requireAppTokens(), appToken)
+}
+
+/// Record a credential delivered through request_secret as a grant row of the current run
+/// (source `request_secret`, the one name). Err means it was not recorded, and the value
+/// must not be delivered.
+pub func recordSecretGrant(sessionId: in String, tenantId: in String, userId: in String, name: in String): Result[Unit, String] {
+  val current = match currentRunGrant(sessionId, tenantId) {
+    case Ok(c) -> c
+    case Err(e) -> return Err(error = "the session's credential grant could not be read: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  var runSeq = 0
+  var harness = ""
+  var mode = "default"
+  match current {
+    case Some(g) -> {
+      runSeq = g.runSeq
+      harness = g.harness
+      mode = g.mode
+    }
+    case None -> ()
+  }
+  val names: slice[String] = [name]
+  val none: slice[String] = []
+  val g = CloudAgents.RunnerCredentials.GrantRecord(
+    sessionId = sessionId, runSeq = runSeq, tenantId = tenantId, userId = userId, harness = harness, mode = mode,
+    credentialNames = names, repoSource = "request_secret", appRepos = none, appPermissions = "", appTokenExpiresAt = "",
+    installationId = "", appFallback = ""
+  )
+  match CloudAgents.PgStore.CredentialGrants.record(g) {
+    case Ok(_) -> return Ok(value = ())
+    case Err(e) -> return Err(error = "could not record the credential: " + CloudAgents.Db.dbErrorMessage(e))
+  }
 }

@@ -33,6 +33,7 @@ pub record StoredGrant {
   pub appTokenExpiresAt: String
   pub installationId: String
   pub grantDigest: String
+  pub appFallback: String
 }
 
 func col(r: in DbRow, name: in String): String {
@@ -83,12 +84,13 @@ pub func record(g: in CloudAgents.RunnerCredentials.GrantRecord): Result[Unit, C
     g.appPermissions,
     g.appTokenExpiresAt,
     g.installationId,
-    CloudAgents.RunnerCredentials.grantDigest(g)
+    CloudAgents.RunnerCredentials.grantDigest(g),
+    g.appFallback
   ]
   CloudAgents.PgStore.ex(
     u,
-    "INSERT INTO run_credential_grants (session_id, run_seq, tenant_id, user_id, harness, mode, credential_names, repo_source, app_repos, app_permissions, app_token_expires_at, installation_id, grant_digest) " +
-      "VALUES (@p0, @p1::integer, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12)",
+    "INSERT INTO run_credential_grants (session_id, run_seq, tenant_id, user_id, harness, mode, credential_names, repo_source, app_repos, app_permissions, app_token_expires_at, installation_id, grant_digest, app_fallback) " +
+      "VALUES (@p0, @p1::integer, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13)",
     params
   )?
   CloudAgents.PgStore.commit(u)?
@@ -105,7 +107,7 @@ pub func listForSession(sessionId: in String, tenantId: in String): Result[slice
   val params: slice[String] = [sessionId, tenantId]
   val rows = CloudAgents.PgStore.q(
     u,
-    "SELECT id::text AS id, occurred_at::text AS occurred_at, session_id, run_seq::text AS run_seq, tenant_id, user_id, harness, mode, credential_names, repo_source, app_repos, app_permissions, app_token_expires_at, installation_id, grant_digest " +
+    "SELECT id::text AS id, occurred_at::text AS occurred_at, session_id, run_seq::text AS run_seq, tenant_id, user_id, harness, mode, credential_names, repo_source, app_repos, app_permissions, app_token_expires_at, installation_id, grant_digest, app_fallback " +
       "FROM run_credential_grants WHERE session_id = @p0 AND tenant_id = @p1 ORDER BY id",
     params
   )?
@@ -128,7 +130,8 @@ pub func listForSession(sessionId: in String, tenantId: in String): Result[slice
         appPermissions = col(r, "app_permissions"),
         appTokenExpiresAt = col(r, "app_token_expires_at"),
         installationId = col(r, "installation_id"),
-        grantDigest = col(r, "grant_digest")
+        grantDigest = col(r, "grant_digest"),
+        appFallback = col(r, "app_fallback")
       )
     )
   }

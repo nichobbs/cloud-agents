@@ -450,6 +450,8 @@ pub func selfCheck(cfg: in AppConfig): Result[Unit, String] {
 pub interface GitHubPort {
   func get(path: in String, jwt: in String): Result[String, String]
   func post(path: in String, jwt: in String, body: in String): Result[String, String]
+  /// `DELETE path` authenticated by `bearer` (an installation token revoking itself).
+  func delete(path: in String, bearer: in String): Result[String, String]
 }
 
 val apiBase = "https://api.github.com"
@@ -469,6 +471,10 @@ impl GitHubPort for RealGitHubPort {
 
   func post(path: in String, jwt: in String, body: in String): Result[String, String] {
     return CloudAgents.GitHubApi.httpPostJsonWithBearerTimeout(apiBase + path, body, jwt, appUserAgent, appTimeoutMillis)
+  }
+
+  func delete(path: in String, bearer: in String): Result[String, String] {
+    return CloudAgents.GitHubApi.httpJsonWithBearer("DELETE", apiBase + path, "", bearer, appUserAgent, appTimeoutMillis)
   }
 }
 
@@ -505,10 +511,27 @@ func statusMessage(what: in String, status: in Int): String {
   return what + ": unexpected GitHub status " + toString(status)
 }
 
+/// Revoke an installation token (`DELETE /installation/token`, authenticated by the token
+/// itself). Best effort: the caller logs a failure; the token also dies at its expiry.
+pub func revokeToken(port: in GitHubPort, token: in String): Result[Unit, String] {
+  if token.length.toInt() == 0 {
+    return Err(error = "no token to revoke")
+  }
+  match port.delete("/installation/token", token) {
+    case Ok(_) -> return Ok(value = ())
+    case Err(e) -> return Err(error = statusMessage("revoking the installation token", CloudAgents.GitHubApi.httpStatusOf(e)))
+  }
+}
+
 /// Mint a token for the repositories of `plan` (which must be coverable) at `nowSeconds`:
-/// find the owner's installation, then ask for a token restricted to exactly those
-/// repositories and the minimum permissions. Anything GitHub returns is checked: the
-/// token must be present, have an expiry, and be a *selected-repositories* token.
+/// find the installation of EVERY repository (a repository the App is not installed on, or
+/// that belongs to another installation, is `not_covered`, decided before any token exists),
+/// then ask for a token restricted to exactly those repositories and the minimum permissions.
+/// A 422 on the mint is a failure, never coverage: GitHub also answers 422 for permissions
+/// the App does not hold, and a misconfigured App must not silently degrade every run to the
+/// user's own token. Anything GitHub returns is checked: the token must be present, be a
+/// *selected-repositories* token and carry an expiry that is in the future and within the
+/// hour GitHub grants.
 pub func mintForRepos(
   port: in GitHubPort, cfg: in AppConfig, plan: in CloudAgents.RunnerCredentials.RepoPlan, nowSeconds: in Long
 ): MintOutcome {
@@ -519,20 +542,33 @@ pub func mintForRepos(
     case Ok(j) -> j
     case Err(e) -> return failed("failed", e)
   }
-  val lookupPath = "/repos/" + plan.owner + "/" + plan.names[0] + "/installation"
-  val installation = match port.get(lookupPath, jwt) {
-    case Ok(body) -> body
-    case Err(e) -> {
-      val status = CloudAgents.GitHubApi.httpStatusOf(e)
-      if status == 404 {
-        return failed("no_installation", "the GitHub App is not installed on " + plan.owner + "/" + plan.names[0])
+  var installationId = ""
+  var index = 0
+  while index < plan.names.length.toInt() {
+    val repoName = plan.names[index]
+    val body = match port.get("/repos/" + plan.owner + "/" + repoName + "/installation", jwt) {
+      case Ok(b) -> b
+      case Err(e) -> {
+        val status = CloudAgents.GitHubApi.httpStatusOf(e)
+        if status == 404 {
+          if index == 0 {
+            return failed("no_installation", "the GitHub App is not installed on " + plan.owner + "/" + repoName)
+          }
+          return failed("not_covered", "the GitHub App is not installed on " + plan.owner + "/" + repoName)
+        }
+        return failed("failed", statusMessage("looking up the App installation", status))
       }
-      return failed("failed", statusMessage("looking up the App installation", status))
     }
-  }
-  val installationId = CloudAgents.Auth.parseJsonNumber(installation, "id")
-  if installationId.length.toInt() == 0 {
-    return failed("failed", "looking up the App installation: the response carried no installation id")
+    val id = CloudAgents.Auth.parseJsonNumber(body, "id")
+    if id.length.toInt() == 0 {
+      return failed("failed", "looking up the App installation: the response carried no installation id")
+    }
+    if installationId.length.toInt() == 0 {
+      installationId = id
+    } else if installationId != id {
+      return failed("not_covered", "the session's repositories belong to more than one GitHub App installation")
+    }
+    index = index + 1
   }
   val mintPath = "/app/installations/" + installationId + "/access_tokens"
   val reply = match port.post(mintPath, jwt, CloudAgents.RunnerCredentials.mintRequestJson(plan.names)) {
@@ -540,7 +576,10 @@ pub func mintForRepos(
     case Err(e) -> {
       val status = CloudAgents.GitHubApi.httpStatusOf(e)
       if status == 422 {
-        return failed("not_covered", "the GitHub App installation does not cover every repository of this session")
+        return failed(
+          "failed",
+          "minting the installation token: GitHub refused the request (422); the App may not hold the permissions requested (contents, pull requests, checks, metadata) or a repository is no longer accessible to it"
+        )
       }
       if status == 404 {
         return failed("no_installation", "the GitHub App installation no longer exists")
@@ -556,7 +595,13 @@ pub func mintForRepos(
   // A token that is not restricted to selected repositories would reach every repository
   // of the installation: never deliver it.
   if CloudAgents.Auth.parseJsonString(reply, "repository_selection") != "selected" {
+    val _ = revokeToken(port, token)
     return failed("failed", "minting the installation token: GitHub did not restrict it to the requested repositories")
+  }
+  if not CloudAgents.RunnerCredentials.tokenExpiryAcceptable(expiresAt, nowSeconds) {
+    // The token exists at GitHub: revoke it rather than leave it live and unused.
+    val _ = revokeToken(port, token)
+    return failed("failed", "minting the installation token: the response carried an expiry that is not within the hour GitHub grants")
   }
   return Minted(token = token, expiresAt = expiresAt, installationId = installationId)
 }

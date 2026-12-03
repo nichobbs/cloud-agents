@@ -304,11 +304,17 @@ pub async func createRunnerContainer(
     case AppToken(token, _, _, _, _) -> {
       appTokenInUse = true
       envs = CloudAgents.RunnerEnv.withRepoToken(envs, token)
+      // Held in this process's memory only, so the run's own end path can revoke it at GitHub.
+      CloudAgents.RunnerBroker.stashRunToken(sessionId, token)
     }
-    case VaultFallback(reason) -> {
+    case VaultFallback(kind, reason) -> {
       vaultRepoCredential = true
-      if reason != "the GitHub App is not configured" {
-        println("NOTE: session " + sessionId + " uses the vault GitHub token: " + reason)
+      // A configured App that did not give this run a token is worth a loud line: the run
+      // is about to use the user's own, broader token.
+      if kind != "not_configured" {
+        println(
+          "WARNING: GitHub App configured but session " + sessionId + " falls back to the vault GitHub token (" + kind + "): " + reason
+        )
       }
     }
     case NoRepoCredential -> ()
@@ -513,9 +519,12 @@ pub async func createRunnerContainer(
   }
   // Record what this run receives BEFORE the container exists: a run whose grant cannot
   // be recorded is not started, so no credential is delivered without a record.
+  // An unreadable run number refuses the run (fail closed); a session not marked RUNNING
+  // (e.g. an observer pass) is recorded as run -1 rather than as a number it is not.
   val grantRunSeq = match CloudAgents.PgStore.Sessions.currentRunSeq(sessionId, routeScope) {
     case Ok(Some(n)) -> n
-    case _ -> 0
+    case Ok(None) -> -1
+    case Err(e) -> return Err(error = "could not determine the run's number, so its credential grant was not recorded and the run was not started: " + CloudAgents.Db.dbErrorMessage(e))
   }
   match CloudAgents.RunnerBroker.recordRunGrant(
     sessionId, grantRunSeq, routeScope.tenantId, userId, harness, credMode, deliveredNames, repoCredential
@@ -1599,6 +1608,8 @@ async func runSessionMessageAsync(
     case Err(msg) -> {
       cell.isSuccess = false
       cell.error = msg
+      // A token minted for a container that was never created.
+      val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
       return ()
     }
   }
@@ -1612,6 +1623,7 @@ async func runSessionMessageAsync(
     cell.isSuccess = false
     cell.error = "could not record the container for session " + sessionId + "; it was removed, so the run did not start"
     await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+    val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
     return ()
   }
 
@@ -1625,6 +1637,7 @@ async func runSessionMessageAsync(
     cell.isSuccess = false
     cell.error = refusedBeforeStart
     await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+    val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
     return ()
   }
 
@@ -1636,6 +1649,7 @@ async func runSessionMessageAsync(
       cell.error = msg
       // Best-effort cleanup: remove the container even if start failed.
       await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+      val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
       return ()
     }
   }
@@ -1648,6 +1662,7 @@ async func runSessionMessageAsync(
     case Ok(_) -> ()
     case Err(msg) -> {
       await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+      val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
       cell.isSuccess = false
       cell.error = msg
       return ()
@@ -1673,6 +1688,7 @@ async func runSessionMessageAsync(
   // (workspace and home volumes) persists independently of the container.
   // Doesn't depend on the log-fetch outcome above, so it's safe to run after.
   await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+  val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
 }
 
 /// Run a session message to completion with NO live SSE observer — for

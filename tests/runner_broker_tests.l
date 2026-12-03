@@ -10,13 +10,14 @@ import extern System.Environment as Env
 
 val secretToken = "ghs_BROKERSECRET0123456789"
 
-val goodReply = "{\"token\":\"ghs_BROKERSECRET0123456789\",\"expires_at\":\"2026-12-03T10:00:00Z\",\"repository_selection\":\"selected\"}"
+val goodReply = "{\"token\":\"ghs_BROKERSECRET0123456789\",\"expires_at\":\"2023-11-14T23:13:20Z\",\"repository_selection\":\"selected\"}"
 
 val testKey: String = generateKeyPem()
 
 record FakeGitHub {
   lookupStatus: Int
   mintStatus: Int
+  revokeStatus: Int
 }
 
 func errorText(method: in String, status: in Int): String {
@@ -40,6 +41,16 @@ impl GitHubPort for FakeGitHub {
     }
     return Ok(value = goodReply)
   }
+
+  func delete(path: in String, bearer: in String): Result[String, String] {
+    if path != "/installation/token" or bearer != secretToken {
+      return Err(error = errorText("DELETE", 401))
+    }
+    if revokeStatus != 204 {
+      return Err(error = errorText("DELETE", revokeStatus))
+    }
+    return Ok(value = "")
+  }
 }
 
 func app(): Option[AppConfig] {
@@ -47,13 +58,13 @@ func app(): Option[AppConfig] {
 }
 
 func resolve(lookup: in Int, mint: in Int, requireApp: in Bool, needsRepo: in Bool, repoUrl: in String, extra: in String): RepoCredential {
-  return resolveRepoCredential(FakeGitHub(lookupStatus = lookup, mintStatus = mint), app(), requireApp, needsRepo, repoUrl, extra, 1700000000.toLong())
+  return resolveRepoCredential(FakeGitHub(lookupStatus = lookup, mintStatus = mint, revokeStatus = 204), app(), requireApp, needsRepo, repoUrl, extra, 1700000000.toLong())
 }
 
 func label(c: in RepoCredential): String {
   return match c {
     case AppToken(_, _, _, _, _) -> "app_token"
-    case VaultFallback(_) -> "vault"
+    case VaultFallback(_, _) -> "vault"
     case NoRepoCredential -> "none"
     case RepoRefused(_) -> "refused"
   }
@@ -62,7 +73,7 @@ func label(c: in RepoCredential): String {
 func textOf(c: in RepoCredential): String {
   return match c {
     case AppToken(_, _, _, _, _) -> ""
-    case VaultFallback(r) -> r
+    case VaultFallback(_, r) -> r
     case NoRepoCredential -> ""
     case RepoRefused(m) -> m
   }
@@ -72,7 +83,7 @@ test "a run that needs a repository credential gets an App token restricted to i
   match resolve(200, 200, false, true, "https://github.com/acme/web", "https://github.com/acme/api|main") {
     case AppToken(token, expiresAt, installationId, permissions, repos) -> {
       assertEqual(token, secretToken, "the token")
-      assertEqual(expiresAt, "2026-12-03T10:00:00Z", "its expiry")
+      assertEqual(expiresAt, "2023-11-14T23:13:20Z", "its expiry")
       assertEqual(installationId, "4242", "the installation")
       assertEqual(permissions, permissionsJson(), "the minimum permissions")
       assertEqual(repos[0], "acme/web", "first repository")
@@ -90,22 +101,24 @@ test "an observer or a profile with no repository grant gets no repository crede
 
 test "without an App the vault token is used as today, unless App tokens are required" {
   val none: Option[AppConfig] = None
-  val loose = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200), none, false, true, "https://github.com/acme/web", "", 1700000000.toLong())
+  val loose = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), none, false, true, "https://github.com/acme/web", "", 1700000000.toLong())
   assertEqual(label(loose), "vault", "falls back")
-  val strict = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200), none, true, true, "https://github.com/acme/web", "", 1700000000.toLong())
+  val strict = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), none, true, true, "https://github.com/acme/web", "", 1700000000.toLong())
   assertEqual(label(strict), "refused", "refused")
   assertTrue(textOf(strict).contains("CLOUD_AGENTS_REQUIRE_APP_TOKENS=1"), "says why: " + textOf(strict))
 }
 
 test "no installation and uncovered repositories fall back, and are refused when App tokens are required" {
   assertEqual(label(resolve(404, 200, false, true, "https://github.com/acme/web", "")), "vault", "no installation")
-  assertEqual(label(resolve(200, 422, false, true, "https://github.com/acme/web", "")), "vault", "not covered")
+  assertEqual(label(resolve(200, 200, false, true, "https://github.com/acme/web", "https://gitlab.com/x/y|main")), "vault", "not covered")
   assertEqual(label(resolve(404, 200, true, true, "https://github.com/acme/web", "")), "refused", "no installation, required")
-  assertEqual(label(resolve(200, 422, true, true, "https://github.com/acme/web", "")), "refused", "not covered, required")
+  assertEqual(label(resolve(200, 200, true, true, "https://github.com/acme/web", "https://gitlab.com/x/y|main")), "refused", "not covered, required")
+  // A 422 from the mint is a refusal, never a fallback: it can mean the App lacks a permission.
+  assertEqual(label(resolve(200, 422, false, true, "https://github.com/acme/web", "")), "refused", "422 refuses even without REQUIRE")
 }
 
 test "any other failure refuses the run: a GitHub error never silently widens it to the user's token" {
-  for status in [401, 403, 429, 500, 503, 0] {
+  for status in [401, 403, 422, 429, 500, 503, 0] {
     val onLookup = resolve(status, 200, false, true, "https://github.com/acme/web", "")
     assertEqual(label(onLookup), "refused", "lookup " + toString(status))
     val onMint = resolve(200, status, false, true, "https://github.com/acme/web", "")
@@ -125,7 +138,7 @@ test "a session one installation cannot cover falls back, or is refused when req
 
 test "the source names the grant record uses" {
   assertEqual(sourceName(NoRepoCredential), "none", "none")
-  assertEqual(sourceName(VaultFallback(reason = "x")), "vault", "vault")
+  assertEqual(sourceName(VaultFallback(kind = "not_configured", reason = "x")), "vault", "vault")
   assertEqual(sourceName(RepoRefused(message = "x")), "none", "a refused run records nothing delivered")
   val names: slice[String] = ["a/b"]
   assertEqual(sourceName(AppToken(token = "t", expiresAt = "e", installationId = "1", permissions = "{}", repos = names)), "app_token", "app token")
@@ -182,5 +195,50 @@ test "the startup banners state the credential mode and the App state" {
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_APP_ID", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "")
+}
+
+func kindOf(c: in RepoCredential): String {
+  return match c {
+    case VaultFallback(k, _) -> k
+    case _ -> "-"
+  }
+}
+
+test "a fallback records why: not configured, not installed, or repositories not covered" {
+  val none: Option[AppConfig] = None
+  val unconfigured = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), none, false, true, "https://github.com/acme/web", "", 1700000000.toLong())
+  assertEqual(kindOf(unconfigured), "not_configured", "no App")
+  assertEqual(kindOf(resolve(404, 200, false, true, "https://github.com/acme/web", "")), "no_installation", "not installed")
+  assertEqual(kindOf(resolve(200, 200, false, true, "https://github.com/acme/web", "https://github.com/else/api|main")), "repos_not_covered", "two owners")
+}
+
+test "a run's stashed token is revoked once at its end, and only its own" {
+  stashRunToken("s-revoke-1", secretToken)
+  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), "s-revoke-1"), "revoked", "revoked")
+  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), "s-revoke-1"), "none", "taken out: never revoked twice")
+  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), "s-never-stashed"), "none", "another session's end revokes nothing")
+  stashRunToken("s-revoke-2", secretToken)
+  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 500), "s-revoke-2"), "failed", "a failed revoke is reported, not thrown")
+  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), "s-revoke-2"), "none", "and the token is dropped from memory either way")
+}
+
+test "the startup warns when a switch is set to something other than 1" {
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_APP_ID", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY_B64", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "true")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION", "")
+  val typo = joined(startupBanners())
+  assertTrue(typo.contains("CLOUD_AGENTS_REQUIRE_APP_TOKENS is set but not to exactly 1"), "the typo is called out: " + typo)
+  assertTrue(typo.contains("fall back to the user's own GitHub token"), "and what it means")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "1")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION", "yes")
+  val legacyTypo = joined(startupBanners())
+  assertFalse(legacyTypo.contains("CLOUD_AGENTS_REQUIRE_APP_TOKENS is set but"), "1 is fine")
+  assertTrue(legacyTypo.contains("CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION is set but not to exactly 1"), "the legacy typo: " + legacyTypo)
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "0")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION", "")
+  assertFalse(joined(startupBanners()).contains("is set but not"), "an explicit 0 is not a typo")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "")
 }

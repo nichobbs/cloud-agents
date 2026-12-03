@@ -8,23 +8,38 @@ import CloudAgents.RunnerCredentials
 
 val secretToken = "ghs_SECRETTOKENVALUE0123456789"
 
-val goodReply = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"2026-12-03T10:00:00Z\",\"permissions\":{\"contents\":\"write\"},\"repository_selection\":\"selected\",\"repositories\":[{\"id\":1,\"name\":\"web\"}]}"
+// 2023-11-14T22:13:20Z is 1700000000: the clock every mint in this file runs at. A token
+// expires an hour later.
+val goodReply = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"2023-11-14T23:13:20Z\",\"permissions\":{\"contents\":\"write\"},\"repository_selection\":\"selected\",\"repositories\":[{\"id\":1,\"name\":\"web\"}]}"
 
 val installationBody = "{\"id\":4242,\"account\":{\"login\":\"acme\",\"id\":7},\"app_id\":99}"
 
+protected type RevokeSpy {
+  var count: Int = 0
+  entry hit(): Unit {
+    count = count + 1
+  }
+  entry total(): Int {
+    return count
+  }
+}
+
+val spy = RevokeSpy()
+
 /// A fake GitHub. It checks the App JWT on every call (a bad signature is a 401, like
-/// the real thing), that the installation lookup asks for the right path, and that the
-/// mint request body is exactly the restricted one; otherwise it answers with the
-/// scripted status.
+/// the real thing), that each repository's installation is looked up on its own path, and
+/// that the mint request body is exactly the restricted one; otherwise it answers with the
+/// scripted status. A revoke must be `DELETE /installation/token` authenticated by the token.
 record FakeGitHub {
   key: String
   lookupStatus: Int
-  lookupBody: String
+  secondLookupStatus: Int
+  secondInstallationBody: String
   mintStatus: Int
   mintBody: String
-  wantLookupPath: String
   wantMintPath: String
   wantMintBody: String
+  revokeStatus: Int
 }
 
 func errorText(method: in String, status: in Int): String {
@@ -39,13 +54,19 @@ impl GitHubPort for FakeGitHub {
     if not verifyJwt(jwt, key) {
       return Err(error = errorText("GET", 401))
     }
-    if path != wantLookupPath {
-      return Err(error = errorText("GET", 404))
+    if path == "/repos/acme/web/installation" {
+      if lookupStatus != 200 {
+        return Err(error = errorText("GET", lookupStatus))
+      }
+      return Ok(value = installationBody)
     }
-    if lookupStatus != 200 {
-      return Err(error = errorText("GET", lookupStatus))
+    if path == "/repos/acme/api/installation" {
+      if secondLookupStatus != 200 {
+        return Err(error = errorText("GET", secondLookupStatus))
+      }
+      return Ok(value = secondInstallationBody)
     }
-    return Ok(value = lookupBody)
+    return Err(error = errorText("GET", 404))
   }
 
   func post(path: in String, jwt: in String, body: in String): Result[String, String] {
@@ -63,17 +84,32 @@ impl GitHubPort for FakeGitHub {
     }
     return Ok(value = mintBody)
   }
+
+  func delete(path: in String, bearer: in String): Result[String, String] {
+    spy.hit()
+    if path != "/installation/token" or bearer != secretToken {
+      return Err(error = errorText("DELETE", 401))
+    }
+    if revokeStatus != 204 {
+      return Err(error = errorText("DELETE", revokeStatus))
+    }
+    return Ok(value = "")
+  }
 }
 
 val testKey: String = generateKeyPem()
 
-func fake(lookupStatus: in Int, mintStatus: in Int, mintBody: in String): FakeGitHub {
+func fakeWith(lookupStatus: in Int, secondLookupStatus: in Int, secondInstallation: in String, mintStatus: in Int, mintBody: in String): FakeGitHub {
   val names: slice[String] = ["web", "api"]
   return FakeGitHub(
-    key = testKey, lookupStatus = lookupStatus, lookupBody = installationBody, mintStatus = mintStatus, mintBody = mintBody,
-    wantLookupPath = "/repos/acme/web/installation", wantMintPath = "/app/installations/4242/access_tokens",
-    wantMintBody = mintRequestJson(names)
+    key = testKey, lookupStatus = lookupStatus, secondLookupStatus = secondLookupStatus, secondInstallationBody = secondInstallation,
+    mintStatus = mintStatus, mintBody = mintBody, wantMintPath = "/app/installations/4242/access_tokens",
+    wantMintBody = mintRequestJson(names), revokeStatus = 204
   )
+}
+
+func fake(lookupStatus: in Int, mintStatus: in Int, mintBody: in String): FakeGitHub {
+  return fakeWith(lookupStatus, 200, installationBody, mintStatus, mintBody)
 }
 
 func plan(): RepoPlan {
@@ -196,7 +232,7 @@ test "a token is minted for exactly the session's repositories and permissions" 
   match o {
     case Minted(token, expiresAt, installationId) -> {
       assertEqual(token, secretToken, "the token")
-      assertEqual(expiresAt, "2026-12-03T10:00:00Z", "the expiry is recorded")
+      assertEqual(expiresAt, "2023-11-14T23:13:20Z", "the expiry is recorded")
       assertEqual(installationId, "4242", "the installation")
     }
     case MintFailed(k, m) -> assertTrue(false, "should mint: " + k + " " + m)
@@ -206,9 +242,9 @@ test "a token is minted for exactly the session's repositories and permissions" 
 test "the request body is the restricted one: a fake that wants another body refuses" {
   // The fake answers 400 unless the body is exactly mintRequestJson(["web","api"]).
   val wrong = FakeGitHub(
-    key = testKey, lookupStatus = 200, lookupBody = installationBody, mintStatus = 200, mintBody = goodReply,
-    wantLookupPath = "/repos/acme/web/installation", wantMintPath = "/app/installations/4242/access_tokens",
-    wantMintBody = "{\"permissions\":{\"contents\":\"write\"}}"
+    key = testKey, lookupStatus = 200, secondLookupStatus = 200, secondInstallationBody = installationBody, mintStatus = 200,
+    mintBody = goodReply, wantMintPath = "/app/installations/4242/access_tokens",
+    wantMintBody = "{\"permissions\":{\"contents\":\"write\"}}", revokeStatus = 204
   )
   assertEqual(kindOf(mintForRepos(wrong, cfg(), plan(), 1700000000.toLong())), "failed", "an unrestricted body is not what was sent")
 }
@@ -219,9 +255,23 @@ test "no installation (404 on the lookup) is reported as such, so the caller may
   assertTrue(messageOf(o).contains("acme/web"), "names the repository: " + messageOf(o))
 }
 
-test "repositories the installation does not cover (422) are reported as not covered" {
-  assertEqual(kindOf(mintForRepos(fake(200, 422, goodReply), cfg(), plan(), 1700000000.toLong())), "not_covered", "422")
-  assertEqual(kindOf(mintForRepos(fake(200, 404, goodReply), cfg(), plan(), 1700000000.toLong())), "no_installation", "the installation vanished between the calls")
+test "a repository the App is not installed on is not covered, decided from the lookups before any token exists" {
+  val second = mintForRepos(fakeWith(200, 404, installationBody, 200, goodReply), cfg(), plan(), 1700000000.toLong())
+  assertEqual(kindOf(second), "not_covered", "the second repository is not covered")
+  assertTrue(messageOf(second).contains("acme/api"), "names it: " + messageOf(second))
+  val other = fakeWith(200, 200, "{\"id\":9999}", 200, goodReply)
+  assertEqual(kindOf(mintForRepos(other, cfg(), plan(), 1700000000.toLong())), "not_covered", "two installations cannot share one token")
+  assertEqual(kindOf(mintForRepos(fakeWith(200, 200, installationBody, 404, goodReply), cfg(), plan(), 1700000000.toLong())), "no_installation", "the installation vanished between the calls")
+}
+
+test "a 422 on the mint never falls back: it is a failure, whatever GitHub says in the body" {
+  // GitHub answers 422 both for repositories the installation cannot reach and for permissions
+  // the App does not hold. The body is not available to us (the platform's exception carries a
+  // message only), so coverage is decided by the per-repository lookups and a 422 after they
+  // succeed is a refusal: a misconfigured App must not degrade every run to the user's token.
+  val o = mintForRepos(fake(200, 422, goodReply), cfg(), plan(), 1700000000.toLong())
+  assertEqual(kindOf(o), "failed", "422 is a failure")
+  assertTrue(messageOf(o).contains("permissions"), "says to look at the App's permissions: " + messageOf(o))
 }
 
 test "every other failure is a failure the caller must not fall back on" {
@@ -251,15 +301,67 @@ test "GitHub rejecting the App's JWT is a 401 failure (a wrong key)" {
 }
 
 test "a response that is not a restricted token with an expiry is never delivered" {
-  val unrestricted = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"2026-12-03T10:00:00Z\",\"repository_selection\":\"all\"}"
-  val noSelection = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"2026-12-03T10:00:00Z\"}"
+  val unrestricted = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"2023-11-14T23:13:20Z\",\"repository_selection\":\"all\"}"
+  val noSelection = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"2023-11-14T23:13:20Z\"}"
   val noExpiry = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"repository_selection\":\"selected\"}"
-  val noToken = "{\"expires_at\":\"2026-12-03T10:00:00Z\",\"repository_selection\":\"selected\"}"
+  val noToken = "{\"expires_at\":\"2023-11-14T23:13:20Z\",\"repository_selection\":\"selected\"}"
   for body in [unrestricted, noSelection, noExpiry, noToken, "", "not json"] {
     val o = mintForRepos(fake(200, 200, body), cfg(), plan(), 1700000000.toLong())
     assertEqual(kindOf(o), "failed", "refused: " + body)
     assertFalse(messageOf(o).contains(secretToken), "the refusal never repeats the token")
   }
+}
+
+test "an expiry that is missing, past, unparseable or beyond the hour makes the mint fail, and the token is revoked" {
+  val past = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"2023-11-14T21:00:00Z\",\"repository_selection\":\"selected\"}"
+  val far = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"2030-01-01T00:00:00Z\",\"repository_selection\":\"selected\"}"
+  val junk = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"tomorrow\",\"repository_selection\":\"selected\"}"
+  for body in [past, far, junk] {
+    val before = spy.total()
+    val o = mintForRepos(fake(200, 200, body), cfg(), plan(), 1700000000.toLong())
+    assertEqual(kindOf(o), "failed", "refused: " + body)
+    assertFalse(messageOf(o).contains(secretToken), "never repeats the token")
+    assertEqual(toString(spy.total() - before), "1", "the unusable token was revoked at GitHub: " + body)
+  }
+  val unrestricted = "{\"token\":\"ghs_SECRETTOKENVALUE0123456789\",\"expires_at\":\"2023-11-14T23:13:20Z\",\"repository_selection\":\"all\"}"
+  val before = spy.total()
+  assertEqual(kindOf(mintForRepos(fake(200, 200, unrestricted), cfg(), plan(), 1700000000.toLong())), "failed", "an unrestricted token")
+  assertEqual(toString(spy.total() - before), "1", "and it is revoked too")
+}
+
+test "a token is revoked with DELETE /installation/token authenticated by the token itself" {
+  val before = spy.total()
+  match revokeToken(fake(200, 200, goodReply), secretToken) {
+    case Ok(_) -> assertTrue(true, "revoked")
+    case Err(e) -> assertTrue(false, "revoke failed: " + e)
+  }
+  assertEqual(toString(spy.total() - before), "1", "one call")
+  match revokeToken(fake(200, 200, goodReply), "ghs_SOMEONE_ELSES") {
+    case Ok(_) -> assertTrue(false, "the fake only accepts the token's own bearer")
+    case Err(e) -> assertFalse(e.contains("ghs_SOMEONE_ELSES"), "the error never carries a token: " + e)
+  }
+  match revokeToken(fake(200, 200, goodReply), "") {
+    case Ok(_) -> assertTrue(false, "nothing to revoke")
+    case Err(_) -> assertTrue(true, "refused before any call")
+  }
+  val failing = FakeGitHub(
+    key = testKey, lookupStatus = 200, secondLookupStatus = 200, secondInstallationBody = installationBody, mintStatus = 200,
+    mintBody = goodReply, wantMintPath = "/x", wantMintBody = "", revokeStatus = 500
+  )
+  match revokeToken(failing, secretToken) {
+    case Ok(_) -> assertTrue(false, "a 500 is a failure")
+    case Err(e) -> assertTrue(e.contains("500"), "says the status: " + e)
+  }
+}
+
+test "mintForRepos refuses a plan with no repositories, without any call" {
+  val empty: slice[String] = []
+  val noRepos = RepoPlan(coverable = true, owner = "acme", names = empty, refs = empty, reason = "")
+  val before = spy.total()
+  assertEqual(kindOf(mintForRepos(fake(200, 200, goodReply), cfg(), noRepos, 1700000000.toLong())), "not_covered", "an empty plan is not coverable")
+  assertEqual(toString(spy.total() - before), "0", "and nothing is revoked or called")
+  val notCoverable = planRepos("https://gitlab.com/a/b", "")
+  assertEqual(kindOf(mintForRepos(fake(200, 200, goodReply), cfg(), notCoverable, 1700000000.toLong())), "not_covered", "nor a plan marked not coverable")
 }
 
 test "a session that cannot be covered never reaches GitHub" {

@@ -84,13 +84,20 @@ Per run, in `createRunnerContainer` after the kill-switch gate:
 2. Sign an **App JWT** (RS256: `iss` = App id, `iat` = now minus 60 s of clock skew, `exp`
    = now plus 9 minutes, below GitHub's 10-minute ceiling; one `System.Security.Cryptography.RSA`
    call, the same extern style as `Testamur.Attestation.RealSigner`).
-3. **Find the installation** for the repositories' owner:
-   `GET /repos/{owner}/{repo}/installation` (App JWT). 404 means the App is not installed
-   on that repository: *no installation*.
+3. **Find the installation of every repository**: `GET /repos/{owner}/{repo}/installation`
+   (App JWT) for each one. 404 means the App is not installed on that repository (*no
+   installation* for the first, *not covered* for a later one); different installation ids
+   mean the repositories cannot share a token (*not covered*). Coverage is decided here,
+   before any token exists.
 4. **Mint the token**: `POST /app/installations/{id}/access_tokens` with
    `{"repositories": [<names>], "permissions": {...}}`. GitHub restricts the token to those
-   repositories (a repository the installation does not cover is a 422) and to those
-   permissions, and fixes the lifetime at one hour; `expires_at` is recorded.
+   repositories and permissions and fixes the lifetime at one hour. The response is checked:
+   a token, `repository_selection: selected`, and an `expires_at` that parses, is in the
+   future and at most 65 minutes ahead; anything else is a failed mint, and a token that came
+   back unusable is revoked at once. A **422 is a failure, never coverage**: GitHub also answers
+   422 for permissions the App does not hold, and a misconfigured App must not degrade every
+   run to the user's own token. (The 422 body is not available to us: the platform's
+   exception carries a message only. That is why coverage is decided by the lookups.)
 5. Inject it as `GITHUB_TOKEN`, **instead of** the user's token (the entrypoints and the
    git credential helper already read `GITHUB_TOKEN`, so no runner change is needed).
 
@@ -153,13 +160,45 @@ reach the container, by **mode**:
 
 | State | Behaviour |
 |---|---|
-| App not configured | the vault `GITHUB_TOKEN`, exactly as today (subject to the mode) |
-| Configured; **no installation** for the owner (404) or the installation **does not cover** a repository (422) | the vault `GITHUB_TOKEN`, as today, with a warning in the log |
-| Configured; **any other failure** (JWT rejected, 403 suspended or rate limited, 5xx, transport error, an unreadable key) | **the run is refused** with a clear error. A transient GitHub failure must never silently widen a run to the user's broad token |
-| `CLOUD_AGENTS_REQUIRE_APP_TOKENS=1` | **no fallback at all**: not configured, not installed, not covered or any failure refuses the run; the user's own GitHub token never reaches a runner |
+| App not configured | the vault `GITHUB_TOKEN`, exactly as today (subject to the mode); grant row `app_fallback = not_configured` |
+| Configured; the App is **not installed** on the first repository (404) | the vault `GITHUB_TOKEN`, with a `WARNING` log line; `app_fallback = no_installation` |
+| Configured; a later repository is **not covered** (404, or another installation), or the session spans owners or non-GitHub hosts | the vault `GITHUB_TOKEN`, with a `WARNING`; `app_fallback = repos_not_covered` |
+| Configured; **any other failure**, including a **422 on the mint** (JWT rejected, 403 suspended or rate limited, 5xx, transport error, an unreadable key, missing permissions, an unusable response) | **the run is refused** with a clear error. A transient GitHub failure or a misconfigured App must never silently widen a run to the user's broad token |
+| `CLOUD_AGENTS_REQUIRE_APP_TOKENS=1` | **no fallback at all**: not configured, not installed, not covered or any failure refuses the run; the user's own GitHub token never reaches a runner, **by any route**: the vault set withholds every GitHub-token name, and `request_secret` refuses them (below) |
 
-`CLOUD_AGENTS_REQUIRE_APP_TOKENS` is parsed strictly (exactly `1`). A profile that does
-not grant a repository credential, and an observer, need no token and are not refused.
+`CLOUD_AGENTS_REQUIRE_APP_TOKENS` and `CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION` are parsed
+strictly (exactly `1`). A value that is set but is not `0` or `1` (`true`, `yes`) leaves the
+switch OFF and the startup log says so in a `WARNING`: a typo on the requirement fails open,
+so it is called out. A profile that does not grant a repository credential, and an observer,
+need no token and are not refused.
+
+**GitHub-token names.** `isGitHubCredentialName` is case-insensitive (`-` and `.` read as
+`_`) and matches an explicit list (`GITHUB_TOKEN`, `GH_TOKEN`, `GITHUB_PERSONAL_ACCESS_TOKEN`,
+`GITHUB_PAT`, `GH_PAT`, `GH_ENTERPRISE_TOKEN`, `GITHUB_ENTERPRISE_TOKEN`,
+`COPILOT_GITHUB_TOKEN`, `GITHUB_ACCESS_TOKEN`) and a pattern: a name that mentions GitHub
+(`GITHUB` anywhere, a `GH_` prefix, a `_GH` suffix) together with TOKEN, PAT, KEY, SECRET,
+CREDENTIAL, PASSWORD or AUTH. **A secret that holds a GitHub token under a name that says
+nothing about GitHub cannot be recognised**: only a `selected` profile keeps such a secret out
+of a run.
+
+**`request_secret` is the other route to a credential, and it obeys the same rules.** The agent
+can ask a human to release one named vault credential during a run
+(`/api/sessions/{id}/callbacks/secret`). It still needs a human's approval each time, and:
+
+- **a GitHub token, under any name above, is refused while `CLOUD_AGENTS_REQUIRE_APP_TOKENS=1`
+  or an App token is in use for the run**, at request time and again at delivery (the policy
+  may have changed in between); the refusal is a failed `secret_delivery` event;
+- **under a `selected` profile only that profile's grants may be asked for**: the user chose a
+  narrow list on purpose, so an approval click cannot widen it. This is judged from the run's
+  grant row (the names it was handed), so a credential added to the vault after the run
+  started is not grantable that run;
+- **a run with no profile, an `all` profile or legacy injection may ask for any non-GitHub
+  credential** (with the approval): this is how a default run is granted more than its model
+  credentials, and the human is the control;
+- **a delivered credential is recorded first**: a `run_credential_grants` row (source
+  `request_secret`, the one name, the run's number, mode and harness) is written before the
+  value is read; if it cannot be written the value is not returned (the one-time slot is
+  consumed and the agent must ask again).
 
 ### D5. The grant record (fail closed)
 
@@ -172,7 +211,9 @@ or remove a row, like `freeze_history` and `security_events`). One row per run:
 credential environment variable delivered, including `GITHUB_TOKEN` whichever way it was
 sourced and the per-run `CLOUD_AGENTS_CALLBACK_TOKEN`; `repo_source` says where
 `GITHUB_TOKEN` came from),
-`repo_credential_source` (`app_token`/`vault`/`none`), `app_repos` (`owner/repo` list),
+`repo_credential_source` (`app_token`/`vault`/`none`, or `request_secret` for the row recording
+a credential released through `request_secret`), `app_fallback` (why a configured App did not
+give the run its token: `not_configured`, `no_installation`, `repos_not_covered`, else empty), `app_repos` (`owner/repo` list),
 `app_permissions` (the requested set), `app_token_expires_at`, `installation_id`, and
 `grant_digest`: the SHA-256 of a canonical JSON form of the fields above (without `id` and
 `occurred_at`), so a later governed-run attestation can bind to it without trusting the
@@ -184,6 +225,9 @@ is delivered without a record. (An App token minted for a run that is then refus
 expires; nothing was delivered.) The same facts go to the security events trail as
 `runner_credentials` (names, source, repos and expiry; never a value).
 
+`run_seq` is the session's run number at that moment; a session not marked RUNNING (an observer
+pass) records `-1`, and a run number that cannot be read refuses the run.
+
 A grant row means the credentials were *resolved and recorded for a run attempt*; if a later
 step (the network policy, the container create) then fails, the row stays: the table records
 what was about to be delivered, never less.
@@ -191,7 +235,8 @@ what was about to be delivered, never less.
 Read access: `GET /api/sessions/{id}/credential-grants` returns the rows of the session in
 the tenant the request acts in: the caller's own runs, and every member's runs for an
 owner or admin of the organisation. Anyone else sees an empty list (a session id from
-another tenant lists nothing). It is read-only.
+another tenant lists nothing). It is read-only. **It lists what each run was handed, not
+everything its home volume holds**: a login file an earlier run wrote there persists (see D6).
 
 ### D6. Where the token lives in the container, and when it goes
 
@@ -207,6 +252,31 @@ another tenant lists nothing). It is read-only.
   scrub it (the file is rewritten from the environment at every run, so a stale token is
   replaced, not accumulated).
 
+- **The git credential helper is scoped to `github.com`** (`credential.https://github.com.helper`),
+  and an unscoped `credential.helper` left in the persisted home volume by an older run is
+  unset first. An unscoped helper would hand the token to any https host git contacts that
+  answers 401 (a submodule URL, a redirected clone, a `git clone https://other-host/...` the
+  agent runs). `scripts/check-git-credential-scope.sh` demonstrates the difference with a
+  local git and a local 401 server (the unscoped helper is consulted, the scoped one is not).
+  Other tools in the container (`curl`, a package manager) are not covered: the token is in the
+  environment, as every harness needs, and any process the agent starts can read it.
+- **Revocation.** An installation token is revoked (`DELETE /installation/token`) when the run
+  ends, and when its container could not be created or started, from the run's own end path,
+  where the token is still in this process's memory (it is held in a per-process table, never
+  stored). A **cancel or kill-switch freeze** from outside the run stops the container, and the
+  run's own end path then revokes it too; but a token whose run ended in another process, or
+  across an API restart, is **not** revoked: it simply expires within the hour. An unusable
+  mint response (a token that is not restricted, or with a bad expiry) is revoked immediately.
+- **The model login persists on the home volume.** `~/.claude/.credentials.json` (a refresh
+  token, from `CLAUDE_CREDENTIALS_JSON`) and the delegation caches live on the per-user,
+  per-harness home volume and **outlive the run that was granted them**. A later `default` or
+  `selected` run of the same user and harness can read a login that an earlier `all`, legacy or
+  granted run wrote there, while its own grant row lists no such name. The grant record says what
+  a run was *handed*, not everything its home volume contains. This change does not scrub the
+  volume (removing a login the CLI itself maintains is not clearly safe without per-harness
+  testing); use an API key (`ANTHROPIC_API_KEY`) instead of a login for untrusted prompts, and
+  see the follow-up list.
+
 ### D7. Ordering, the kill switch and egress
 
 The order in `createRunnerContainer` stays: **freeze gate and cancel marker, then read
@@ -218,6 +288,9 @@ policy (`restricted` squid proxy, `docs/egress-policy.md`) applies only to runne
 containers. The API must be able to reach `api.github.com`; runners still need
 `github.com` and `api.github.com` on the `restricted` allowlist to clone and open PRs
 (they are already in `deploy/egress/allowed-domains.txt`).
+
+A freeze that lands between the mint and the container being created is caught by the check
+made just before creation; the run's error path then revokes the token it had minted.
 
 ### The model-provider login
 
@@ -266,6 +339,15 @@ the fallback policy, and the credential mode.
   present (a cloud token, a registry token, `GH_TOKEN` under another name, a provider key
   of a different harness than the session's). Fix by giving the session a profile that
   grants it, or set `CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION=1` while migrating.
+- "Model credentials" are what the harness itself needs: `claude`: `ANTHROPIC_API_KEY`,
+  `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CREDENTIALS_JSON`; `codex`: `OPENAI_API_KEY`,
+  `CODEX_API_KEY`; `gemini`: `GEMINI_API_KEY`, `GOOGLE_API_KEY`; `antigravity`:
+  `ANTIGRAVITY_API_KEY`, `GEMINI_API_KEY`, `GOOGLE_API_KEY`; `opencode`: `ANTHROPIC_API_KEY`,
+  `OPENAI_API_KEY`, `GOOGLE_API_KEY`, `OPENCODE_API_KEY`, `OPENCODE_ZEN_API_KEY`. **Cross-harness
+  delegation** (`delegate-task`) uses more (`CODEX_AUTH_JSON`, `GEMINI_OAUTH_CREDS_JSON`,
+  `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, another harness's
+  key): none of these is in the default, so a session that delegates needs a `selected`
+  profile granting them (or legacy injection while you migrate).
 - Profiles in `all` mode keep delivering everything; review them.
 - Existing sessions and profiles are untouched. The vault is untouched.
 - The migration only adds a table.
@@ -339,6 +421,16 @@ log line. Live Postgres: the grants table is append-only for the service role, t
 endpoint's authorisation, and the fail-closed record. `runner_env` tests assert that a
 no-profile run's environment contains no credential it was not granted.
 
+## Follow-ups (not done here)
+
+- Remove model-login files from the home volume that the current run's grant does not include
+  (needs per-harness testing: the CLIs maintain those files themselves).
+- A server-side refresh broker for the model login (see "The model-provider login").
+- Revoke a run's installation token from outside its process (it is in memory only; a restart or
+  another instance leaves it to expire).
+- Cache installation ids per owner to save one GitHub call per repository per run.
+- Restrict `request_secret` further (for example to names a profile marks as askable).
+
 ## Not verified without a real App
 
 - That GitHub accepts the JWT this code signs, and the response shapes (fixtures follow
@@ -348,5 +440,10 @@ no-profile run's environment contains no credential it was not granted.
 - That the minimum permissions suffice for every harness's real workflow (clone, push, PR,
   checks) on a real repository.
 - The actual rate-limit behaviour of the installation endpoints.
+- The git credential scoping was verified with a local git and a local 401 server
+  (`scripts/check-git-credential-scope.sh`), not inside a runner image with the real entrypoints
+  (`bash -n` only) and not against github.com.
+- Revocation: that `DELETE /installation/token` with a `Bearer` token behaves as documented
+  (GitHub's docs show `token`/`Bearer`; only the fake was exercised).
 - The Docker-package call site (a `@test_module` cannot reach `CloudAgents.Docker`): the
   decision logic is in tested packages; the wiring is verified by reading and a build.

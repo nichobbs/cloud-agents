@@ -18,10 +18,21 @@ import CloudAgents.Streaming
 @externTarget("System.String.ToLowerInvariant")
 func lowerInvariant(s: in String): String = ()
 
+@externInstance
+@externTarget("System.String.ToUpperInvariant")
+func upperInvariant(s: in String): String = ()
+
 // ─── Settings ────────────────────────────────────────────────────────────────
 /// Whether a switch is on: exactly `1`, nothing else (`true`, `yes`, ` 1` keep it off).
 pub func isSwitchOn(value: in String): Bool {
   return value == "1"
+}
+
+/// Whether a switch's value looks like a mistake: set to something that is neither empty,
+/// `0` (an explicit off) nor exactly `1`. A typo (`true`, `yes`, ` 1`) leaves the switch OFF,
+/// which for `CLOUD_AGENTS_REQUIRE_APP_TOKENS` means failing open, so startup warns about it.
+pub func switchValueSuspicious(value: in String): Bool {
+  return value.length.toInt() > 0 and value != "0" and value != "1"
 }
 
 // ─── Repositories ────────────────────────────────────────────────────────────
@@ -52,7 +63,8 @@ func validOwner(s: in String): Bool {
 
 func validRepoName(s: in String): Bool {
   val n = s.length.toInt()
-  if n == 0 or n > 100 or s == "." or s == ".." or s.startsWith(".") {
+  // A leading '.' is allowed (GitHub's own `.github` repositories), '.' and '..' are not.
+  if n == 0 or n > 100 or s == "." or s == ".." {
     return false
   }
   var i = 0
@@ -272,7 +284,9 @@ pub func modelCredentialNames(harness: in String): slice[String] {
     return ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CREDENTIALS_JSON"]
   }
   if harness == "codex" {
-    return ["OPENAI_API_KEY"]
+    // OPENAI_API_KEY, and CODEX_API_KEY which entrypoint-codex.sh reads in preference to it.
+    // CODEX_AUTH_JSON (a ChatGPT login) is used only by delegation workers, not the harness.
+    return ["OPENAI_API_KEY", "CODEX_API_KEY"]
   }
   if harness == "opencode" {
     return ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GOOGLE_API_KEY", "OPENCODE_API_KEY", "OPENCODE_ZEN_API_KEY"]
@@ -289,10 +303,37 @@ pub func modelCredentialNames(harness: in String): slice[String] {
 /// The name of the repository credential the entrypoints read.
 pub val repoCredentialName = "GITHUB_TOKEN"
 
-/// Whether a credential name is a GitHub token under any common name.
+/// Names that are GitHub tokens, whatever the pattern below says.
+pub func githubCredentialNames(): slice[String] {
+  return [
+    "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_PAT", "GH_PAT", "GH_ENTERPRISE_TOKEN",
+    "GITHUB_ENTERPRISE_TOKEN", "COPILOT_GITHUB_TOKEN", "GITHUB_ACCESS_TOKEN"
+  ]
+}
+
+/// Whether a credential name is a GitHub token under any common name: case-insensitive
+/// (`-` and `.` read as `_`), the explicit list above, or a name that mentions GitHub
+/// (`GITHUB` anywhere, a `GH_` prefix or a `_GH` suffix) together with a word that makes it
+/// a credential (TOKEN, PAT, KEY, SECRET, CREDENTIAL, PASSWORD, AUTH). A secret that holds a
+/// GitHub token under a name that says nothing about GitHub cannot be recognised: only a
+/// `selected` profile keeps such a secret out of a run.
 pub func isGitHubCredentialName(name: in String): Bool {
-  return name == "GITHUB_TOKEN" or name == "GH_TOKEN" or name == "GITHUB_PERSONAL_ACCESS_TOKEN" or name == "GITHUB_PAT" or
-    name == "GH_ENTERPRISE_TOKEN"
+  val n = upperInvariant(name).replace("-", "_").replace(".", "_")
+  for known in githubCredentialNames() {
+    if n == known {
+      return true
+    }
+  }
+  val mentionsGitHub = n.contains("GITHUB") or n.startsWith("GH_") or n.endsWith("_GH")
+  if not mentionsGitHub {
+    return false
+  }
+  for word in ["TOKEN", "PAT", "KEY", "SECRET", "CREDENTIAL", "PASSWORD", "AUTH"] {
+    if n.contains(word) {
+      return true
+    }
+  }
+  return false
 }
 
 func contains(names: in slice[String], name: in String): Bool {
@@ -397,6 +438,107 @@ pub func mayFallBack(kind: in String, requireApp: in Bool): Bool {
   return kind == "not_configured" or kind == "no_installation" or kind == "not_covered"
 }
 
+// ─── Token expiry ────────────────────────────────────────────────────────────
+func daysFromCivil(year: in Int, month: in Int, day: in Int): Long {
+  val y = if month <= 2 { year - 1 } else { year }
+  val era = y / 400
+  val yoe = y - era * 400
+  val mp = if month > 2 { month - 3 } else { month + 9 }
+  val doy = (153 * mp + 2) / 5 + day - 1
+  val doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+  return era.toLong() * 146097.toLong() + doe.toLong() - 719468.toLong()
+}
+
+func digitsAt(s: in String, pos: in Int, count: in Int): Int {
+  var n = 0
+  var i = 0
+  while i < count {
+    val c = s.codeUnitAt(pos + i)
+    if c < 48 or c > 57 {
+      return -1
+    }
+    n = n * 10 + (c - 48)
+    i = i + 1
+  }
+  return n
+}
+
+/// Epoch seconds of an RFC 3339 UTC timestamp `YYYY-MM-DDTHH:MM:SSZ` (what GitHub returns),
+/// or -1 for anything else.
+pub func parseRfc3339Utc(text: in String): Long {
+  if text.length.toInt() != 20 or text.substring(4, 1) != "-" or text.substring(7, 1) != "-" or text.substring(10, 1) != "T" or
+    text.substring(13, 1) != ":" or text.substring(16, 1) != ":" or text.substring(19, 1) != "Z" {
+    return -1.toLong()
+  }
+  val y = digitsAt(text, 0, 4)
+  val mo = digitsAt(text, 5, 2)
+  val d = digitsAt(text, 8, 2)
+  val h = digitsAt(text, 11, 2)
+  val mi = digitsAt(text, 14, 2)
+  val sec = digitsAt(text, 17, 2)
+  if y < 1970 or mo < 1 or mo > 12 or d < 1 or d > 31 or h < 0 or h > 23 or mi < 0 or mi > 59 or sec < 0 or sec > 60 {
+    return -1.toLong()
+  }
+  return daysFromCivil(y, mo, d) * 86400.toLong() + h.toLong() * 3600.toLong() + mi.toLong() * 60.toLong() + sec.toLong()
+}
+
+/// The longest an installation token may be valid for from now: GitHub fixes one hour; five
+/// minutes of slack for clock differences.
+pub val maxTokenLifetimeSeconds: Int = 3900
+
+/// Is `expiresAt` a real expiry for a token minted now: parseable, in the future, and at most
+/// `maxTokenLifetimeSeconds` away? Anything else means the response is not a token we can
+/// reason about, and the mint is treated as failed.
+pub func tokenExpiryAcceptable(expiresAt: in String, nowSeconds: in Long): Bool {
+  val t = parseRfc3339Utc(expiresAt)
+  if t < 0.toLong() {
+    return false
+  }
+  return t > nowSeconds and t <= nowSeconds + maxTokenLifetimeSeconds.toLong()
+}
+
+// ─── request_secret ──────────────────────────────────────────────────────────
+/// Why a credential the agent asks for through `request_secret` must not be offered or
+/// delivered, or "" when it may be (a human still approves it). Two rules:
+///  - a GitHub token, under any name, is never delivered this way while App tokens are
+///    required or an App token is in use for the run: the repository credential is the App
+///    token and nothing else may carry the user's own;
+///  - a run under a `selected` profile gets only that profile's grants (`deliveredNames`, what
+///    the run was handed), because the user chose that narrow list on purpose. A run with no
+///    profile, or an `all` or legacy one, may ask for any non-GitHub credential: the human
+///    approval is the control, and `request_secret` is how a default run is granted more.
+pub func secretRequestRefusal(
+  name: in String, mode: in String, deliveredNames: in slice[String], requireApp: in Bool, appTokenInUse: in Bool
+): String {
+  if isGitHubCredentialName(name) and (requireApp or appTokenInUse) {
+    return "a GitHub credential cannot be delivered through request_secret while GitHub App tokens are required or in use"
+  }
+  if mode == "profile" and not contains(deliveredNames, name) {
+    return "this session's profile does not grant that credential"
+  }
+  return ""
+}
+
+/// The names in a stored JSON array of strings (`["A","B"]`), as `canonicalGrantJson` writes
+/// them (credential names carry no quotes or escapes).
+pub func namesFromJsonArray(text: in String): slice[String] {
+  var names: slice[String] = []
+  var start = -1
+  var i = 0
+  while i < text.length.toInt() {
+    if text.substring(i, 1) == "\"" {
+      if start < 0 {
+        start = i + 1
+      } else {
+        names = names.append(text.substring(start, i - start))
+        start = -1
+      }
+    }
+    i = i + 1
+  }
+  return names
+}
+
 // ─── The grant record ────────────────────────────────────────────────────────
 pub record GrantRecord {
   pub sessionId: String
@@ -407,13 +549,17 @@ pub record GrantRecord {
   pub mode: String
   /// Names only, never values.
   pub credentialNames: slice[String]
-  /// `app_token`, `vault` or `none`.
+  /// `app_token`, `vault` or `none`; `request_secret` on the row that records a credential
+  /// the agent asked for during the run (docs/runner-credentials.md D5).
   pub repoSource: String
   /// `owner/repo` of an App token's repositories.
   pub appRepos: slice[String]
   pub appPermissions: String
   pub appTokenExpiresAt: String
   pub installationId: String
+  /// Why a configured or required App did not give this run its token and the vault token
+  /// was used instead: `not_configured`, `no_installation` or `repos_not_covered`; "" otherwise.
+  pub appFallback: String
 }
 
 /// `names` sorted bytewise (insertion sort; the lists are short).
@@ -475,6 +621,8 @@ pub func canonicalGrantJson(g: in GrantRecord): String {
     q(g.appTokenExpiresAt) +
     ",\"installationId\":" +
     q(g.installationId) +
+    ",\"appFallback\":" +
+    q(g.appFallback) +
     "}"
 }
 
