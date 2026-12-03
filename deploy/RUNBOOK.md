@@ -192,6 +192,16 @@ The freeze survives restarts. The maintenance poller keeps running; due jobs are
 skipped while frozen and run once after the unfreeze. The API, reads and sign-in are
 not frozen. The credentials are not rotated by a freeze: rotate them yourself.
 
+## Rotating secrets
+
+Every static secret, its owner, its lifetime and a rotation runbook that works on the running stack
+(overlap values `CLOUD_AGENTS_API_TOKEN_PREVIOUS`, `CLOUD_AGENTS_MAINTENANCE_TOKEN_PREVIOUS`,
+`ENCRYPTION_KEY_PREVIOUS`, and `dotnet bin/CloudAgents.dll --reencrypt`) are in
+`docs/secret-rotation.md`. The previous values are set only while a rotation is in progress; the
+startup log says when one is set. The vault key is rotated in this order: set the previous key and
+the new key, redeploy every instance, `--reencrypt --dry-run`, `--reencrypt` until it exits 0,
+remove the previous key.
+
 ## Maintenance poller
 
 The `maintenance` container POSTs the API's operator-only maintenance

@@ -28,6 +28,9 @@ compose file for what differs and why.
      different from the operator token; generate with `openssl rand -hex 32`).
      The maintenance poller authenticates with it, and the API accepts it only
      on `/api/maintenance/*` (see "Maintenance poller" below).
+   - Rotation (optional, only while rotating; `docs/secret-rotation.md`):
+     `CLOUD_AGENTS_API_TOKEN_PREVIOUS`, `CLOUD_AGENTS_MAINTENANCE_TOKEN_PREVIOUS`, `ENCRYPTION_KEY_PREVIOUS`
+     hold the value being retired next to the new one; remove each once nothing uses it.
    - `MAINTENANCE_*_SECONDS` (optional — poller intervals, see
      "Maintenance poller" below)
    - `CLOUD_AGENTS_WHITELIST` (comma-separated GitHub numeric user ids allowed
