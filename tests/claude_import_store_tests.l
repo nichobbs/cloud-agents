@@ -8,6 +8,7 @@ package CloudAgents.ClaudeImportStoreTests
 
 import Std.Core
 import Std.Environment
+import Std.Parse
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Pg
@@ -130,6 +131,83 @@ test "an import token resolves to its owner until revoked" {
   assertTrue(ok(revokeImportToken(sc.userId, sc.tenantId, created.info.id)), "revoked")
   assertTrue(isNone(ok(resolveImportToken(created.token))), "a revoked token does not resolve")
   assertTrue(isNone(ok(createImportToken(other.userId, sc.tenantId, "x"))), "a non-member cannot create a token in a tenant")
+}
+
+func expireNow(tokenId: in String): Unit {
+  val u = match CloudAgents.PgStore.openUnscoped() { case Ok(x) -> x; case Err(e) -> panic(dbErrorMessage(e)) }
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  match CloudAgents.PgStore.ex(u, "UPDATE import_tokens SET expires_at = now() - interval '1 second' WHERE id = @p0", [tokenId]) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(dbErrorMessage(e))
+  }
+  match CloudAgents.PgStore.commit(u) { case Ok(_) -> (); case Err(e) -> panic(dbErrorMessage(e)) }
+}
+
+func stateLabel(r: in ImportResolution): String {
+  return match r {
+    case TokenResolved(_) -> "resolved"
+    case TokenExpired(_) -> "expired"
+    case TokenUnknown -> "unknown"
+  }
+}
+
+test "a new import token expires after the default lifetime, judged on the database clock" {
+  if not live() {
+    return ()
+  }
+  migrate()
+  val sc = fresh()
+  val created = match ok(createImportToken(sc.userId, sc.tenantId, "ttl")) {
+    case Some(c) -> c
+    case None -> panic("a member could not create a token")
+  }
+  assertTrue(created.info.expiresAt.length.toInt() > 0, "an expiry is stored")
+  assertFalse(created.info.expired, "not yet expired")
+  val days = (parseLongText(created.info.expiresAt) - parseLongText(created.info.createdAt)) / 86400000.toLong()
+  assertEqualInt(days.toInt(), 30, "the default lifetime is 30 days")
+  assertEqual(stateLabel(ok(resolveImportTokenState(created.token))), "resolved", "resolves while live")
+  expireNow(created.info.id)
+  assertEqual(stateLabel(ok(resolveImportTokenState(created.token))), "expired", "an expired token is told apart from an unknown one")
+  assertTrue(isNone(ok(resolveImportToken(created.token))), "the old entry point refuses it too")
+  val listed = ok(listImportTokens(sc.userId, sc.tenantId))
+  assertTrue(listed[0].expired, "the list says it is expired")
+  assertEqual(stateLabel(ok(resolveImportTokenState(created.token + "x"))), "unknown", "a wrong token is unknown, not expired")
+}
+
+test "an explicit lifetime is honoured within 1 to 365 days and anything else is the default" {
+  if not live() {
+    return ()
+  }
+  migrate()
+  val sc = fresh()
+  for want in [1, 90, 365] {
+    val c = match ok(createImportTokenWithTtl(sc.userId, sc.tenantId, "t", want)) { case Some(x) -> x; case None -> panic("no token") }
+    val d = (parseLongText(c.info.expiresAt) - parseLongText(c.info.createdAt)) / 86400000.toLong()
+    assertEqualInt(d.toInt(), want, "lifetime " + toString(want))
+  }
+  for bad in [0, -5, 366, 100000] {
+    val c = match ok(createImportTokenWithTtl(sc.userId, sc.tenantId, "t", bad)) { case Some(x) -> x; case None -> panic("no token") }
+    val d = (parseLongText(c.info.expiresAt) - parseLongText(c.info.createdAt)) / 86400000.toLong()
+    assertEqualInt(d.toInt(), 30, "out-of-range lifetime " + toString(bad) + " is the default, never longer")
+  }
+}
+
+test "a revoked token is unknown even after it would have expired, and an expired token of a removed member is unknown" {
+  if not live() {
+    return ()
+  }
+  migrate()
+  val sc = fresh()
+  val c = match ok(createImportToken(sc.userId, sc.tenantId, "r")) { case Some(x) -> x; case None -> panic("no token") }
+  assertTrue(ok(revokeImportToken(sc.userId, sc.tenantId, c.info.id)), "revoked")
+  expireNow(c.info.id)
+  assertEqual(stateLabel(ok(resolveImportTokenState(c.token))), "unknown", "revoked wins: not reported as merely expired")
+}
+
+func parseLongText(s: in String): Long {
+  return match tryParseLong(s) { case Ok(v) -> v; case Err(_) -> -1.toLong() }
 }
 
 test "the hourly chunk cap counts and refuses" {

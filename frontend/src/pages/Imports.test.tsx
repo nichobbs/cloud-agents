@@ -13,7 +13,7 @@ vi.mock('../lib/imports', () => ({
 import { importsApi } from '../lib/imports';
 import { Imports } from './Imports';
 
-const token = { id: 't1', label: 'claude importer', createdAt: '1700000000000', lastUsedAt: '', revoked: false };
+const token = { id: 't1', label: 'claude importer', createdAt: '1700000000000', lastUsedAt: '', revoked: false, expiresAt: '1702592000000', expired: false };
 
 describe('Imports', () => {
   beforeEach(() => {
@@ -40,6 +40,16 @@ describe('Imports', () => {
     render(<Imports />);
     fireEvent.click(await screen.findByLabelText('Revoke claude importer'));
     await waitFor(() => expect(importsApi.revokeToken).toHaveBeenCalledWith('t1'));
+  });
+
+  it('shows when a token expires, and marks an expired one with no revoke button', async () => {
+    vi.mocked(importsApi.tokens).mockResolvedValue([token, { ...token, id: 't2', label: 'old importer', expired: true }]);
+    render(<Imports />);
+    expect(await screen.findByText('claude importer')).toBeInTheDocument();
+    expect(screen.getAllByText(/expires /).length).toBe(1);
+    expect(screen.getByText('old importer (expired)')).toBeInTheDocument();
+    expect(screen.getByLabelText('Revoke claude importer')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Revoke old importer')).not.toBeInTheDocument();
   });
 
   it('re-allows a deleted session', async () => {

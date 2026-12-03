@@ -62,7 +62,8 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0009_web_sessions", statements = webSessionStatements()),
     PgMigration(version = "0010_run_credential_grants", statements = runCredentialGrantStatements()),
     PgMigration(version = "0011_run_credential_grants_fallback", statements = runCredentialGrantFallbackStatements()),
-    PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements())
+    PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements()),
+    PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements())
   ]
 }
 
@@ -1242,4 +1243,16 @@ func runCredentialGrantFallbackStatements(): slice[String] {
 /// (docs/runner-isolation.md). Off by default, for every existing profile too.
 func profileRepoMcpTrustStatements(): slice[String] {
   return ["ALTER TABLE public.profiles ADD COLUMN trust_repo_mcp boolean NOT NULL DEFAULT false"]
+}
+
+/// Migration 0013: import tokens expire (docs/secret-rotation.md). `expires_at` is judged on the
+/// database clock when the token is resolved. Tokens that exist now are given 90 days from this
+/// migration, so nothing is immortal and nothing stops working on upgrade day (a new token gets the
+/// configured default, 30 days); a revoked token's date is its creation time.
+func importTokenExpiryStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.import_tokens ADD COLUMN expires_at timestamptz",
+    "UPDATE public.import_tokens SET expires_at = CASE WHEN revoked_at IS NULL THEN now() + interval '90 days' ELSE created_at END",
+    "ALTER TABLE public.import_tokens ALTER COLUMN expires_at SET NOT NULL"
+  ]
 }

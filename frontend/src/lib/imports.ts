@@ -9,6 +9,9 @@ export interface ImportToken {
   createdAt: string;
   lastUsedAt: string;
   revoked: boolean;
+  /** When the token stops working (epoch millis, database clock). */
+  expiresAt: string;
+  expired: boolean;
 }
 
 /** The server's `{"message": ...}` / `{"error": ...}` text, falling back to status + raw body. */

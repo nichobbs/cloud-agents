@@ -627,6 +627,250 @@ pub func authorizeSecret(authHeaderValue: in String, apiToken: in String): AuthO
   return authorize(authHeaderValue, apiToken, false)
 }
 
+// ─── Rotation: a current and a previous value (docs/secret-rotation.md) ──────
+//
+// Rotating the operator token or the maintenance token without a failed request
+// needs an overlap window in which the old value still works. The deployment sets
+// CLOUD_AGENTS_API_TOKEN_PREVIOUS / CLOUD_AGENTS_MAINTENANCE_TOKEN_PREVIOUS to the
+// value being retired, restarts, moves every client to the new value, then removes
+// the previous one. The previous value is a SECOND way to present the SAME
+// credential: it is honoured only where, and exactly as, the current value is, and
+// it is ignored (never an error that opens something) when it is unusable.
+/// Which configured value a presented bearer matched.
+pub func generationNone(): Int {
+  return 0
+}
+
+pub func generationCurrent(): Int {
+  return 1
+}
+
+pub func generationPrevious(): Int {
+  return 2
+}
+
+/// The audit label of a generation: appended to the actor (`operator:previous`) so
+/// the operator can see in the security events when the retired value stops being
+/// used. Empty for the current value (the actor is unchanged) and for no match.
+pub func generationActorSuffix(generation: in Int): String {
+  if generation == generationPrevious() {
+    return ":previous"
+  }
+  return ""
+}
+
+/// Which of `current` / `previous` the candidate equals. BOTH comparisons always
+/// run (no early exit), so the time does not say which value, if any, matched; an
+/// empty configured value never matches.
+pub func matchGeneration(candidate: in String, current: in String, previous: in String): Int {
+  val isCurrent = current.length > 0 and constantTimeEquals(candidate, current)
+  val isPrevious = previous.length > 0 and constantTimeEquals(candidate, previous)
+  if isCurrent {
+    return generationCurrent()
+  }
+  if isPrevious {
+    return generationPrevious()
+  }
+  return generationNone()
+}
+
+/// The operator token's previous value as it is honoured: empty unless a current
+/// token is configured and the previous one is non-empty and different from it.
+pub func effectiveOperatorPrevious(current: in String, previous: in String): String {
+  if current.length == 0 or previous.length == 0 {
+    return ""
+  }
+  if constantTimeEquals(previous, current) {
+    return ""
+  }
+  return previous
+}
+
+/// Whether the maintenance token's previous value is usable: the current maintenance
+/// token must be usable, and the previous one must meet the SAME rules (at least 32
+/// characters, different from the operator token and from its previous value) and
+/// differ from the current maintenance token.
+pub func maintenancePreviousUsable(
+  maintenanceToken: in String, maintenancePrevious: in String, apiToken: in String, apiPrevious: in String
+): Bool {
+  if maintenancePrevious.length == 0 {
+    return false
+  }
+  if not maintenanceTokenUsable(maintenanceToken, apiToken) {
+    return false
+  }
+  if not maintenanceTokenUsable(maintenancePrevious, apiToken) {
+    return false
+  }
+  if constantTimeEquals(maintenancePrevious, maintenanceToken) {
+    return false
+  }
+  if apiPrevious.length > 0 and constantTimeEquals(maintenancePrevious, apiPrevious) {
+    return false
+  }
+  if apiPrevious.length > 0 and constantTimeEquals(maintenanceToken, apiPrevious) {
+    return false
+  }
+  return true
+}
+
+/// `authorize` with the operator token's previous value also accepted.
+pub func authorizeRotating(
+  authHeaderValue: in String, apiToken: in String, apiPrevious: in String, allowUnauthenticated: in Bool
+): AuthOutcome {
+  val prev = effectiveOperatorPrevious(apiToken, apiPrevious)
+  if apiToken.length == 0 {
+    if allowUnauthenticated {
+      return Allowed(userId = operatorUserId())
+    }
+    return Denied(error = AuthNotConfigured)
+  }
+  match extractBearerToken(authHeaderValue) {
+    case None -> return Denied(error = MissingToken)
+    case Some(token) -> {
+      if matchGeneration(token, apiToken, prev) != generationNone() {
+        return Allowed(userId = operatorUserId())
+      }
+      return Denied(error = InvalidToken)
+    }
+  }
+}
+
+/// `authorizeSecret` with the previous operator value also accepted.
+pub func authorizeSecretRotating(authHeaderValue: in String, apiToken: in String, apiPrevious: in String): AuthOutcome {
+  if apiToken.length == 0 {
+    return Denied(error = AuthNotConfigured)
+  }
+  return authorizeRotating(authHeaderValue, apiToken, apiPrevious, false)
+}
+
+/// `enforce` with the previous operator value also accepted.
+pub func enforceRotating(
+  path: in String, authHeaderValue: in String, apiToken: in String, apiPrevious: in String, allowUnauthenticated: in Bool
+): AuthOutcome {
+  if routeRequiresSecret(path) {
+    return authorizeSecretRotating(authHeaderValue, apiToken, apiPrevious)
+  }
+  return authorizeRotating(authHeaderValue, apiToken, apiPrevious, allowUnauthenticated)
+}
+
+/// Which credential a maintenance-route bearer matched, as an audit actor label:
+/// `maintenance`, `maintenance:previous`, `operator`, `operator:previous`, or ""
+/// (no match). The previous maintenance value is honoured only when
+/// `maintenancePreviousUsable`; the operator values only where
+/// `authorizeMaintenanceRotating` lets the operator token in.
+pub func maintenanceMatchLabel(
+  bearer: in String,
+  maintenanceToken: in String,
+  maintenancePrevious: in String,
+  apiToken: in String,
+  apiPrevious: in String,
+  operatorSetting: in String,
+): String {
+  val usable = maintenanceTokenUsable(maintenanceToken, apiToken)
+  val prevUsable = maintenancePreviousUsable(maintenanceToken, maintenancePrevious, apiToken, apiPrevious)
+  val operatorOk = operatorTokenAllowedOnMaintenance(operatorSetting, maintenanceToken.length > 0) and apiToken.length > 0
+  var maintGen = generationNone()
+  if usable {
+    val prevForMatch: String = if prevUsable { maintenancePrevious } else { "" }
+    maintGen = matchGeneration(bearer, maintenanceToken, prevForMatch)
+  }
+  var opGen = generationNone()
+  if operatorOk {
+    opGen = matchGeneration(bearer, apiToken, effectiveOperatorPrevious(apiToken, apiPrevious))
+  }
+  if maintGen != generationNone() {
+    return "maintenance" + generationActorSuffix(maintGen)
+  }
+  if opGen != generationNone() {
+    return "operator" + generationActorSuffix(opGen)
+  }
+  return ""
+}
+
+/// `authorizeMaintenance` with previous values (maintenance and operator) accepted.
+pub func authorizeMaintenanceRotating(
+  authHeaderValue: in String,
+  maintenanceToken: in String,
+  maintenancePrevious: in String,
+  apiToken: in String,
+  apiPrevious: in String,
+  operatorSetting: in String,
+): AuthOutcome {
+  val usable = maintenanceTokenUsable(maintenanceToken, apiToken)
+  val operatorOk = operatorTokenAllowedOnMaintenance(operatorSetting, maintenanceToken.length > 0) and apiToken.length > 0
+  if not usable and not operatorOk {
+    return Denied(error = AuthNotConfigured)
+  }
+  match extractBearerToken(authHeaderValue) {
+    case None -> return Denied(error = MissingToken)
+    case Some(token) -> {
+      if maintenanceMatchLabel(token, maintenanceToken, maintenancePrevious, apiToken, apiPrevious, operatorSetting).length > 0 {
+        return Allowed(userId = operatorUserId())
+      }
+      return Denied(error = InvalidToken)
+    }
+  }
+}
+
+/// The startup lines that say whether a previous value is configured and honoured
+/// (never the value). Empty when no previous value is set.
+pub func rotationBannerLines(
+  apiToken: in String, apiPrevious: in String, maintenanceToken: in String, maintenancePrevious: in String
+): slice[String] {
+  var lines: slice[String] = []
+  if apiPrevious.length > 0 {
+    if effectiveOperatorPrevious(apiToken, apiPrevious).length > 0 {
+      lines = lines.append("rotation: CLOUD_AGENTS_API_TOKEN_PREVIOUS is set: the previous operator token is accepted (events carry actor operator:previous); remove it once no client uses it")
+    } else {
+      lines = lines.append("WARNING: CLOUD_AGENTS_API_TOKEN_PREVIOUS is ignored: it is only honoured with a CLOUD_AGENTS_API_TOKEN set and different from it")
+    }
+  }
+  if maintenancePrevious.length > 0 {
+    if maintenancePreviousUsable(maintenanceToken, maintenancePrevious, apiToken, apiPrevious) {
+      lines = lines.append("rotation: CLOUD_AGENTS_MAINTENANCE_TOKEN_PREVIOUS is set: the previous maintenance token is accepted on /api/maintenance/* only (events carry actor maintenance:previous); remove it once the poller uses the new value")
+    } else {
+      lines = lines.append("WARNING: CLOUD_AGENTS_MAINTENANCE_TOKEN_PREVIOUS is ignored: it needs a usable CLOUD_AGENTS_MAINTENANCE_TOKEN and must be at least 32 characters and differ from the current and operator values")
+    }
+  }
+  return lines
+}
+
+// ─── Import token lifetime (docs/secret-rotation.md) ──────────────────────────
+/// The default lifetime of a new import token, in days, when the deployment sets none.
+pub func defaultImportTokenTtlDays(): Int {
+  return 30
+}
+
+/// The longest an import token may live, in days.
+pub func maxImportTokenTtlDays(): Int {
+  return 365
+}
+
+/// The lifetime a new import token gets, from CLOUDAGENTS_IMPORT_TOKEN_TTL_DAYS: a whole number of
+/// days from 1 to 365. Unset, empty, malformed, zero, negative or too large all give the default
+/// (30), never a longer lifetime than the cap.
+pub func importTokenTtlDays(setting: in String): Int {
+  val raw = setting.trim()
+  if raw.length == 0 or raw.length > 4 {
+    return defaultImportTokenTtlDays()
+  }
+  var n = 0
+  var i = 0
+  while i < raw.length {
+    val c = raw.codeUnitAt(i)
+    if c < 48 or c > 57 {
+      return defaultImportTokenTtlDays()
+    }
+    n = n * 10 + (c - 48)
+    i = i + 1
+  }
+  if n < 1 or n > maxImportTokenTtlDays() {
+    return defaultImportTokenTtlDays()
+  }
+  return n
+}
+
 // ─── GitHub /user response parsing ────────────────────────────────────────────
 //
 // The validation call returns a JSON object containing at least `id` (number)
