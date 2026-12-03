@@ -2,7 +2,8 @@
 #
 # The server is a Lyric application; this image compiles it with the Lyric
 # toolchain and runs the resulting .NET assembly. It needs the Docker CLI to
-# manage runner containers via the mounted host socket.
+# manage runner containers through the mediating Docker proxy (DOCKER_HOST; docs/runner-isolation.md).
+# The API runs as a fixed non-root uid and holds no Docker socket.
 #
 # Lyric.Web, Lyric.Docker, Std.Logging, Lyric.Db and Npgsql are all
 # declared as NuGet packages in lyric.toml and fetched by `lyric restore` —
@@ -77,6 +78,11 @@ RUN ./scripts/build-full.sh && ./scripts/verify.sh && ./scripts/write-build-info
 FROM mcr.microsoft.com/dotnet/aspnet:11.0
 RUN apt-get update && apt-get install -y --no-install-recommends docker.io \
     && rm -rf /var/lib/apt/lists/*
+# A fixed non-root uid (the compose files also set `user:`): the API writes only
+# CLOUD_AGENTS_DATA_DIR (artifacts, attachments: chowned to this uid by the compose
+# init-data step) and /tmp. The Docker CLI above is used only for `docker volume rm`, over
+# DOCKER_HOST, and needs a writable HOME for its client config.
+RUN useradd --system --uid 10001 --home-dir /home/cloudagents --create-home --shell /usr/sbin/nologin cloudagents
 WORKDIR /app
 # bin/ also carries build-info.txt: the compiler and NuGet versions this image
 # actually resolved (they float), printed by the API at startup.
@@ -89,4 +95,6 @@ COPY --from=build /src/bin/ /app/
 # src/handlers/mcp_server_seed.l.
 COPY --from=build /src/seed/ /app/seed/
 EXPOSE 8080
+ENV HOME=/home/cloudagents
+USER 10001:10001
 ENTRYPOINT ["dotnet", "/app/CloudAgents.dll"]

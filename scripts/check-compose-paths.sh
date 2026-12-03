@@ -140,4 +140,42 @@ else
   echo "ok: both compose files default the proxy image to $default_std"
 fi
 
+# Docker topology (docs/runner-isolation.md): the API holds no Docker socket and does not run as
+# root; the mediating proxy is the only service with the socket; the control network holds the
+# API and the proxy and nothing else, and is internal.
+echo "== docker proxy topology =="
+for entry in "docker-compose.yml:$json_std" "docker-compose.coolify.yml:$json_coolify"; do
+  label="${entry%%:*}"; json="${entry#*:}"
+  if ! python3 - "$label" "$json" <<'PYEOF'
+import json, sys
+label, cfg = sys.argv[1], json.loads(sys.argv[2])
+svcs = cfg["services"]
+def bad(msg):
+    print("BAD (%s): %s" % (label, msg), file=sys.stderr); sys.exit(1)
+sock = sorted(n for n, sv in svcs.items() for v in (sv.get("volumes") or []) if isinstance(v, dict) and "docker.sock" in str(v.get("source", "")))
+if sock != ["docker-proxy"]:
+    bad("services mounting the Docker socket are %s, want [docker-proxy]" % sock)
+api = svcs["api"]
+if str(api.get("user", "")).split(":")[0] in ("", "0", "root"):
+    bad("api must run as a non-root user, got %r" % api.get("user"))
+if "docker-proxy:2375" not in str(api.get("environment")):
+    bad("api must reach Docker through docker-proxy:2375")
+members = sorted(n for n, sv in svcs.items() if "docker_control" in (sv.get("networks") or {}))
+if members != ["api", "docker-proxy"]:
+    bad("docker_control members are %s, want [api, docker-proxy]" % members)
+if not cfg["networks"]["docker_control"].get("internal"):
+    bad("docker_control must be internal")
+proxy = svcs["docker-proxy"]
+if sorted(proxy.get("networks") or {}) != ["docker_control"]:
+    bad("docker-proxy must be on docker_control only")
+if not proxy.get("read_only") or "ALL" not in (proxy.get("cap_drop") or []) or str(proxy.get("user", "")).split(":")[0] in ("", "0", "root"):
+    bad("docker-proxy must be non-root, read-only, with all capabilities dropped")
+for forbidden in ("ports",):
+    if proxy.get(forbidden):
+        bad("docker-proxy must not publish ports")
+print("ok (%s): socket only on docker-proxy, api non-root, docker_control = %s" % (label, members))
+PYEOF
+  then FAIL=1; fi
+done
+
 exit $FAIL
