@@ -1075,5 +1075,14 @@ pub func authorizeCallback(authHeaderValue: in String, expectedHash: in String):
 /// through normal user auth plus an ownership check in the handler, exactly
 /// like every other session sub-resource route.
 pub func isContainerCallbackRoute(path: in String): Bool {
-  return path.contains("/callbacks/") and not path.endsWith("/answer") and not path.endsWith("/pending")
+  if path.endsWith("/answer") or path.endsWith("/pending") {
+    return false
+  }
+  // Anchored shape: /api/sessions/{id}/callbacks/{something...}. A path that merely
+  // CONTAINS "/callbacks/" somewhere (another resource, a later segment) is not exempt.
+  val segs = path.split("/")
+  if segs.length < 6 {
+    return false
+  }
+  return segs[0] == "" and segs[1] == "api" and segs[2] == "sessions" and segs[3].length > 0 and segs[4] == "callbacks" and segs[5].length > 0
 }

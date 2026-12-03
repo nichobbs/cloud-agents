@@ -108,6 +108,31 @@ pub func listSpaces(
   return Ok(value = acc)
 }
 
+/// A space with the caller's role in it.
+pub record SpaceWithRole {
+  pub space: CloudAgents.Spaces.Model.Space
+  pub role: String
+}
+
+/// The spaces the caller is a member of with the caller's role in each, most
+/// recently updated first, in ONE query (the role comes from the membership join,
+/// so a list needs no per-space `memberRole`).
+pub func listSpacesWithRole(
+  sc: in CloudAgents.Pg.TenantScope
+): Result[slice[SpaceWithRole], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT " + spaceCols() + ", me.role AS my_role FROM spaces s JOIN space_members me ON me.tenant_id = s.tenant_id " + "AND me.space_id = s.id AND me.user_id = @p0 ORDER BY s.updated_at DESC, s.id COLLATE \"C\"", [sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  var acc: slice[SpaceWithRole] = []
+  for r in rows {
+    acc = acc.append(SpaceWithRole(space = toSpace(r), role = CloudAgents.PgStore.col(r, "my_role")))
+  }
+  return Ok(value = acc)
+}
+
 /// One space, or None when it does not exist or the caller is not a member.
 pub func getSpace(
   spaceId: in String, sc: in CloudAgents.Pg.TenantScope
@@ -292,6 +317,41 @@ pub func spaceOfSession(
     return Ok(value = None)
   }
   return Ok(value = Some(value = CloudAgents.PgStore.col(rows[0], "space_id")))
+}
+
+/// Where an agent callback's session sits: its space, its area label and the
+/// caller's role in that space.
+pub record SessionSpace {
+  pub spaceId: String
+  pub area: String
+  pub role: String
+}
+
+/// The space of `sessionId`, the session's area and the caller's role, in ONE
+/// single-row query, when the caller is a member of that space; None otherwise
+/// (not attached, or the caller is not a member: the two are indistinguishable).
+/// Replaces `spaceOfSession` + `memberRole` + `listSpaceSessions` on the callback path.
+pub func resolveSessionSpace(
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Option[SessionSpace], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT x.space_id AS space_id, x.area AS area, me.role AS my_role FROM space_sessions x " + "JOIN space_members me ON me.tenant_id = x.tenant_id AND me.space_id = x.space_id AND me.user_id = @p1 " + "WHERE x.session_id = @p0", [sessionId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  return Ok(
+    value = Some(
+      value = SessionSpace(
+        spaceId = CloudAgents.PgStore.col(rows[0], "space_id"),
+        area = CloudAgents.PgStore.col(rows[0], "area"),
+        role = CloudAgents.PgStore.col(rows[0], "my_role")
+      )
+    )
+  )
 }
 
 /// Set a space's status (the caller must be a member; transition rules are
