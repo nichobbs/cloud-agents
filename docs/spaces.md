@@ -5,7 +5,8 @@ sessions (one per area, any harness) and adds what plain sessions lack: members
 with read access to each other's sessions, an owner-approved plan before agents
 start, a versioned interface contract, and a board of agent proposals the owner
 decides. The existing `/sessions` UI and routes are unchanged; spaces are new
-`/api/spaces/...` routes (and `/spaces` in the PWA).
+`/api/spaces/...` routes (and `/spaces` in the PWA). The PWA does not yet call
+the member-removal, role-change or status routes.
 
 Everything below is checkable in the code. Paths:
 
@@ -32,7 +33,7 @@ tenant, so only members who act in that organisation can see it.
 
 | Role | Can |
 |---|---|
-| `owner` | everything below, plus approve a plan, decide or withdraw a proposal, add members, pause and redirect sessions |
+| `owner` | everything below, plus approve a plan, decide or withdraw a proposal, add and remove members, change a member's role, move the space to `done`/`archived` (or reopen it), pause and redirect sessions |
 | `contributor` | read, save plan drafts, attach own sessions, create sessions in the space |
 | `viewer` | read only |
 
@@ -45,11 +46,24 @@ single seam where one would go.
 roles `contributor` and `viewer` only (`owner` or anything else is 400), so
 nobody else can become an owner. The store (`PgStore.Spaces.addMember`,
 `removeMember`, which refuses to remove the last owner) can hold several
-owners, kept for a later quorum or ownership transfer. There is no route to
-remove a member, change a role or move a space to `done`/`archived`
-(`setSpaceStatus` and `removeMember` exist in the store, with no handler).
-`spaces.owner_user_id` is the creator and informational; authority comes from
-the `space_members` role.
+owners, kept for a later quorum or ownership transfer. `spaces.owner_user_id`
+is the creator and informational; authority comes from the `space_members` role.
+
+**Managing members** (owner only; 404 non-member, 403 other roles):
+
+- *Remove* (`DELETE /api/spaces/{id}/members/{userId}`): the target must be a
+  member (404) and must not be an owner (409), which also means an owner cannot
+  remove themself. A removed member loses access (404 on the space). **Their
+  already-attached sessions are not detached**: they stay attached and visible
+  to the space, and the removed member's agent callbacks answer "session is not
+  in a space" (the membership test runs against the session's owner).
+- *Change role* (`POST /api/spaces/{id}/members/{userId}/role` `{role}`): only
+  `contributor` or `viewer` (400 for `owner` or anything unknown, checked before
+  any write); the target must be an existing non-owner member (404 not a member,
+  409 an owner). A demoted contributor is refused 403 on its next write.
+  `PgStore.Spaces.setMemberRole` takes the space lock and never rewrites an
+  `owner` row.
+- *Set status* (`POST /api/spaces/{id}/status` `{status}`): see below.
 
 Only users who are active members of the caller's organisation can be added
 (400 otherwise, the same message for an unknown id).
@@ -85,6 +99,17 @@ A **stale draft cannot be approved**: `approvePlan` refuses (409) a draft whose
 version is lower than an already-approved version, and also a version that is
 not a draft (missing, malformed, already approved); nothing changes. The owner
 must re-save a draft to approve after a newer plan has landed.
+
+**Changing the status by hand** (`POST /api/spaces/{id}/status`, owner only):
+`status` must be a known status (400). The move is checked with `canMoveSpace`
+against the status read in the request and written by `moveSpaceStatus`
+(`UPDATE ... WHERE status = <that status>` under the space lock), so a concurrent
+change loses with 409. Allowed: `active -> done`, `done -> active` (reopen) and
+any non-archived status `-> archived`. Refused 409: the same status, an invalid
+transition, anything out of `archived`, and **`planning -> active` ("approve a
+plan first")**: approving a plan (or an approved `plan_change`) is the only way
+out of `planning`, so the plan gate cannot be bypassed. A `done` or `archived`
+space refuses new sessions as before.
 
 ## Proposals
 
@@ -203,7 +228,10 @@ conflict, 400 a bad request.
 | `GET /api/spaces` | any caller | 200 `{spaces:[...]}` the caller's spaces with role | |
 | `GET /api/spaces/{id}` | member | 200 space with role | 404 |
 | `POST /api/spaces/{id}/members` `{userId, role}` | owner | 200 member | 404, 403, 400 (role not contributor/viewer, blank id, not in the organisation), 409 already a member |
-| `POST /api/spaces/{id}/sessions` `{sessionId, area}` | owner, contributor | 200 attachment | 404, 403 (viewer, not yours, observer, imported), 400 blank `sessionId` or area too long, 409 already in a space |
+| `DELETE /api/spaces/{id}/members/{userId}` | owner | 200 the removed member `{spaceId, userId, role}` | 404 (non-member caller, or target not a member), 403, 409 target is an owner (including yourself) |
+| `POST /api/spaces/{id}/members/{userId}/role` `{role}` | owner | 200 `{spaceId, userId, role}` | 404 (caller or target not a member), 403, 400 (role not contributor/viewer), 409 target is an owner |
+| `POST /api/spaces/{id}/status` `{status}` | owner | 200 `{spaceId, status}` | 404, 403, 400 unknown status, 409 (same status, invalid move, out of archived, `planning -> active` "approve a plan first") |
+| `POST /api/spaces/{id}/sessions` `{sessionId, area}` | 200 attachment | 404, 403 (viewer, not yours, observer, imported), 400 blank `sessionId` or area too long, 409 already in a space |
 | `GET /api/spaces/{id}/sessions` | member | 200 `{sessions:[...]}` with area, status, harness, last activity | 404 |
 | `POST /api/spaces/{id}/plan` `{body}` | owner, contributor | 200 draft plan version | 404, 403 viewer, 400 blank body |
 | `POST /api/spaces/{id}/plan/{version}/approve` | owner | 200 `{status:"approved"}` | 404, 403, 409 not an approvable draft or stale |
@@ -244,10 +272,12 @@ Scalars cross JSON as strings (versions, timestamps are epoch-ms strings).
   space with more history shows its most recent 500 (the older rows stay in the
   database; there is no paging yet). There is no per-space proposal count limit.
 
+- **Removing a member does not detach their sessions** (see Roles): the sessions
+  stay in the space, owned by someone who can no longer see it.
+
 Deferred by the design (not built): roles beyond owner approval, structured
 decision records with integrations, spawn-session automation, non-supported
-harnesses, per-user lead-view settings. Not built either: removing members,
-changing roles, moving a space to `done`/`archived` over HTTP.
+harnesses, per-user lead-view settings, ownership transfer.
 
 ## Verifying
 
@@ -255,7 +285,9 @@ changing roles, moving a space to `done`/`archived` over HTTP.
 Postgres and prints `spaces: ok` on success: create a space, see the gate refuse
 a backend session, save and approve a plan, create a session, raise a contract
 proposal through the callback route, decide it, and check the contract went from
-version 0 to 1. Without a Docker host a session has no callback token, so the
+version 0 to 1; it then changes a member's role, removes that member, and moves the
+space `done`, back to `active` and to `archived` (a second member is seeded with
+`psql`, since there is no second signed-in user). Without a Docker host a session has no callback token, so the
 script writes the SHA-256 of a token it chose into `session_routes.callback_token_hash`
 with `psql` (the same column and hash `scripts/e2e-http.sh` uses; this script
 UPDATEs the route row the new session already has, where e2e-http.sh INSERTs

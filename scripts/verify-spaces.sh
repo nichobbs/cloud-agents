@@ -14,6 +14,8 @@
 #      second decision is 409
 #   8. assert the contract version went 0 -> 1 and that the agent sees it
 #      through space_check_decisions
+#   9. as owner: change a member's role, remove the member, and move the space
+#      done -> active -> archived (a second member is seeded with psql)
 # Ends with the line `spaces: ok`; any failure prints `spaces: FAIL ...` to
 # stderr and exits non-zero (set -euo pipefail).
 #
@@ -171,5 +173,68 @@ assert_eq "$(field .latest.proposalId 'contract proposal')" "$PROPOSAL" "the ver
 call POST "/api/sessions/${SESSION}/callbacks/space/check-decisions" '{"sinceVersion":0}' "$CALLBACK_TOKEN"
 expect 200 "agent calls space_check_decisions"
 assert_eq "$(printf '%s' "$BODY" | jq -er '.reply | fromjson | .contractVersion')" 1 "agent sees contract version 1"
+
+# 9. manage members and status (owner only). There is no member-list route and
+# no second signed-in user here, so a second member is seeded with psql (more
+# TEST SCAFFOLDING, like step 5): one space_members row under the caller's
+# tenant, written the way the store writes it (the tenant and user settings are
+# set for the transaction, so the tenant_id default and row-level security apply).
+call GET "/api/spaces/${SPACE}"
+expect 200 "get space for the owner id"
+OWNER_ID=$(field .ownerUserId "owner user id")
+TENANT=$(psql "$LYRIC_CONFIG_DB_CONNECTION_URL" -X -q -At -v ON_ERROR_STOP=1 \
+  -c "SELECT tenant_id FROM session_routes WHERE session_id = '${SESSION}'") \
+  || fail "could not read the session's tenant"
+[ -n "$TENANT" ] || fail "no tenant for the session route"
+MEMBER="verify-member-${STAMP}"
+psql "$LYRIC_CONFIG_DB_CONNECTION_URL" -X -q -At -v ON_ERROR_STOP=1 >/dev/null <<SQL || fail "could not seed the second member"
+BEGIN;
+SELECT set_config('app.current_tenant', '${TENANT}', true), set_config('app.current_user', '${OWNER_ID}', true);
+INSERT INTO space_members (space_id, user_id, role) VALUES ('${SPACE}', '${MEMBER}', 'contributor');
+COMMIT;
+SQL
+echo "ok   scaffolding: second member seeded"
+
+call POST "/api/spaces/${SPACE}/members/${MEMBER}/role" '{"role":"owner"}'
+expect 400 "role change to owner is refused"
+call POST "/api/spaces/${SPACE}/members/${MEMBER}/role" '{"role":"viewer"}'
+expect 200 "owner demotes the member to viewer"
+assert_eq "$(field .role 'new role')" viewer "the answer carries the new role"
+call POST "/api/spaces/${SPACE}/members/${OWNER_ID}/role" '{"role":"viewer"}'
+expect 409 "an owner's role cannot be changed"
+call POST "/api/spaces/${SPACE}/members/nobody-${STAMP}/role" '{"role":"viewer"}'
+expect 404 "role change for a non-member"
+call DELETE "/api/spaces/${SPACE}/members/${OWNER_ID}"
+expect 409 "the owner cannot be removed"
+call DELETE "/api/spaces/${SPACE}/members/${MEMBER}"
+expect 200 "owner removes the member"
+call DELETE "/api/spaces/${SPACE}/members/${MEMBER}"
+expect 404 "removing the same member again"
+
+# a fresh space is still in planning: the status route cannot skip the plan gate
+call POST /api/spaces "{\"name\":\"verify-spaces status ${STAMP}\",\"sourceRef\":\"\"}"
+expect 200 "create a second space"
+PLANNING=$(field .id "second space id")
+call POST "/api/spaces/${PLANNING}/status" '{"status":"active"}'
+expect 409 "planning -> active by hand is refused"
+case "$BODY" in *"approve a plan first"*) echo "ok   message is 'approve a plan first'" ;; *) fail "planning -> active message: $BODY" ;; esac
+call POST "/api/spaces/${PLANNING}/status" '{"status":"paused"}'
+expect 400 "unknown status"
+
+call POST "/api/spaces/${SPACE}/status" '{"status":"done"}'
+expect 200 "active -> done"
+assert_eq "$(field .status 'status')" done "the answer carries the status"
+call POST /api/sessions "$SESSION_BODY"
+expect 409 "a done space refuses new sessions"
+call POST "/api/spaces/${SPACE}/status" '{"status":"done"}'
+expect 409 "same status"
+call POST "/api/spaces/${SPACE}/status" '{"status":"active"}'
+expect 200 "done -> active (reopen)"
+call POST "/api/spaces/${SPACE}/status" '{"status":"archived"}'
+expect 200 "active -> archived"
+call POST "/api/spaces/${SPACE}/status" '{"status":"active"}'
+expect 409 "nothing leaves archived"
+call GET "/api/spaces/${SPACE}"
+assert_eq "$(field .status 'status')" archived "the space is archived"
 
 echo "spaces: ok"
