@@ -129,6 +129,7 @@ output_assembly = "CloudAgents.dll"
 "CloudAgents.Proxy"    = "src/handlers/proxy.l"
 "CloudAgents.Highlights" = "src/handlers/highlights.l"
 "CloudAgents.Groups"   = "src/handlers/groups.l"
+"CloudAgents.Spaces"   = "src/handlers/spaces.l"
 "CloudAgents.Jobs"     = "src/handlers/jobs.l"
 "CloudAgents.Search"   = "src/handlers/search.l"
 "CloudAgents.OpenPr"   = "src/handlers/open_pr.l"
@@ -225,6 +226,7 @@ output_assembly = "CloudAgents.dll"
 "CloudAgents.PgStoreJobsTests" = "tests/pgstore_jobs_tests.l"
 "CloudAgents.PgStoreLedgerTests" = "tests/pgstore_ledger_tests.l"
 "CloudAgents.PgStoreSpacesTests" = "tests/pgstore_spaces_tests.l"
+"CloudAgents.SpacesHandlersTests" = "tests/spaces_handlers_tests.l"
 
 [nuget]
 # Ecosystem libraries float to the latest release ("*"), in lockstep with the

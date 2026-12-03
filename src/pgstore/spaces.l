@@ -235,6 +235,45 @@ pub func listSpaceSessions(
   return Ok(value = acc)
 }
 
+/// An attached session as the space's session list shows it. `lastActivity` is
+/// the session's last message time (epoch millis text), the same value the
+/// session list orders by.
+@generate(Json)
+pub record SpaceSessionRow {
+  pub sessionId: String
+  pub area: String
+  pub status: String
+  pub harness: String
+  pub lastActivity: String
+}
+
+/// The sessions attached to the space with their status, harness and last
+/// activity (empty for a non-member caller: the membership test is in the SQL,
+/// and the session rows are read through the space link, not by owner).
+pub func listSpaceSessionRows(
+  spaceId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[slice[SpaceSessionRow], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT x.session_id AS session_id, x.area AS area, s.status AS status, s.harness AS harness, " + CloudAgents.Pg.msOut("s.last_message_at") + " AS last_activity FROM space_sessions x " + "JOIN sessions s ON s.tenant_id = x.tenant_id AND s.id = x.session_id " + "WHERE x.space_id = @p0 AND EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = x.tenant_id " + "AND me.space_id = x.space_id AND me.user_id = @p1) ORDER BY s.last_message_at DESC, x.session_id COLLATE \"C\"", [spaceId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  var acc: slice[SpaceSessionRow] = []
+  for r in rows {
+    acc = acc.append(
+      SpaceSessionRow(
+        sessionId = CloudAgents.PgStore.col(r, "session_id"),
+        area = CloudAgents.PgStore.col(r, "area"),
+        status = CloudAgents.PgStore.col(r, "status"),
+        harness = CloudAgents.PgStore.col(r, "harness"),
+        lastActivity = CloudAgents.PgStore.col(r, "last_activity")
+      )
+    )
+  }
+  return Ok(value = acc)
+}
+
 /// The id of the space the session is attached to, when the caller is a member of it.
 pub func spaceOfSession(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope

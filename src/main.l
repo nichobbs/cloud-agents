@@ -10,6 +10,7 @@ import CloudAgents.Crypto
 import CloudAgents.Docker
 import CloudAgents.GraphIngestDrain
 import CloudAgents.Groups
+import CloudAgents.Spaces
 import CloudAgents.Handlers
 import CloudAgents.Highlights
 import CloudAgents.Interactions
@@ -1920,6 +1921,74 @@ impl Web.Handler for RouteLedgerCallback {
   }
 }
 
+// Feature spaces (part 1): spaces, members and attached sessions. Every
+// response is JSON text built by the handler; a non-member always gets 404.
+record RouteCreateSpace {
+}
+
+impl Web.Handler for RouteCreateSpace {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.CreateSpaceRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.createSpaceHandler(decoded))
+  }
+}
+
+record RouteListSpaces {
+}
+
+impl Web.Handler for RouteListSpaces {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.listSpacesHandler())
+  }
+}
+
+record RouteGetSpace {
+}
+
+impl Web.Handler for RouteGetSpace {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.getSpaceHandler(pparam(req, "id")))
+  }
+}
+
+record RouteAddSpaceMember {
+}
+
+impl Web.Handler for RouteAddSpaceMember {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.AddMemberRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.addMemberHandler(pparam(req, "id"), decoded))
+  }
+}
+
+record RouteAttachSpaceSession {
+}
+
+impl Web.Handler for RouteAttachSpaceSession {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.AttachSessionRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.attachSessionHandler(pparam(req, "id"), decoded))
+  }
+}
+
+record RouteListSpaceSessions {
+}
+
+impl Web.Handler for RouteListSpaceSessions {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.listSpaceSessionsHandler(pparam(req, "id")))
+  }
+}
+
 record RouteGetLedger {
 }
 
@@ -3038,6 +3107,14 @@ pub func main(): Unit {
   router = Web.addPost(router, "/api/sessions/{id}/ledger/items", RouteAddLedgerItems())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/item-state", RouteLedgerItemState())
   router = Web.addGet(router, "/api/ledger/inbox", RouteLedgerInbox())
+
+  // Feature spaces (part 1).
+  router = Web.addPost(router, "/api/spaces", RouteCreateSpace())
+  router = Web.addGet(router, "/api/spaces", RouteListSpaces())
+  router = Web.addGet(router, "/api/spaces/{id}", RouteGetSpace())
+  router = Web.addPost(router, "/api/spaces/{id}/members", RouteAddSpaceMember())
+  router = Web.addPost(router, "/api/spaces/{id}/sessions", RouteAttachSpaceSession())
+  router = Web.addGet(router, "/api/spaces/{id}/sessions", RouteListSpaceSessions())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/sync", RouteLedgerSessionSync())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/observe", RouteObserveNow())
   router = Web.addGet(router, "/api/sessions/{id}/ledger/observer", RouteObserverStatus())
