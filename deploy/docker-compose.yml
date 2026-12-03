@@ -1,8 +1,8 @@
 # Phase 5 deployment topology for a single VM.
 #
-# The api service talks to the host Docker daemon (via the mounted socket) to
-# launch ephemeral runner containers, so it must run with access to
-# /var/run/docker.sock. Caddy terminates TLS and reverse-proxies to the api and
+# The api service launches ephemeral runner containers through the `docker-proxy` service,
+# which alone holds /var/run/docker.sock and enforces the runner isolation policy
+# (docs/runner-isolation.md). Caddy terminates TLS and reverse-proxies to the api and
 # frontend (see deploy/Caddyfile).
 
 services:
@@ -125,19 +125,119 @@ services:
       # re-allows it).
       - CLOUD_AGENTS_MAINTENANCE_TOKEN=${CLOUD_AGENTS_MAINTENANCE_TOKEN:?set CLOUD_AGENTS_MAINTENANCE_TOKEN in .env}
       - CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN=${CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN:-}
+      # The mediating Docker proxy (docs/runner-isolation.md): the Lyric client reads the first, the
+      # Docker CLI (`docker volume rm` for a deleted session's workspace) reads the second.
+      - CLOUD_AGENTS_DOCKER_TCP_HOST=docker-proxy:2375
+      - DOCKER_HOST=tcp://docker-proxy:2375
+      # Whether a cloned repository's own .mcp.json is trusted (docs/runner-isolation.md):
+      # profile (the default: a profile opts in), always, or never.
+      - CLOUD_AGENTS_REPO_MCP_TRUST=${CLOUD_AGENTS_REPO_MCP_TRUST:-}
       # The Postgres service role (docs/phase11-postgres-tenancy.md §5.1),
       # where every store lives. Startup checks that the role cannot bypass
       # row-level security, that the provisioned roles exist and that the
       # schema is migrated, and refuses to start otherwise.
       - LYRIC_CONFIG_DB_CONNECTION_URL=postgres://cloudagents_app:${CLOUD_AGENTS_PG_APP_PASSWORD:?set CLOUD_AGENTS_PG_APP_PASSWORD in .env}@postgres:5432/cloudagents
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
       - user_data:/user-home
       - ${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}:${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}
+    # The API holds no Docker socket and does not run as root (docs/runner-isolation.md): it
+    # talks to the mediating proxy below, which creates only policy-conforming runner
+    # containers, over a network only the two of them are on.
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - default
+      - docker_control
     depends_on:
       migrate:
         condition: service_completed_successfully
+      init-data:
+        condition: service_completed_successfully
+      docker-proxy:
+        condition: service_healthy
     restart: unless-stopped
+
+  # The ONLY service with the Docker socket (docs/runner-isolation.md). It exposes just the
+  # calls the API makes, rewrites every container-create body to the isolation policy
+  # (dropped capabilities, no-new-privileges, memory, CPU and PID limits, no host binds, no
+  # privileged mode, the runner images only) and refuses everything else. Limits and the
+  # allowlists are tuned in deploy/docker-proxy/policy.json or with the DOCKER_PROXY_*
+  # variables in .env. It runs non-root (reaching the socket through the socket's group:
+  # set CLOUD_AGENTS_DOCKER_GID to the output of `stat -c %g /var/run/docker.sock`),
+  # read-only, with no capabilities, on a network with nothing but the API.
+  docker-proxy:
+    build:
+      context: ./docker-proxy
+    user: "10002:10002"
+    group_add:
+      - "${CLOUD_AGENTS_DOCKER_GID:-999}"
+    environment:
+      - DOCKER_PROXY_MEMORY=${DOCKER_PROXY_MEMORY:-}
+      - DOCKER_PROXY_CPUS=${DOCKER_PROXY_CPUS:-}
+      - DOCKER_PROXY_PIDS=${DOCKER_PROXY_PIDS:-}
+      - DOCKER_PROXY_READONLY_ROOTFS=${DOCKER_PROXY_READONLY_ROOTFS:-}
+      # The networks a runner may join: the default bridge and "none" (the explicit `full`
+      # policy and full isolation), the restricted egress network, and the callback network
+      # when one is configured.
+      - DOCKER_PROXY_ALLOWED_NETWORKS=default,none,${CLOUD_AGENTS_RESTRICTED_NETWORK:-cloud-agents-egress}${CLOUD_AGENTS_CALLBACK_NETWORK:+,${CLOUD_AGENTS_CALLBACK_NETWORK}}
+      # The only host paths a runner may mount, read-only: chat attachments (a directory the proxy checks
+      # for symlinks, hence the mount below) and the corporate CA bundle (NODE_EXTRA_CA_CERTS: an exact
+      # file, which must live outside the data directory).
+      - DOCKER_PROXY_ALLOWED_HOST_RO_DIRS=${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}/attachments
+      - DOCKER_PROXY_ALLOWED_HOST_RO_FILES=${NODE_EXTRA_CA_CERTS:-}
+      - DOCKER_PROXY_ALLOWED_IMAGES=${DOCKER_PROXY_ALLOWED_IMAGES:-}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      # The attachments directory the API writes, read-only and at the same path as on the host, so the
+      # proxy can refuse a bind whose path goes through a symlink the API planted.
+      - ${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}/attachments:${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}/attachments:ro
+    depends_on:
+      init-data:
+        condition: service_completed_successfully
+    networks:
+      - docker_control
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    # Each connection is a thread and every thread counts as a PID: 64 connections, up to 64 client
+    # watchdogs for streaming calls, the main thread and the interpreter's own: 256 leaves headroom.
+    pids_limit: 256
+    restart: unless-stopped
+
+  # One-shot: the API runs as uid 10001 and writes artifacts and attachments under
+  # CLOUD_AGENTS_DATA_DIR, a host directory created by an earlier (root) install. Make its two
+  # subdirectories writable by that uid and keep the directory ITSELF root-owned: the API can then
+  # create entries inside attachments/ but cannot replace attachments/ with a symlink to somewhere
+  # else (the proxy's symlink check depends on that). Then exit; the API starts after it.
+  init-data:
+    image: busybox:1.37
+    user: "0:0"
+    command:
+      - sh
+      - -c
+      - mkdir -p "$$DATA_DIR/artifacts" "$$DATA_DIR/attachments" && chown -R 10001:10001 "$$DATA_DIR/artifacts" "$$DATA_DIR/attachments" && chown 0:0 "$$DATA_DIR" && chmod 755 "$$DATA_DIR"
+    environment:
+      - DATA_DIR=${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}
+    volumes:
+      - ${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}:${CLOUD_AGENTS_DATA_DIR:-/var/lib/cloud-agents}
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    restart: "no"
 
   # Postgres (docs/phase11-postgres-tenancy.md §8). On first start with an
   # empty volume, deploy/postgres/init.sh runs provision.sql to create the
@@ -289,6 +389,9 @@ networks:
     internal: true
   # The proxy's way out.
   egress_out: {}
+  # INTERNAL: the API and the Docker proxy, nothing else (no runner, no database, no internet).
+  docker_control:
+    internal: true
 
 volumes:
   user_data:

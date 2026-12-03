@@ -424,3 +424,13 @@ test "callbackUnreachableWarning fires only for a restricted session with callba
   assertEqual(callbackUnreachableWarning("full", true, ""), "", "full reaches host.docker.internal; no warning")
   assertEqual(callbackUnreachableWarning("none", true, ""), "", "none has its own callback network rule; no warning here")
 }
+
+test "the startup line says whether the API talks to the Docker proxy or straight to the socket" {
+  val proxied = dockerTransportBanner(Some(value = "docker-proxy:2375"))
+  assertTrue(proxied.contains("tcp://docker-proxy:2375"), "names the proxy address: " + proxied)
+  assertFalse(proxied.contains("WARNING"), "not a warning")
+  val direct = dockerTransportBanner(None)
+  assertTrue(direct.startsWith("WARNING"), "a direct socket is a warning: " + direct)
+  assertTrue(direct.contains("privileged"), "and says why")
+  assertTrue(dockerTransportBanner(Some(value = "")).startsWith("WARNING"), "an empty value is the socket too")
+}

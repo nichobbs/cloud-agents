@@ -268,6 +268,26 @@ pub async func createRunnerContainer(
     }
   }
 
+  // Whether the cloned repository's own .mcp.json is trusted (docs/runner-isolation.md): off
+  // unless the deployment says `always` or the session's profile opts in (and the deployment
+  // does not say `never`). The entrypoint reads CLOUD_AGENTS_TRUST_REPO_MCP=1, nothing else.
+  val repoMcpSetting = match Std.Environment.getVar("CLOUD_AGENTS_REPO_MCP_TRUST") {
+    case Ok(v) -> v
+    case Err(_) -> ""
+  }
+  var profileTrustsRepoMcp = false
+  if not isObserver and profileId.length > 0 {
+    match CloudAgents.Repository.profileRepoMcpTrust(CloudAgents.Pg.personalScope(userId), profileId) {
+      case Ok(b) -> {
+        profileTrustsRepoMcp = b
+      }
+      case Err(e) -> println(
+        "WARNING: could not read the repository-MCP trust of a profile (treated as off): " + CloudAgents.Db.dbErrorMessage(e)
+      )
+    }
+  }
+  envs = CloudAgents.RunnerEnv.withRepoMcpTrust(envs, CloudAgents.RunnerEnv.repoMcpTrusted(repoMcpSetting, profileTrustsRepoMcp))
+
   // Which credentials reach the runner (docs/runner-credentials.md). In order: decide
   // the mode, decide the repository credential (a per-run GitHub App installation
   // token restricted to the session's repositories, or today's vault token where the
@@ -618,7 +638,7 @@ pub async func stopRunnerContainerWithGrace(
     case Ok(_) -> Ok(value = ())
     case Err(e) -> {
       println("WARNING: failed to stop container " + containerId + ": " + e.message)
-      return Err(error = "Failed to stop container: " + e.message)
+      return Err(error = "Failed to stop container: " + e.message + CloudAgents.DockerPolicy.unlabelledContainerHint(e.statusCode))
     }
   }
 }
@@ -747,7 +767,7 @@ pub async func deleteRunnerContainer(client: in DockerClient, containerId: in St
       if CloudAgents.DockerPolicy.containerAlreadyGone(e.statusCode) {
         Ok(value = ())
       } else {
-        Err(error = "Failed to delete container: " + e.message)
+        Err(error = "Failed to delete container: " + e.message + CloudAgents.DockerPolicy.unlabelledContainerHint(e.statusCode))
       }
     }
   }
@@ -1831,13 +1851,12 @@ async func terminateSessionContainerAsync(containerId: in String, graceSec: in I
 
 /// Delete named workspace volume asynchronously.
 pub func deleteWorkspaceVolume(userId: in String, sessionId: in String): Result[Unit, String] {
-  var volName = ""
-  if userId.length == 0 or userId == "default" {
-    volName = "session-" + sessionId + "-workspace"
-  } else {
-    volName = "session-" + userId + "-" + sessionId + "-workspace"
+  // The name goes to a shell-out, so both ids are validated (pure, tested) and the name follows `--`.
+  val name = match CloudAgents.DockerPolicy.workspaceVolumeName(userId, sessionId) {
+    case Some(n) -> n
+    case None -> return Err(error = "refusing to remove a volume: unsafe session or user id")
   }
-  val _ = processStart("docker", "volume rm " + volName)
+  val _ = processStart("docker", CloudAgents.DockerPolicy.volumeRmArgs(name))
   return Ok(value = ())
 }
 

@@ -1112,6 +1112,19 @@ pub func enabledToolsForProfile(
   return CloudAgents.PgStore.Library.enabledToolsForProfile(sc, profileId)
 }
 
+/// Whether the profile opts in to trusting the cloned repository's `.mcp.json`.
+pub func profileRepoMcpTrust(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String
+): Result[Bool, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Library.profileRepoMcpTrust(sc, profileId)
+}
+
+pub func setProfileRepoMcpTrust(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String, trust: in Bool
+): Result[Int, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Library.setProfileRepoMcpTrust(sc, profileId, trust)
+}
+
 /// The setup script to pass to a profile's session container: "" for no
 /// profile, one that no longer resolves, or one without a script. Unlike
 /// credentials, a dangling profile reference needs no fail-closed handling

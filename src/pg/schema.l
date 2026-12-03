@@ -61,12 +61,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0008_kill_switch", statements = killSwitchStatements()),
     PgMigration(version = "0009_web_sessions", statements = webSessionStatements()),
     PgMigration(version = "0010_run_credential_grants", statements = runCredentialGrantStatements()),
-    PgMigration(version = "0011_run_credential_grants_fallback", statements = runCredentialGrantFallbackStatements())
+    PgMigration(version = "0011_run_credential_grants_fallback", statements = runCredentialGrantFallbackStatements()),
+    PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0011_run_credential_grants_fallback"
+  return "0012_profile_repo_mcp_trust"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1235,4 +1236,10 @@ func runCredentialGrantFallbackStatements(): slice[String] {
     "ALTER TABLE public.run_credential_grants ADD COLUMN app_fallback text NOT NULL DEFAULT '' " +
       "CHECK (app_fallback IN ('', 'not_configured', 'no_installation', 'repos_not_covered'))"
   ]
+}
+
+/// Migration 0012: whether a profile's sessions trust the cloned repository's own `.mcp.json`
+/// (docs/runner-isolation.md). Off by default, for every existing profile too.
+func profileRepoMcpTrustStatements(): slice[String] {
+  return ["ALTER TABLE public.profiles ADD COLUMN trust_repo_mcp boolean NOT NULL DEFAULT false"]
 }

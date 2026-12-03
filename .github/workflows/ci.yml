@@ -96,6 +96,10 @@ jobs:
             scripts/test-mcp-server-injection.sh \
             scripts/test-branch-policy-inject.sh \
             scripts/test-register-callbacks-mcp.sh \
+            scripts/test-repo-mcp-trust.sh \
+            docker/repo-mcp-trust.sh \
+            scripts/check-docker-proxy.sh \
+            scripts/check-git-credential-scope.sh \
             scripts/test-restore-claude-credentials.sh \
             scripts/test-claude-login-readback.sh \
             scripts/check-shim-stage-sync.sh \
@@ -214,6 +218,17 @@ jobs:
       # Docker, no real `claude`/`runuser` needed.
       - name: Test entrypoint.sh session-resume logic
         run: ./scripts/test-entrypoint-session-resume.sh
+
+      # The mediating Docker proxy (docs/runner-isolation.md): policy, endpoint allowlist and the proxy end
+      # to end against a fake daemon. Standard library only; the live checks against a real dockerd are the
+      # docker-proxy job in docker-build-ci.yml.
+      - name: Test the Docker proxy
+        run: python3 -m unittest test_policy test_proxy
+        working-directory: deploy/docker-proxy
+
+      # docker/repo-mcp-trust.sh (a cloned repository's .mcp.json is not trusted unless the session says so).
+      - name: Test repository MCP trust rendering
+        run: ./scripts/test-repo-mcp-trust.sh
 
       # Regression tests for the per-harness instruction rendering
       # (docker/render-branch-policy.sh, #732) and the cloud-agents MCP shim

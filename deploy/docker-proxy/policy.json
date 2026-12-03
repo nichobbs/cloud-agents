@@ -1,0 +1,9 @@
+{
+  "memory": "4g",
+  "cpus": "2",
+  "pids": "512",
+  "images": "claude-code:base,codex:base,opencode:base,gemini:base,antigravity:base",
+  "networks": "default,none",
+  "readonly_rootfs": "0",
+  "cap_add": "CHOWN,DAC_OVERRIDE,FOWNER,SETUID,SETGID"
+}

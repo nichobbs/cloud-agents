@@ -359,6 +359,39 @@ pub func setupScriptForProfile(
   }
 }
 
+/// Whether a profile opts in to trusting the cloned repository's own `.mcp.json`
+/// (docs/runner-isolation.md). False for no profile and for one that does not resolve.
+pub func profileRepoMcpTrust(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String
+): Result[Bool, CloudAgents.Db.DbError] {
+  if profileId.length == 0 {
+    return Ok(value = false)
+  }
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT trust_repo_mcp::text AS t FROM profiles WHERE id = @p0 AND user_id = @p1", [profileId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = false)
+  }
+  return Ok(value = CloudAgents.PgStore.col(rows[0], "t") == "true")
+}
+
+/// Set a profile's repository-MCP trust; the rows affected (0 = not found or not the caller's).
+pub func setProfileRepoMcpTrust(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String, trust: in Bool
+): Result[Int, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val n = CloudAgents.PgStore.ex(u, "UPDATE profiles SET trust_repo_mcp = @p2::boolean WHERE id = @p0 AND user_id = @p1", [profileId, sc.userId, if trust { "true" } else { "false" }])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = n)
+}
+
 /// The delegation allowlist a session's profile carries: "" (no limit) for no
 /// profile or one without a list. A profile that no longer resolves gets
 /// "none:", which matches no harness, consistent with credentials failing
