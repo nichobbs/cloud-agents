@@ -13,6 +13,10 @@ import Std.Uuid
 import CloudAgents.Pg
 import CloudAgents.Pg.Migrate
 import CloudAgents.Pg.Schema
+import CloudAgents.Scope.{TenantScope}
+import CloudAgents.Spaces.Model
+import CloudAgents.PgStore.Spaces
+import CloudAgents.Db
 
 func live(): Bool {
   val ok = CloudAgents.Pg.serviceConfigured() and
@@ -226,4 +230,160 @@ test "Test space tables refuse values outside the model vocabularies" {
     execFails(a, "INSERT INTO public.space_sessions (space_id, session_id) VALUES ('sp2', @p0)", [sid]),
     "a session cannot join two spaces"
   )
+}
+
+/// A second user in the same tenant as `sc`.
+func otherUser(sc: in CloudAgents.Pg.TenantScope): CloudAgents.Pg.TenantScope {
+  return CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "gh-spc-" + uid())
+}
+
+func okSpace(r: in Result[CloudAgents.Spaces.Model.Space, CloudAgents.Db.DbError]): CloudAgents.Spaces.Model.Space {
+  return match r {
+    case Ok(v) -> v
+    case Err(e) -> panic("store error: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func has(xs: in slice[String], x: in String): Bool {
+  for v in xs {
+    if v == x {
+      return true
+    }
+  }
+  return false
+}
+
+test "Test createSpace makes the caller owner and status planning" {
+  if not live() {
+    return
+  }
+  migrate()
+  val sc = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("Checkout", "owner/repo", sc))
+  assertEqual(sp.status, "planning", "status")
+  assertEqual(sp.ownerUserId, sc.userId, "owner")
+  assertEqual(sp.sourceRef, "owner/repo", "source ref")
+  val role = match CloudAgents.PgStore.Spaces.memberRole(sp.id, sc) {
+    case Ok(r) -> r
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(match role { case Some(r) -> r; case None -> "none" }, "owner", "caller is owner member")
+  val members = match CloudAgents.PgStore.Spaces.listMembers(sp.id, sc) {
+    case Ok(m) -> m
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(toString(members.length), "1", "one member")
+}
+
+test "Test listSpaces returns only spaces the caller belongs to" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val b = otherUser(a)
+  val mine = okSpace(CloudAgents.PgStore.Spaces.createSpace("Mine", "", a))
+  val theirs = okSpace(CloudAgents.PgStore.Spaces.createSpace("Theirs", "", b))
+  val shared = okSpace(CloudAgents.PgStore.Spaces.createSpace("Shared", "", b))
+  match CloudAgents.PgStore.Spaces.addMember(shared.id, a.userId, "viewer", b) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val rows = match CloudAgents.PgStore.Spaces.listSpaces(a) {
+    case Ok(r) -> r
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  var ids: slice[String] = []
+  for s in rows {
+    ids = ids.append(s.id)
+  }
+  assertEqual(toString(rows.length), "2", "own + shared")
+  assertTrue(has(ids, mine.id), "has mine")
+  assertTrue(has(ids, shared.id), "has shared")
+  assertTrue(not has(ids, theirs.id), "no theirs")
+}
+
+test "Test removeMember refuses the last owner" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val b = otherUser(a)
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  val refused = match CloudAgents.PgStore.Spaces.removeMember(sp.id, a.userId, a) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(not refused, "last owner cannot be removed")
+  match CloudAgents.PgStore.Spaces.addMember(sp.id, b.userId, "contributor", a) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val removed = match CloudAgents.PgStore.Spaces.removeMember(sp.id, b.userId, a) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(removed, "a contributor can be removed")
+  val gone = match CloudAgents.PgStore.Spaces.memberRole(sp.id, b) {
+    case Ok(r) -> r
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(isNone(gone), "removed member has no role")
+}
+
+test "Test attachSession refuses a session already attached to a space" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val s1 = okSpace(CloudAgents.PgStore.Spaces.createSpace("One", "", a))
+  val s2 = okSpace(CloudAgents.PgStore.Spaces.createSpace("Two", "", a))
+  val sid = "sess-" + uid()
+  val first = match CloudAgents.PgStore.Spaces.attachSession(s1.id, sid, "backend", a) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(first, "first attach succeeds")
+  val second = match CloudAgents.PgStore.Spaces.attachSession(s2.id, sid, "", a) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(not second, "second attach refused")
+  val of = match CloudAgents.PgStore.Spaces.spaceOfSession(sid, a) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(match of { case Some(v) -> v; case None -> "none" }, s1.id, "still in first space")
+  val list = match CloudAgents.PgStore.Spaces.listSpaceSessions(s1.id, a) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(toString(list.length), "1", "one session")
+  assertEqual(list[0].area, "backend", "area kept")
+}
+
+test "Test getSpace returns None for a non-member in the same tenant" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val b = otherUser(a)
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  val seen = match CloudAgents.PgStore.Spaces.getSpace(sp.id, b) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(isNone(seen), "non-member sees nothing")
+  match CloudAgents.PgStore.Spaces.setSpaceStatus(sp.id, "active", a) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val mine = match CloudAgents.PgStore.Spaces.getSpace(sp.id, a) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(match mine { case Some(v) -> v.status; case None -> "none" }, "active", "status updated")
 }
