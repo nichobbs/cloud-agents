@@ -62,12 +62,24 @@ describe('useSpace', () => {
     vi.useFakeTimers();
     mockAll();
     vi.mocked(api.listSpaceSessions).mockResolvedValue([
-      { id: 's1', title: 't', status: 'running', ownerUserId: 'u1', createdAt: '1', updatedAt: '1' },
+      { sessionId: 's1', area: 'api', status: 'running', harness: 'claude', lastActivity: '1' },
     ]);
     renderHook(() => useSpace('sp1'));
     await vi.advanceTimersByTimeAsync(0);
     const afterMount = vi.mocked(api.getSpace).mock.calls.length;
     await vi.advanceTimersByTimeAsync(SPACE_POLL_ACTIVE_MS);
+    expect(vi.mocked(api.getSpace).mock.calls.length).toBe(afterMount + 1);
+  });
+
+  it('does not poll at 5s while idle (15s cadence)', async () => {
+    vi.useFakeTimers();
+    mockAll();
+    renderHook(() => useSpace('sp1'));
+    await vi.advanceTimersByTimeAsync(0);
+    const afterMount = vi.mocked(api.getSpace).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(SPACE_POLL_ACTIVE_MS);
+    expect(vi.mocked(api.getSpace).mock.calls.length).toBe(afterMount);
+    await vi.advanceTimersByTimeAsync(SPACE_POLL_IDLE_MS - SPACE_POLL_ACTIVE_MS);
     expect(vi.mocked(api.getSpace).mock.calls.length).toBe(afterMount + 1);
   });
 

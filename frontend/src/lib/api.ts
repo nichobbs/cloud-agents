@@ -4,8 +4,7 @@ import type { Attachment, AttachmentInput, Comment, Credential, Highlight, McpSe
 import { getStoredOrgId, storeOrgId } from './activeOrg';
 import { getCsrfToken, isSignedIn, sessionEnded, setReturnPath } from './auth';
 import type { EntryDetail, InboxEntry, LedgerFeedback, LedgerSnapshot, LedgerSyncReport, ObserverSettings, ObserverStatus, WorkItem } from './ledger';
-
-import type { ContractVersion, NeedsYouItem, PlanVersion, Proposal, Space, SpaceSessionSummary } from './spaces';
+import type { ContractHistory, NeedsYouItem, PlanHistory, PlanVersion, Proposal, Space, SpaceSessionSummary } from './spaces';
 
 const BASE = (import.meta.env['VITE_API_URL'] as string | undefined) ?? '';
 
@@ -673,11 +672,7 @@ export const api = {
     if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   },
 
-  // ─── Session highlights (summarizer-extracted notable items) ────────────────
-
-  // ─── Session ledger (docs/session-ledger.md) ─────────────────────────────────
-
-  // ---- Feature spaces ----
+  // ─── Feature spaces ──────────────────────────────────────────────────────────
 
   listSpaces: async (): Promise<Space[]> => {
     const res = await apiFetch(`${BASE}/api/spaces`, { headers: authHeaders() });
@@ -716,16 +711,16 @@ export const api = {
     return body.items ?? [];
   },
 
-  getPlan: async (id: string): Promise<PlanVersion> => {
+  getPlan: async (id: string): Promise<PlanHistory> => {
     const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/plan`, { headers: authHeaders() });
     if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
-    return (await res.json()) as PlanVersion;
+    return (await res.json()) as PlanHistory;
   },
 
-  getContract: async (id: string): Promise<ContractVersion> => {
+  getContract: async (id: string): Promise<ContractHistory> => {
     const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/contract`, { headers: authHeaders() });
     if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
-    return (await res.json()) as ContractVersion;
+    return (await res.json()) as ContractHistory;
   },
 
   listProposals: async (id: string, status = ''): Promise<Proposal[]> => {
@@ -736,7 +731,7 @@ export const api = {
     return body.proposals ?? [];
   },
 
-  decideProposal: async (id: string, pid: string, decision: string, reason: string): Promise<Proposal> => {
+  decideProposal: async (id: string, pid: string, decision: 'approved' | 'rejected', reason: string): Promise<Proposal> => {
     const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/proposals/${encodeURIComponent(pid)}/decide`, {
       method: 'POST',
       headers: { ...authHeaders(), 'Content-Type': 'application/json' },
@@ -755,12 +750,14 @@ export const api = {
     return (await res.json()) as PlanVersion;
   },
 
-  pauseSession: async (id: string, sid: string): Promise<void> => {
+  /** Answers whether a run was active when it was cancelled. */
+  pauseSession: async (id: string, sid: string): Promise<{ active: 'true' | 'false' }> => {
     const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sid)}/pause`, {
       method: 'POST',
       headers: authHeaders(),
     });
     if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    return (await res.json()) as { active: 'true' | 'false' };
   },
 
   redirectSession: async (id: string, sid: string, body: string): Promise<void> => {
@@ -771,6 +768,10 @@ export const api = {
     });
     if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
   },
+
+  // ─── Session highlights (summarizer-extracted notable items) ────────────────
+
+  // ─── Session ledger (docs/session-ledger.md) ─────────────────────────────────
 
   /** The session ledger; with `after` (a previous `cursor`) only what changed
    *  since. */

@@ -16,39 +16,57 @@ export interface Space {
 }
 
 export interface SpaceSessionSummary {
-  id: string;
-  title: string;
+  sessionId: string;
+  area: string;
   status: string;
-  ownerUserId: string;
-  createdAt: string;
-  updatedAt: string;
+  harness: string;
+  lastActivity: string;
 }
 
 export interface PlanVersion {
+  spaceId: string;
   version: string;
-  status: string;
   body: string;
+  status: string;
   createdBy: string;
-  createdAt: string;
   approvedBy: string;
+  createdAt: string;
   approvedAt: string;
 }
 
 export interface ContractVersion {
+  spaceId: string;
   version: string;
   body: string;
+  proposalId: string;
   createdAt: string;
+}
+
+/** GET /plan and /contract: the latest version (null before the first) and the history. */
+export interface PlanHistory {
+  latest: PlanVersion | null;
+  history: PlanVersion[];
+}
+export interface ContractHistory {
+  latest: ContractVersion | null;
+  history: ContractVersion[];
 }
 
 export interface Proposal {
   id: string;
   spaceId: string;
-  sessionId: string;
+  kind: 'plan_change' | 'contract_change' | 'question';
+  status: 'open' | 'decided' | 'withdrawn';
   title: string;
-  body: string;
-  status: string;
+  detail: string;
+  optionsJson: string;
+  recommendation: string;
+  proposedBody: string;
+  raisedBySession: string;
+  raisedByUser: string;
+  decision: 'approved' | 'rejected' | '';
   decidedBy: string;
-  decisionReason: string;
+  reason: string;
   createdAt: string;
   decidedAt: string;
 }
@@ -71,7 +89,8 @@ function time(s: string | undefined): number {
   return Number.isFinite(d) ? d : 0;
 }
 
-/** The needs-you queue: blocking ledger entries first, then everything else,
+/** The needs-you queue: blocking ledger entries first (every ledger_entry
+ *  ranks as blocking because NeedsYouItem has no severity yet), then everything else,
  *  each class oldest first (stable for ties). Matches the backend's order. */
 export function sortNeedsYou(items: NeedsYouItem[]): NeedsYouItem[] {
   const rank = (i: NeedsYouItem) => (i.kind === 'ledger_entry' ? 0 : 1);
