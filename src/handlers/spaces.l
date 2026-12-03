@@ -657,12 +657,12 @@ pub func pauseSessionMarker(spaceId: in String, sessionId: in String): Result[Bo
   }
 }
 
-/// The body of a pause answer: `paused` and `active` are both true when a run was
-/// in progress and is being stopped, both false when the session was not running
-/// (not an error, nothing changes).
+/// The body of a pause answer: `paused` and `active` are both the string "true" when
+/// a run was in progress and is being stopped, both "false" when the session was not
+/// running (not an error, nothing changes). Scalars cross JSON as strings.
 pub func pauseAnswerJson(sessionId: in String, active: in Bool): String {
   val flag = if active { "true" } else { "false" }
-  return "{\"sessionId\":" + str(sessionId) + ",\"paused\":" + flag + ",\"active\":" + flag + "}"
+  return "{\"sessionId\":" + str(sessionId) + ",\"paused\":\"" + flag + "\",\"active\":\"" + flag + "\"}"
 }
 
 /// `POST /api/spaces/{id}/sessions/{sid}/pause` (see `pauseSessionMarker`).

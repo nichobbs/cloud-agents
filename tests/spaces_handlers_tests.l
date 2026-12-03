@@ -861,7 +861,7 @@ test "Test pauseSessionHandler is 403 for a contributor" {
   // The owner pauses the run: it was active, and the marker is set.
   actAs(w.owner, w.org)
   val ok = okBody(pauseSessionHandler(id, sid))
-  assertTrue(ok.contains("\"paused\":true") and ok.contains("\"active\":true"), "owner pause: " + ok)
+  assertTrue(ok.contains("\"paused\":\"true\"") and ok.contains("\"active\":\"true\""), "owner pause: " + ok)
   assertTrue(cancelFlag(sid, w.owner, w.org), "the cancel marker is set")
 }
 
@@ -873,7 +873,7 @@ test "Test pauseSessionHandler answers paused false for a session that is not ru
   val id = mustCreate("Idle pause space")
   val sid = attached(id, "idle")
   val body = okBody(pauseSessionHandler(id, sid))
-  assertTrue(body.contains("\"paused\":false") and body.contains("\"active\":false"), "idle: " + body)
+  assertTrue(body.contains("\"paused\":\"false\"") and body.contains("\"active\":\"false\""), "idle: " + body)
   assertFalse(cancelFlag(sid, w.owner, w.org), "nothing to cancel, nothing marked")
   assertEqualInt(statusOf(pauseSessionHandler(id, "no-such-session")), 404, "unknown session")
   val other = mustCreate("Other pause space")
@@ -975,7 +975,7 @@ test "Test pauseSessionHandler by the space owner marks another member's running
   // The space owner (not the session owner) pauses it.
   actAs(w.owner, w.org)
   val body = okBody(pauseSessionHandler(id, sid))
-  assertTrue(body.contains("\"paused\":true") and body.contains("\"active\":true"), "cross-owner pause: " + body)
+  assertTrue(body.contains("\"paused\":\"true\"") and body.contains("\"active\":\"true\""), "cross-owner pause: " + body)
   assertTrue(cancelFlag(sid, w.a, w.org), "marker set, read under the session owner's scope")
   // The owner-filtered original still cannot be used by the space owner on it.
   assertFalse(match CloudAgents.SessionStore.requestCancel(sid, CloudAgents.Auth.requestScope()) { case Ok(b) -> b; case Err(_) -> true }, "original stays owner-filtered")

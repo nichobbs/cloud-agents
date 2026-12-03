@@ -4,7 +4,7 @@ import type { Attachment, AttachmentInput, Comment, Credential, Highlight, McpSe
 import { getStoredOrgId, storeOrgId } from './activeOrg';
 import { getCsrfToken, isSignedIn, sessionEnded, setReturnPath } from './auth';
 import type { EntryDetail, InboxEntry, LedgerFeedback, LedgerSnapshot, LedgerSyncReport, ObserverSettings, ObserverStatus, WorkItem } from './ledger';
-import type { ContractHistory, NeedsYouItem, PlanHistory, PlanVersion, Proposal, Space, SpaceSessionSummary } from './spaces';
+import type { ContractHistory, NeedsYouItem, PlanHistory, Proposal, Space, SpaceSessionSummary } from './spaces';
 
 const BASE = (import.meta.env['VITE_API_URL'] as string | undefined) ?? '';
 
@@ -741,23 +741,23 @@ export const api = {
     return (await res.json()) as Proposal;
   },
 
-  approvePlan: async (id: string, version: string): Promise<PlanVersion> => {
+  approvePlan: async (id: string, version: string): Promise<{ spaceId: string; version: string; status: string }> => {
     const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/plan/${encodeURIComponent(version)}/approve`, {
       method: 'POST',
       headers: authHeaders(),
     });
     if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
-    return (await res.json()) as PlanVersion;
+    return (await res.json()) as { spaceId: string; version: string; status: string };
   },
 
   /** Answers whether a run was active when it was cancelled. */
-  pauseSession: async (id: string, sid: string): Promise<{ active: 'true' | 'false' }> => {
+  pauseSession: async (id: string, sid: string): Promise<{ sessionId: string; paused: 'true' | 'false'; active: 'true' | 'false' }> => {
     const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sid)}/pause`, {
       method: 'POST',
       headers: authHeaders(),
     });
     if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
-    return (await res.json()) as { active: 'true' | 'false' };
+    return (await res.json()) as { sessionId: string; paused: 'true' | 'false'; active: 'true' | 'false' };
   },
 
   redirectSession: async (id: string, sid: string, body: string): Promise<void> => {
