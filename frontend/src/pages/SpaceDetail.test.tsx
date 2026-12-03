@@ -64,6 +64,20 @@ describe('SpaceDetail', () => {
     expect(screen.getByText('active')).toBeInTheDocument();
   });
 
+  it('renders the needs-you queue in the order the backend sent it', async () => {
+    vi.mocked(useSpace).mockReturnValue({
+      ...base,
+      needsYou: [
+        { kind: 'proposal' as const, id: 'p1', title: 'Backend first proposal', sessionId: 's1', actionable: 'true' as const, createdAt: '5' },
+        { kind: 'ledger_entry' as const, id: 'l1', title: 'Backend second review', sessionId: 's1', actionable: 'false' as const, createdAt: '1' },
+      ],
+    } as never);
+    renderPage();
+    const first = await screen.findByText('Backend first proposal');
+    const second = screen.getByText('Backend second review');
+    expect(first.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it('decides a proposal and refreshes', async () => {
     renderPage();
     fireEvent.change(await screen.findByLabelText('Reason'), { target: { value: 'Because' } });

@@ -246,11 +246,11 @@
 - Test: `frontend/src/lib/spaces.test.ts`, `frontend/src/hooks/useSpace.test.ts`
 
 **Interfaces:**
-- Produces in `lib/spaces.ts` (every scalar a string, matching the backend): types `Space`, `SpaceSessionSummary`, `PlanVersion`, `ContractVersion`, `Proposal`, `NeedsYouItem`; `sortNeedsYou(items: NeedsYouItem[]): NeedsYouItem[]` (blocking ledger entries, then other items oldest first); `needsYouCount(items: NeedsYouItem[], actionableOnly: boolean): number`.
+- Produces in `lib/spaces.ts` (every scalar a string, matching the backend): types `Space`, `SpaceSessionSummary`, `PlanVersion`, `ContractVersion`, `Proposal`, `NeedsYouItem`; (no `sortNeedsYou`: the page renders the backend's order, blocking ledger entries first then oldest first, replaced after the final review); `needsYouCount(items: NeedsYouItem[], actionableOnly: boolean): number`.
 - Produces on `api`: `listSpaces()`, `createSpace(name, sourceRef)`, `getSpace(id)`, `listSpaceSessions(id)`, `getNeedsYou(id)`, `getPlan(id)`, `getContract(id)`, `listProposals(id, status)`, `decideProposal(id, pid, decision, reason)`, `approvePlan(id, version)`, `pauseSession(id, sid)`, `redirectSession(id, sid, body)`, mirroring how `api.getLedger` is written.
 - Produces `useSpace(spaceId: string): { space, sessions, needsYou, loaded, error, refresh }`, polling every 5 s while visible and 15 s when idle, paused while the tab is hidden, modelled on `hooks/useLedger.ts`.
 
-- [ ] **Step 1: Write failing tests**: `sortNeedsYou puts blocking ledger entries first then oldest first`; `needsYouCount counts only actionable items when asked`; `useSpace stops polling while the tab is hidden and resumes when shown`; `useSpace.refresh polls immediately even when a poll is in flight`.
+- [ ] **Step 1: Write failing tests**: `SpaceDetail renders the needs-you queue in the order the backend sent it` (replaces the `sortNeedsYou` test); `needsYouCount counts only actionable items when asked`; `useSpace stops polling while the tab is hidden and resumes when shown`; `useSpace.refresh polls immediately even when a poll is in flight`.
 - [ ] **Step 2: Run** `npm test -- spaces` in `frontend/`; expect FAIL.
 - [ ] **Step 3: Implement** the types, helpers, api methods and hook.
 - [ ] **Step 4: Run** `npm test` in `frontend/`; expect PASS.

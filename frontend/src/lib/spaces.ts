@@ -82,23 +82,6 @@ export interface NeedsYouItem {
   createdAt: string;
 }
 
-/** A decimal-string timestamp (or ISO date) as a number; 0 when unparseable. */
-function time(s: string | undefined): number {
-  const raw = s ?? '';
-  const n = Number(raw);
-  if (raw !== '' && Number.isFinite(n)) return n;
-  const d = Date.parse(raw);
-  return Number.isFinite(d) ? d : 0;
-}
-
-/** The needs-you queue: blocking ledger entries first (every ledger_entry
- *  ranks as blocking because NeedsYouItem has no severity yet), then everything else,
- *  each class oldest first (stable for ties). Matches the backend's order. */
-export function sortNeedsYou(items: NeedsYouItem[]): NeedsYouItem[] {
-  const rank = (i: NeedsYouItem) => (i.kind === 'ledger_entry' ? 0 : 1);
-  return [...items].sort((a, b) => rank(a) - rank(b) || time(a.createdAt) - time(b.createdAt));
-}
-
 /** How many items wait on the human; with `actionableOnly`, just those the
  *  caller can act on. */
 export function needsYouCount(items: NeedsYouItem[], actionableOnly: boolean): number {

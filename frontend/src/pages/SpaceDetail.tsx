@@ -5,7 +5,6 @@ import { SpaceAgentsPanel } from '../components/SpaceAgentsPanel';
 import { bodyTextStyle, cardStyle, chipStyle, errorStyle, headerStyle, mutedStyle, panelStyle, smallBtnStyle } from '../components/ledgerStyles';
 import { useSpace } from '../hooks/useSpace';
 import { api } from '../lib/api';
-import { sortNeedsYou } from '../lib/spaces';
 import type { ContractHistory, PlanHistory, Proposal } from '../lib/spaces';
 
 type Tab = 'Plan' | 'Contract' | 'Decisions' | 'Activity';
@@ -99,7 +98,7 @@ export function SpaceDetail() {
       </header>
       {(error || actionError) && <div style={errorStyle}>{actionError || error}</div>}
       <NeedsYouPanel
-        items={sortNeedsYou(needsYou)}
+        items={needsYou /* the backend's order: blocking ledger entries first, then oldest first */}
         onDecide={(pid, decision, reason) => act(() => api.decideProposal(id, pid, decision, reason))}
         onApprovePlan={version => act(() => api.approvePlan(id, version))}
       />
