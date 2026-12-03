@@ -49,6 +49,9 @@ pub enum Action {
   case ActGraphIngestTokenClear
   case ActFreeze
   case ActUnfreeze
+  case ActWebSessionCreate
+  case ActWebSessionLogout
+  case ActWebSessionRevoke
 }
 
 pub func actionName(a: in Action): String {
@@ -76,6 +79,9 @@ pub func actionName(a: in Action): String {
     case ActGraphIngestTokenClear -> "graph_ingest_token_clear"
     case ActFreeze -> "freeze"
     case ActUnfreeze -> "unfreeze"
+    case ActWebSessionCreate -> "web_session_create"
+    case ActWebSessionLogout -> "web_session_logout"
+    case ActWebSessionRevoke -> "web_session_revoke"
   }
 }
 
@@ -103,7 +109,10 @@ pub func allActions(): slice[Action] {
     ActGraphIngestTokenSet,
     ActGraphIngestTokenClear,
     ActFreeze,
-    ActUnfreeze
+    ActUnfreeze,
+    ActWebSessionCreate,
+    ActWebSessionLogout,
+    ActWebSessionRevoke
   ]
 }
 
@@ -183,6 +192,8 @@ pub enum Mechanism {
   case MechMaintenanceToken
   case MechCallbackToken
   case MechOpenMode
+  // The browser session cookie (docs/browser-sessions.md).
+  case MechWebSession
 }
 
 pub func mechanismName(m: in Mechanism): String {
@@ -194,6 +205,7 @@ pub func mechanismName(m: in Mechanism): String {
     case MechMaintenanceToken -> "maintenance_token"
     case MechCallbackToken -> "callback_token"
     case MechOpenMode -> "open_mode"
+    case MechWebSession -> "web_session"
   }
 }
 
@@ -217,6 +229,9 @@ pub func parseMechanism(name: in String): Mechanism {
   }
   if name == "open_mode" {
     return MechOpenMode
+  }
+  if name == "web_session" {
+    return MechWebSession
   }
   return MechNone
 }

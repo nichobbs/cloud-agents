@@ -232,6 +232,7 @@ pub func reasonOfAuthError(e: in CloudAgents.Auth.AuthError, headerPresent: in B
     case AuthNotConfigured -> CloudAgents.Audit.RsNotAllowed
     case NotWhitelisted -> CloudAgents.Audit.RsNotAllowed
     case Throttled -> CloudAgents.Audit.RsThrottled
+    case SessionEnded -> CloudAgents.Audit.RsNotAllowed
   }
 }
 

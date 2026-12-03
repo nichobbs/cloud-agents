@@ -42,6 +42,8 @@ import CloudAgents.WorkspaceHandlers
 import CloudAgents.ObserverHandlers
 import CloudAgents.ObserverDocker
 import CloudAgents.FreezeHandlers
+import CloudAgents.WebSession
+import CloudAgents.WebSessionHandlers
 import CloudAgents.FreezeDocker
 import CloudAgents.Ledger.ObserverPolicy
 import CloudAgents.Ledger.Model
@@ -94,7 +96,7 @@ impl Web.Middleware for AuthMiddleware {
     val userAgent = match Web.header(req, "User-Agent") { case Some(h) -> h; case None -> "" }
     val authHeader = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
     val orgHeader = match Web.header(req, CloudAgents.Auth.orgHeaderName()) { case Some(h) -> h; case None -> "" }
-    return match admitRequest(req.method, req.path, authHeader, orgHeader, forwardedFor, userAgent) {
+    return match admitRequestFull(req.method, req.path, authHeader, orgHeader, forwardedFor, userAgent, factsOf(req)) {
       case Some(e) -> refusalResponse(e)
       case None -> next.handle(req)
     }
@@ -156,6 +158,45 @@ func failedAuthRefusal(
 /// outcome is recorded in the security audit trail (docs/security-events.md).
 pub func admitRequest(
   method: in String, path: in String, authHeader: in String, orgHeader: in String, forwardedFor: in String, userAgent: in String
+): Option[Web.ApiError] {
+  return admitRequestFull(method, path, authHeader, orgHeader, forwardedFor, userAgent, CloudAgents.WebSessionHandlers.emptyFacts())
+}
+
+/// The request facts the browser-session path reads (cookie, Origin, Referer,
+/// Sec-Fetch-Site, the CSRF header, Host, X-Forwarded-Proto), from the request.
+pub func factsOf(req: in Web.Request): CloudAgents.WebSessionHandlers.RequestFacts {
+  val cookie = headerOf(req, "Cookie")
+  val origin = headerOf(req, "Origin")
+  val referer = headerOf(req, "Referer")
+  val site = headerOf(req, "Sec-Fetch-Site")
+  val csrf = headerOf(req, CloudAgents.WebSession.csrfHeaderName)
+  val host = headerOf(req, "Host")
+  val proto = headerOf(req, "X-Forwarded-Proto")
+  return CloudAgents.WebSessionHandlers.RequestFacts(
+    method = req.method, path = req.path, cookieHeader = cookie, originHeader = origin, refererHeader = referer,
+    secFetchSite = site, csrfHeader = csrf, host = host, forwardedProto = proto,
+    contentType = headerOf(req, "Content-Type")
+  )
+}
+
+func headerOf(req: in Web.Request, name: in String): String {
+  return match Web.header(req, name) {
+    case Some(h) -> h
+    case None -> ""
+  }
+}
+
+/// `admitRequest` with the request's cookie, Origin and CSRF facts. A request with no
+/// `Authorization` bearer and a browser-session cookie is authenticated by the session
+/// (docs/browser-sessions.md); every request that carries a bearer is exactly as it was.
+pub func admitRequestFull(
+  method: in String,
+  path: in String,
+  authHeader: in String,
+  orgHeader: in String,
+  forwardedFor: in String,
+  userAgent: in String,
+  facts: in CloudAgents.WebSessionHandlers.RequestFacts
 ): Option[Web.ApiError] {
   // The client address text (X-Forwarded-For, UNVERIFIED: Lyric.Web's request has
   // no peer address) and user agent, for the security audit trail
@@ -255,58 +296,48 @@ pub func admitRequest(
     }
   }
   val oauthOn = CloudAgents.OAuth.oauthConfigured()
+  // A browser session (docs/browser-sessions.md): no bearer, a session cookie.
+  if bearer.length.toInt() == 0 and oauthOn and authHeader.trim().length.toInt() == 0 {
+    match CloudAgents.WebSessionHandlers.authenticate(facts) {
+      case WebNone -> ()
+      case WebAllowed(userId, tokenHash) -> {
+        CloudAgents.Auth.setCurrentWebSessionHash(tokenHash)
+        return admitAuthenticated(userId, CloudAgents.Audit.MechWebSession, method, path, orgHeader)
+      }
+      case WebDenied(e, actor) -> {
+        return failedAuthRefusal(
+          CloudAgents.Audit.MechWebSession,
+          CloudAgents.SecurityEvents.reasonOfAuthError(e, true),
+          actor,
+          path,
+          CloudAgents.Auth.authErrorMessage(e),
+          CloudAgents.SourceThrottle.isGuessFailure(e)
+        )
+      }
+      case WebCsrf(reason, userId) -> {
+        CloudAgents.WebSessionHandlers.recordCsrfRefusal(userId, path)
+        return Some(value = Web.forbidden("cross-site request refused: " + reason))
+      }
+      case WebUnavailable(message) -> return Some(value = Web.internalError(message))
+    }
+  }
+  // GitHub bearers can be closed to API clients (CLOUD_AGENTS_ACCEPT_GITHUB_BEARER=0): the
+  // operator token (matched below) and every other mechanism are separate and unaffected.
+  if oauthOn and bearer.length.toInt() > 0 and not CloudAgents.WebSessionHandlers.acceptGitHubBearer() and
+    not (apiToken.length.toInt() > 0 and CloudAgents.Auth.constantTimeEquals(bearer, apiToken)) {
+    CloudAgents.SecurityEvents.recordAuthFailure(
+      CloudAgents.Audit.MechGitHubOAuth, CloudAgents.Audit.RsNotAllowed, "", "", path
+    )
+    return Some(value = Web.unauthorized("GitHub bearer tokens are not accepted on this server; sign in through the app"))
+  }
   match CloudAgents.OAuth.authenticateRequest(path, authHeader, apiToken) {
     case Allowed(userId) -> {
-      // Tenant-owned rows reference the user's personal tenant, so it must
-      // exist before the request writes anything (cached per process).
-      match CloudAgents.PgStore.Tenancy.ensurePersonalTenant(userId) {
-        case Ok(_) -> ()
-        case Err(e) -> {
-          println("ERROR: could not provision the personal tenant for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
-          return Some(value = Web.internalError("database unavailable"))
-        }
-      }
-      CloudAgents.Auth.setCurrentUserId(userId)
       val mechanism = CloudAgents.Audit.successMechanism(
         userId,
         CloudAgents.Auth.operatorUserId(),
         apiToken.length > 0 and bearer.length > 0 and CloudAgents.Auth.constantTimeEquals(bearer, apiToken)
       )
-      CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(mechanism))
-      // The active organisation (spec §5.2): the header's tenant if the
-      // user is an active member of it, otherwise refuse. No header, or the
-      // user's own personal tenant, leaves the personal scope in place.
-      val org = orgHeader.trim()
-      if org.length > 0 and org != CloudAgents.Scope.personalTenantId(userId) {
-        match CloudAgents.PgStore.Orgs.isActiveMemberCached(userId, org) {
-          case Ok(true) -> CloudAgents.Auth.setCurrentTenantId(org)
-          case Ok(false) -> {
-            CloudAgents.SecurityEvents.record(
-              "", CloudAgents.SecurityEvents.actorLabel(userId), CloudAgents.Audit.ActAuthFailure, "org:" + org,
-              CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsNotAllowed
-            )
-            return Some(
-              value = Web.forbidden(
-                "you are not an active member of the organisation named in " + CloudAgents.Auth.orgHeaderName()
-              )
-            )
-          }
-          case Err(e) -> {
-            println("ERROR: could not check organisation membership for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
-            return Some(value = Web.internalError("database unavailable"))
-          }
-        }
-      }
-      CloudAgents.SecurityEvents.recordAuthSuccess(
-        mechanism, CloudAgents.SecurityEvents.actorLabel(userId), CloudAgents.Auth.requestScope().tenantId, ""
-      )
-      // A session imported from Claude Code is a read-only record
-      // (docs/claude-session-import.md §7.1).
-      match CloudAgents.ImportHandlers.readOnlyRefusal(method, path) {
-        case Some(e) -> return Some(value = e)
-        case None -> ()
-      }
-      return None
+      return admitAuthenticated(userId, mechanism, method, path, orgHeader)
     }
     case Denied(e) -> {
       return failedAuthRefusal(
@@ -319,6 +350,59 @@ pub func admitRequest(
       )
     }
   }
+}
+
+/// What follows a successful authentication, whichever mechanism produced it: the
+/// personal tenant, the identity and mechanism stamps, the active-organisation
+/// membership check, the security event and the read-only guard for imported sessions.
+func admitAuthenticated(
+  userId: in String, mechanism: in CloudAgents.Audit.Mechanism, method: in String, path: in String, orgHeader: in String
+): Option[Web.ApiError] {
+  // Tenant-owned rows reference the user's personal tenant, so it must
+  // exist before the request writes anything (cached per process).
+  match CloudAgents.PgStore.Tenancy.ensurePersonalTenant(userId) {
+    case Ok(_) -> ()
+    case Err(e) -> {
+      println("ERROR: could not provision the personal tenant for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      return Some(value = Web.internalError("database unavailable"))
+    }
+  }
+  CloudAgents.Auth.setCurrentUserId(userId)
+  CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(mechanism))
+  // The active organisation (spec §5.2): the header's tenant if the
+  // user is an active member of it, otherwise refuse. No header, or the
+  // user's own personal tenant, leaves the personal scope in place.
+  val org = orgHeader.trim()
+  if org.length > 0 and org != CloudAgents.Scope.personalTenantId(userId) {
+    match CloudAgents.PgStore.Orgs.isActiveMemberCached(userId, org) {
+      case Ok(true) -> CloudAgents.Auth.setCurrentTenantId(org)
+      case Ok(false) -> {
+        CloudAgents.SecurityEvents.record(
+          "", CloudAgents.SecurityEvents.actorLabel(userId), CloudAgents.Audit.ActAuthFailure, "org:" + org,
+          CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsNotAllowed
+        )
+        return Some(
+          value = Web.forbidden(
+            "you are not an active member of the organisation named in " + CloudAgents.Auth.orgHeaderName()
+          )
+        )
+      }
+      case Err(e) -> {
+        println("ERROR: could not check organisation membership for " + userId + ": " + CloudAgents.Db.dbErrorMessage(e))
+        return Some(value = Web.internalError("database unavailable"))
+      }
+    }
+  }
+  CloudAgents.SecurityEvents.recordAuthSuccess(
+    mechanism, CloudAgents.SecurityEvents.actorLabel(userId), CloudAgents.Auth.requestScope().tenantId, ""
+  )
+  // A session imported from Claude Code is a read-only record
+  // (docs/claude-session-import.md §7.1).
+  match CloudAgents.ImportHandlers.readOnlyRefusal(method, path) {
+    case Some(e) -> return Some(value = e)
+    case None -> ()
+  }
+  return None
 }
 
 // ─── Handler-adapter plumbing ───────────────────────────────────────────────
@@ -359,7 +443,7 @@ pub func unitResp(r: in Result[Unit, Web.ApiError]): Web.Response {
 
 pub func jsonResp(status: Int, body: String): Web.Response {
   val resp = Web.text(status, body)
-  return Web.withResponseHeader(resp, "Content-Type", "application/json")
+  return Web.withResponseHeader(Web.withResponseHeader(resp, "Content-Type", "application/json"), "X-Content-Type-Options", "nosniff")
 }
 
 // listSessions / reapContainers / getRunOutput already build a complete JSON
@@ -2423,6 +2507,31 @@ impl Web.Handler for RouteProxyGithubPulls {
   }
 }
 
+// The query forms carry a branch with a '/' (feature/x), which the path-segment
+// forms above cannot: `?branch=` for pulls, `?ref=` for checks. Same handlers, same
+// validation, same allowlist.
+record RouteProxyGithubPullsQuery {
+}
+
+impl Web.Handler for RouteProxyGithubPullsQuery {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(
+      CloudAgents.Proxy.githubPullsHandler(pparam(req, "owner"), pparam(req, "repo"), qparam(req, "branch"))
+    )
+  }
+}
+
+record RouteProxyGithubChecksQuery {
+}
+
+impl Web.Handler for RouteProxyGithubChecksQuery {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(
+      CloudAgents.Proxy.githubChecksHandler(pparam(req, "owner"), pparam(req, "repo"), qparam(req, "ref"))
+    )
+  }
+}
+
 record RouteProxyGithubChecks {
 }
 
@@ -2489,11 +2598,84 @@ record RouteOAuthExchange {
 
 impl Web.Handler for RouteOAuthExchange {
   func handle(req: in Web.Request): Web.Response {
+    // Before the body is even parsed: a cross-site form must not reach the exchange
+    // (login CSRF: it would sign the victim in as the attacker; docs/browser-sessions.md).
+    CloudAgents.Auth.setRequestMeta(headerOf(req, "X-Forwarded-For"), headerOf(req, "User-Agent"))
+    match CloudAgents.WebSessionHandlers.guardAuthPost(factsOf(req), true) {
+      case Some(e) -> return noStore(Web.errorResponse(e))
+      case None -> ()
+    }
     val decoded = match ExchangeRequest.fromJson(req.body) { case Ok(d) -> d; case Err(_) -> return badBody() }
-    return match CloudAgents.OAuth.exchangeCode(decoded) {
-      case Ok(grant) -> jsonResp(200, grant.toJson())
+    // A browser session (docs/browser-sessions.md): the GitHub token stays on the
+    // server; the response carries a cookie and a CSRF token, never the token.
+    return match CloudAgents.WebSessionHandlers.exchange(decoded, factsOf(req)) {
+      case Ok(r) -> noStore(Web.withResponseHeader(jsonResp(200, r.body), "Set-Cookie", r.setCookie))
       case Err(e) -> Web.errorResponse(e)
     }
+  }
+}
+
+/// Responses that carry or mint a credential are never cached by a browser or a proxy.
+func noStore(resp: in Web.Response): Web.Response {
+  return Web.withResponseHeader(resp, "Cache-Control", "no-store")
+}
+
+// GET /api/auth/session: who the cookie says I am, and the CSRF token to send. Under
+// the auth-exempt /api/auth/ prefix because the handler authenticates the cookie itself.
+record RouteWebSession {
+}
+
+impl Web.Handler for RouteWebSession {
+  func handle(req: in Web.Request): Web.Response {
+    val facts = factsOf(req)
+    CloudAgents.Auth.setRequestMeta(headerOf(req, "X-Forwarded-For"), headerOf(req, "User-Agent"))
+    return match CloudAgents.WebSessionHandlers.currentSession(facts) {
+      case Ok(body) -> noStore(jsonResp(200, body))
+      case Err(e) -> noStore(Web.errorResponse(e))
+    }
+  }
+}
+
+// POST /api/auth/session/logout: end the session and clear the cookie.
+record RouteWebSessionLogout {
+}
+
+impl Web.Handler for RouteWebSessionLogout {
+  func handle(req: in Web.Request): Web.Response {
+    val facts = factsOf(req)
+    CloudAgents.Auth.setRequestMeta(headerOf(req, "X-Forwarded-For"), headerOf(req, "User-Agent"))
+    return match CloudAgents.WebSessionHandlers.logout(facts) {
+      case Ok(body) -> noStore(Web.withResponseHeader(jsonResp(200, body), "Set-Cookie", CloudAgents.WebSessionHandlers.clearCookie(facts)))
+      case Err(e) -> noStore(Web.errorResponse(e))
+    }
+  }
+}
+
+record RouteListWebSessions {
+}
+
+impl Web.Handler for RouteListWebSessions {
+  func handle(req: in Web.Request): Web.Response {
+    return noStore(jsonStringResp(CloudAgents.WebSessionHandlers.listHandler()))
+  }
+}
+
+record RouteRevokeWebSession {
+}
+
+impl Web.Handler for RouteRevokeWebSession {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.WebSessionHandlers.revokeOwnHandler(pparam(req, "wid")))
+  }
+}
+
+record RouteRevokeUserWebSessions {
+}
+
+impl Web.Handler for RouteRevokeUserWebSessions {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.WebSessionHandlers.RevokeUserRequest.fromJson(req.body) { case Ok(d) -> d; case Err(_) -> return badBody() }
+    return jsonStringResp(CloudAgents.WebSessionHandlers.revokeUserHandler(decoded))
   }
 }
 
@@ -2506,6 +2688,10 @@ record RouteOAuthLogout {
 
 impl Web.Handler for RouteOAuthLogout {
   func handle(req: in Web.Request): Web.Response {
+    match CloudAgents.WebSessionHandlers.bearerEndpointRefusal() {
+      case Some(e) -> return Web.errorResponse(e)
+      case None -> ()
+    }
     val authHeader = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
     return unitResp(CloudAgents.OAuth.logout(authHeader))
   }
@@ -2516,9 +2702,15 @@ record RouteOAuthRefresh {
 
 impl Web.Handler for RouteOAuthRefresh {
   func handle(req: in Web.Request): Web.Response {
+    // The one endpoint that returns a GitHub token: only to a bearer holder of that
+    // same token, and not at all once GitHub bearers are closed.
+    match CloudAgents.WebSessionHandlers.bearerEndpointRefusal() {
+      case Some(e) -> return noStore(Web.errorResponse(e))
+      case None -> ()
+    }
     val authHeader = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
     return match CloudAgents.OAuth.refreshOAuthToken(authHeader) {
-      case Ok(grant) -> jsonResp(200, grant.toJson())
+      case Ok(grant) -> noStore(jsonResp(200, grant.toJson()))
       case Err(e) -> Web.errorResponse(e)
     }
   }
@@ -2575,6 +2767,8 @@ pub func main(): Unit {
   }
 
   println(CloudAgents.SourceThrottle.banner())
+  println(CloudAgents.WebSessionHandlers.acceptBearerBanner())
+  println(CloudAgents.WebSessionHandlers.cookieModeBanner())
 
   // Maintenance routes: say whether the scoped credential is usable.
   val maintTokenEnv = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN")
@@ -2863,7 +3057,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/github/repos/{page}", RouteProxyGithubRepos())
   router = Web.addGet(router, "/api/github/repos/{owner}/{repo}", RouteProxyGithubRepo())
   router = Web.addGet(router, "/api/github/pulls/{owner}/{repo}/{branch}", RouteProxyGithubPulls())
+  router = Web.addGet(router, "/api/github/pulls/{owner}/{repo}", RouteProxyGithubPullsQuery())
   router = Web.addGet(router, "/api/github/checks/{owner}/{repo}/{branch}", RouteProxyGithubChecks())
+  router = Web.addGet(router, "/api/github/checks/{owner}/{repo}", RouteProxyGithubChecksQuery())
   router = Web.addGet(router, "/api/models/{harness}", RouteProxyModels())
   router = Web.addPost(router, "/api/models/validate", RouteProxyValidateKey())
   router = Web.addGet(router, "/api/harnesses", RouteHarnesses())
@@ -2876,6 +3072,11 @@ pub func main(): Unit {
   router = Web.addPost(router, "/api/auth/github/exchange", RouteOAuthExchange())
   router = Web.addPost(router, "/api/auth/github/logout", RouteOAuthLogout())
   router = Web.addPost(router, "/api/auth/github/refresh", RouteOAuthRefresh())
+  router = Web.addGet(router, "/api/auth/session", RouteWebSession())
+  router = Web.addPost(router, "/api/auth/session/logout", RouteWebSessionLogout())
+  router = Web.addGet(router, "/api/web-sessions", RouteListWebSessions())
+  router = Web.addDelete(router, "/api/web-sessions/{wid}", RouteRevokeWebSession())
+  router = Web.addPost(router, "/api/admin/web-sessions/revoke", RouteRevokeUserWebSessions())
 
   // Register health route
   router = Web.addGet(router, "/api/health", HealthHandler())

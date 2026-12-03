@@ -24,6 +24,7 @@ import {
   summariseChecks,
   type CheckRun,
 } from './github';
+import { setConnection } from './connections';
 
 const run = (status: string, conclusion: string): CheckRun => ({
   name: 'ci',
@@ -115,6 +116,7 @@ describe('proxy-first GitHub calls with direct fallback', () => {
   });
 
   it('getRepo falls back to the direct GitHub call when the proxy errors', async () => {
+    setConnection('github', 'github_pat_pasted_by_the_user');
     vi.mocked(proxyGithubRepo).mockRejectedValue(new Error('404 no GITHUB_TOKEN in the credential vault'));
     vi.stubGlobal('fetch', fetchOk(rawRepo));
     const repo = await getRepo('owner', 'repo');
@@ -143,6 +145,7 @@ describe('proxy-first GitHub calls with direct fallback', () => {
   });
 
   it('listRepos falls back to the direct path when the proxy errors', async () => {
+    setConnection('github', 'github_pat_pasted_by_the_user');
     vi.mocked(proxyGithubRepos).mockRejectedValue(new Error('500'));
     vi.stubGlobal('fetch', fetchOk([rawRepo]));
     const repos = await listRepos(5, true);
@@ -151,6 +154,7 @@ describe('proxy-first GitHub calls with direct fallback', () => {
   });
 
   it('listPulls prefers the proxy for a head branch and falls back on error', async () => {
+    setConnection('github', 'github_pat_pasted_by_the_user');
     vi.mocked(proxyGithubPulls).mockResolvedValue([rawPull]);
     const fetchSpy = fetchOk(null);
     vi.stubGlobal('fetch', fetchSpy);
@@ -179,6 +183,7 @@ describe('proxy-first GitHub calls with direct fallback', () => {
   });
 
   it('getBranchChecks falls back to the two-call direct path when the proxy errors', async () => {
+    setConnection('github', 'github_pat_pasted_by_the_user');
     vi.mocked(proxyGithubChecks).mockRejectedValue(new Error('404'));
     const fetchSpy = vi
       .fn()
@@ -189,6 +194,24 @@ describe('proxy-first GitHub calls with direct fallback', () => {
     expect(checks.sha).toBe('direct-sha');
     expect(checks.runs).toHaveLength(1);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('without a pasted personal access token the page never calls GitHub itself', () => {
+  beforeEach(() => {
+    localStorage.clear();
+    vi.mocked(proxyGithubRepo).mockReset();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('a proxy failure is an error, and api.github.com is not contacted', async () => {
+    vi.mocked(proxyGithubRepo).mockRejectedValue(new Error('404 no GITHUB_TOKEN in the credential vault'));
+    const fetchSpy = vi.fn();
+    vi.stubGlobal('fetch', fetchSpy);
+    await expect(getRepo('owner', 'repo')).rejects.toThrow(/no GitHub token on this device/);
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });
 

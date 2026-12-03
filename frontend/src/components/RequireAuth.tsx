@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { useAuthConfig } from '../context/AuthConfigContext';
-import { AUTH_CHANGED_EVENT, isSignedIn, refreshSessionToken } from '../lib/auth';
+import { AUTH_CHANGED_EVENT, bootstrapSession, isSignedIn } from '../lib/auth';
 
 /// Wraps a route element: redirects to /login when GitHub sign-in is
 /// configured on this deployment and the device isn't signed in.
@@ -27,18 +27,27 @@ export function RequireAuth({ children }: { children: ReactNode }) {
     return () => window.removeEventListener(AUTH_CHANGED_EVENT, refresh);
   }, []);
 
-  // Proactively refresh the token periodically while actively using the app.
+  // After a page load the CSRF token is gone from memory; learn it again (and check the
+  // session is still live) before any child makes a request that needs it. A device that
+  // is not signed in has nothing to learn.
+  const [ready, setReady] = useState(() => !isSignedIn());
   useEffect(() => {
-    if (!signedIn) return;
-    const interval = setInterval(() => {
-      void refreshSessionToken();
-    }, 10 * 60 * 1000);
-    return () => clearInterval(interval);
-  }, [signedIn]);
+    if (ready) return;
+    let cancelled = false;
+    void bootstrapSession().finally(() => {
+      if (!cancelled) {
+        setSignedIn(isSignedIn());
+        setReady(true);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [ready]);
 
-  // Already signed in (a synchronous localStorage read, unlike `configured`)
-  // — nothing to gate regardless of OAuth config, so skip the loading wait
-  // entirely rather than flashing "Loading…" on every return visit.
+  // Signed in (a synchronous localStorage hint, unlike `configured`) and the session
+  // checked: nothing to gate regardless of OAuth config.
+  if (signedIn && !ready) return <div style={mutedStyle}>Loading…</div>;
   if (signedIn) return <>{children}</>;
 
   // Not signed in: still waiting to learn whether GitHub sign-in is even

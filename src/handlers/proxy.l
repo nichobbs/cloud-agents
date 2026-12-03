@@ -182,13 +182,164 @@ func vaultKeyOrNone(name: in String): Option[String] {
   }
 }
 
+// ─── The GitHub proxy's whole outbound surface ────────────────────────────────
+// The proxy is NOT an open proxy: it can reach exactly these four GitHub REST reads,
+// every one a GET on the fixed host `api.github.com`, and nothing else.
+//
+//   GET /user/repos?per_page=100&sort=pushed&direction=desc&page=<1..10>
+//   GET /repos/<owner>/<repo>
+//   GET /repos/<owner>/<repo>/pulls?state=open&per_page=20&head=<owner>:<branch>
+//   GET /repos/<owner>/<repo>/commits/<branch>/check-runs?per_page=50
+//
+// Each URL is assembled here from validated parts by a pure builder, and
+// `isAllowedGitHubUrl` re-checks the finished string against that allowlist before
+// anything is sent (a second layer: a builder bug cannot widen the surface). The
+// request carries only a fixed `Authorization` (the caller's vault token),
+// `Accept` and `User-Agent`: no header, path, query or body comes from the caller
+// beyond the validated owner, repo, branch and page. Redirects are not followed (the
+// bearer is never replayed to another host), the response must be 2xx, is read to at
+// most 1 MiB and the whole request times out after 15 seconds.
+val githubApiBase = "https://api.github.com/"
+
+/// Whether `c` (one character) may appear in an allowlisted GitHub URL.
+func isUrlChar(c: in String): Bool {
+  return isAsciiLetter(c) or isAsciiDigit(c) or c == "/" or c == "_" or c == "." or c == "-" or c == "?" or c == "&" or c == "=" or c == ":"
+}
+
+/// Whether `url` is EXACTLY one of the four shapes above on api.github.com: the exact
+/// base; only the characters those URLs use (no `@`, backslash, `%`, `#`, spaces or
+/// control characters); no `..` and no `//` after the scheme; and then a structural
+/// match, with owner, repo, branch and page each passing their own validator (the pull
+/// request's `head` must name the same owner as the path). Anything else, including
+/// every other path under `repos/`, is refused.
+pub func isAllowedGitHubUrl(url: in String): Bool {
+  if not url.startsWith(githubApiBase) {
+    return false
+  }
+  val rest = url.substring(githubApiBase.length, url.length - githubApiBase.length)
+  if rest.length == 0 or rest.length > 700 {
+    return false
+  }
+  if rest.contains("..") or rest.contains("//") {
+    return false
+  }
+  var i = 0
+  while i < rest.length {
+    if not isUrlChar(rest.substring(i, 1)) {
+      return false
+    }
+    i = i + 1
+  }
+  val reposPrefix = "user/repos?per_page=100&sort=pushed&direction=desc&page="
+  if rest.startsWith(reposPrefix) {
+    return isValidProxyPage(rest.substring(reposPrefix.length, rest.length - reposPrefix.length))
+  }
+  if not rest.startsWith("repos/") {
+    return false
+  }
+  val afterRepos = rest.substring(6, rest.length - 6)
+  val ownerEnd = afterRepos.indexOf("/")
+  if ownerEnd <= 0 {
+    return false
+  }
+  val owner = afterRepos.substring(0, ownerEnd)
+  if not isValidOwnerOrRepo(owner) {
+    return false
+  }
+  val afterOwner = afterRepos.substring(ownerEnd + 1, afterRepos.length - ownerEnd - 1)
+  val repoEnd = afterOwner.indexOf("/")
+  if repoEnd < 0 {
+    // repos/<owner>/<repo>
+    return isValidOwnerOrRepo(afterOwner)
+  }
+  val repo = afterOwner.substring(0, repoEnd)
+  if not isValidOwnerOrRepo(repo) {
+    return false
+  }
+  val tail = afterOwner.substring(repoEnd + 1, afterOwner.length - repoEnd - 1)
+  val pullsPrefix = "pulls?state=open&per_page=20&head=" + owner + ":"
+  if tail.startsWith(pullsPrefix) {
+    return isValidProxyBranch(tail.substring(pullsPrefix.length, tail.length - pullsPrefix.length))
+  }
+  val checksSuffix = "/check-runs?per_page=50"
+  if tail.startsWith("commits/") and tail.endsWith(checksSuffix) {
+    val branchLen = tail.length - 8 - checksSuffix.length
+    if branchLen <= 0 {
+      return false
+    }
+    return isValidProxyBranch(tail.substring(8, branchLen))
+  }
+  return false
+}
+
+/// The URL of one page of the token's repositories, or why the page is refused.
+pub func reposPageUrl(page: in String): Result[String, String] {
+  if not isValidProxyPage(page) {
+    return Err(error = "page must be a whole number from 1 to 10")
+  }
+  val url = githubApiBase + "user/repos?per_page=100&sort=pushed&direction=desc&page=" + page
+  if not isAllowedGitHubUrl(url) {
+    return Err(error = "refused")
+  }
+  return Ok(value = url)
+}
+
+/// The URL of one repository.
+pub func repoUrl(owner: in String, repo: in String): Result[String, String] {
+  if not isValidOwnerOrRepo(owner) or not isValidOwnerOrRepo(repo) {
+    return Err(error = "owner and repo must be valid GitHub names")
+  }
+  val url = githubApiBase + "repos/" + owner + "/" + repo
+  if not isAllowedGitHubUrl(url) {
+    return Err(error = "refused")
+  }
+  return Ok(value = url)
+}
+
+/// The URL of the open pull requests whose head is `owner:branch`.
+pub func pullsUrl(owner: in String, repo: in String, branch: in String): Result[String, String] {
+  if not isValidOwnerOrRepo(owner) or not isValidOwnerOrRepo(repo) {
+    return Err(error = "owner and repo must be valid GitHub names")
+  }
+  if not isValidProxyBranch(branch) {
+    return Err(error = "branch is not a valid git branch name")
+  }
+  val url = githubApiBase + "repos/" + owner + "/" + repo + "/pulls?state=open&per_page=20&head=" + owner + ":" + branch
+  if not isAllowedGitHubUrl(url) {
+    return Err(error = "refused")
+  }
+  return Ok(value = url)
+}
+
+/// The URL of the check runs for the tip of `branch` (GitHub accepts a branch as the ref).
+pub func checksUrl(owner: in String, repo: in String, branch: in String): Result[String, String] {
+  if not isValidOwnerOrRepo(owner) or not isValidOwnerOrRepo(repo) {
+    return Err(error = "owner and repo must be valid GitHub names")
+  }
+  if not isValidProxyBranch(branch) {
+    return Err(error = "branch is not a valid git branch name")
+  }
+  val url = githubApiBase + "repos/" + owner + "/" + repo + "/commits/" + branch + "/check-runs?per_page=50"
+  if not isAllowedGitHubUrl(url) {
+    return Err(error = "refused")
+  }
+  return Ok(value = url)
+}
+
+func badRequestOf(message: in String): Web.ApiError {
+  return Web.badRequest(message)
+}
+
 // ─── GitHub proxy endpoints ───────────────────────────────────────────────────
 /// GET `url` from GitHub with the vault bearer, passing the body through.
 /// Upstream detail is logged, never surfaced (#422).
 func githubGet(url: in String, token: in String): Result[String, Web.ApiError] {
-  val names: slice[String] = ["Authorization"]
-  val values: slice[String] = ["Bearer " + token]
-  match CloudAgents.GitHubApi.httpGetWithHeaders(url, names, values, proxyUserAgent) {
+  // Defence in depth: only an allowlisted GitHub URL is ever requested.
+  if not isAllowedGitHubUrl(url) {
+    println("WARNING: GitHub proxy refused a URL outside its allowlist")
+    return Err(Web.badRequest("refused"))
+  }
+  match CloudAgents.GitHubApi.httpGetGitHubApi(url, token, proxyUserAgent) {
     case Ok(body) -> return Ok(value = body)
     case Err(e) -> {
       println("WARNING: GitHub proxy request failed: " + e)
@@ -207,57 +358,48 @@ func githubGet(url: in String, token: in String): Result[String, Web.ApiError] {
 /// GET /api/github/repos/{page}: one page (100 repos, most recently pushed
 /// first) of the vault token's accessible repositories — GitHub's raw JSON.
 pub func githubReposHandler(page: in String): Result[String, Web.ApiError] {
-  if not isValidProxyPage(page) {
-    return Err(Web.badRequest("page must be a whole number from 1 to 10"))
+  val url = match reposPageUrl(page) {
+    case Ok(u) -> u
+    case Err(m) -> return Err(badRequestOf(m))
   }
   val token = vaultGitHubToken()?
-  return githubGet("https://api.github.com/user/repos?per_page=100&sort=pushed&direction=desc&page=" + page, token)
+  return githubGet(url, token)
 }
 
 /// GET /api/github/repos/{owner}/{repo}: a single repository, raw JSON.
 pub func githubRepoHandler(owner: in String, repo: in String): Result[String, Web.ApiError] {
-  if not isValidOwnerOrRepo(owner) or not isValidOwnerOrRepo(repo) {
-    return Err(Web.badRequest("owner and repo must be valid GitHub names"))
+  val url = match repoUrl(owner, repo) {
+    case Ok(u) -> u
+    case Err(m) -> return Err(badRequestOf(m))
   }
   val token = vaultGitHubToken()?
-  return githubGet("https://api.github.com/repos/" + owner + "/" + repo, token)
+  return githubGet(url, token)
 }
 
-/// GET /api/github/pulls/{owner}/{repo}/{branch}: open PRs whose head is
-/// owner:branch, raw JSON. The validated branch charset contains no '&', '=',
-/// '#' or '%', so it embeds in the query string without encoding.
+/// GET /api/github/pulls/{owner}/{repo}/{branch} or `.../{repo}?branch=`: open PRs
+/// whose head is owner:branch, raw JSON. The query form carries branches with a '/'
+/// (the router's path segment cannot). The validated branch charset contains no '&',
+/// '=', '#' or '%', so it embeds without encoding.
 pub func githubPullsHandler(owner: in String, repo: in String, branch: in String): Result[String, Web.ApiError] {
-  if not isValidOwnerOrRepo(owner) or not isValidOwnerOrRepo(repo) {
-    return Err(Web.badRequest("owner and repo must be valid GitHub names"))
-  }
-  if not isValidProxyBranch(branch) {
-    return Err(Web.badRequest("branch is not a valid git branch name"))
+  val url = match pullsUrl(owner, repo, branch) {
+    case Ok(u) -> u
+    case Err(m) -> return Err(badRequestOf(m))
   }
   val token = vaultGitHubToken()?
-  return githubGet(
-    "https://api.github.com/repos/" + owner + "/" + repo + "/pulls?state=open&per_page=20&head=" + owner + ":" +
-      branch,
-    token
-  )
+  return githubGet(url, token)
 }
 
-/// GET /api/github/checks/{owner}/{repo}/{branch}: check runs for the tip of
-/// a branch, raw JSON. GitHub accepts a branch name as the ref, so this is
-/// one upstream call — no separate sha lookup. Here the branch lands in the
-/// URL *path*; isValidProxyBranch's charset already rejects '#', '?', '%',
-/// spaces and backslashes, so it embeds without encoding.
+/// GET /api/github/checks/{owner}/{repo}/{branch} or `.../{repo}?ref=`: check runs
+/// for the tip of a branch, raw JSON, one upstream call. The branch lands in the URL
+/// *path*; isValidProxyBranch's charset already rejects '#', '?', '%', spaces and
+/// backslashes, so it embeds without encoding.
 pub func githubChecksHandler(owner: in String, repo: in String, branch: in String): Result[String, Web.ApiError] {
-  if not isValidOwnerOrRepo(owner) or not isValidOwnerOrRepo(repo) {
-    return Err(Web.badRequest("owner and repo must be valid GitHub names"))
-  }
-  if not isValidProxyBranch(branch) {
-    return Err(Web.badRequest("branch is not a valid git branch name"))
+  val url = match checksUrl(owner, repo, branch) {
+    case Ok(u) -> u
+    case Err(m) -> return Err(badRequestOf(m))
   }
   val token = vaultGitHubToken()?
-  return githubGet(
-    "https://api.github.com/repos/" + owner + "/" + repo + "/commits/" + branch + "/check-runs?per_page=50",
-    token
-  )
+  return githubGet(url, token)
 }
 
 // ─── Model-discovery proxy ────────────────────────────────────────────────────

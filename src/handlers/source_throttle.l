@@ -155,6 +155,7 @@ pub func isGuessFailure(e: in CloudAgents.Auth.AuthError): Bool {
     case MissingToken -> false
     case NotWhitelisted -> false
     case AuthNotConfigured -> false
+    case SessionEnded -> false
   }
 }
 

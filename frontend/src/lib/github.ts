@@ -12,7 +12,7 @@
 
 import { proxyGithubChecks, proxyGithubPulls, proxyGithubRepo, proxyGithubRepos } from './api';
 import { getConnection } from './connections';
-import { getApiToken, isSignedIn, refreshSessionToken } from './auth';
+import { isSignedIn } from './auth';
 
 const API = 'https://api.github.com';
 
@@ -58,8 +58,10 @@ export interface BranchChecks {
   runs: CheckRun[];
 }
 
+/** Whether GitHub features can work: signed in with GitHub (the server uses the token
+ *  it holds), or a personal access token the user pasted on the Integrations page. */
 export function isGitHubConnected(): boolean {
-  return getConnection('github').length > 0;
+  return isSignedIn() || getConnection('github').length > 0;
 }
 
 function headers(): HeadersInit {
@@ -72,13 +74,12 @@ function headers(): HeadersInit {
 }
 
 async function get<T>(path: string): Promise<T> {
-  let res = await fetch(`${API}${path}`, { headers: headers() });
-  if (res.status === 401 && isSignedIn() && getConnection('github') === getApiToken()) {
-    const refreshed = await refreshSessionToken();
-    if (refreshed) {
-      res = await fetch(`${API}${path}`, { headers: headers() });
-    }
+  // Direct path: only possible with a personal access token the user pasted themselves
+  // (the sign-in token never reaches the browser). Without one this is a clear error.
+  if (!getConnection('github')) {
+    throw new Error('GitHub API 401: no GitHub token on this device; the server could not serve this request either');
   }
+  const res = await fetch(`${API}${path}`, { headers: headers() });
   if (!res.ok) throw new Error(`GitHub API ${res.status}: ${await res.text()}`);
   return res.json() as Promise<T>;
 }
@@ -124,12 +125,6 @@ function mapRepo(r: RawRepo): GitHubRepo {
     stars: r.stargazers_count,
     openIssues: r.open_issues_count,
   };
-}
-
-/** The authenticated user's login (validates the token). */
-export async function getViewerLogin(): Promise<string> {
-  const me = await get<{ login: string }>('/user');
-  return me.login;
 }
 
 /** Validate an explicit token (before it's stored). Returns the login. */

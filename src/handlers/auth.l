@@ -32,6 +32,8 @@ pub enum AuthError {
   case NotWhitelisted
   // A source over its failed-attempt budget (CloudAgents.Throttle): answered 429.
   case Throttled
+  // A browser session that was genuine but has ended (revoked, expired, idle): not a guess.
+  case SessionEnded
 }
 
 pub func authErrorMessage(e: in AuthError): String {
@@ -41,6 +43,7 @@ pub func authErrorMessage(e: in AuthError): String {
     case AuthNotConfigured -> "authentication is not configured; access is disabled"
     case NotWhitelisted -> "user is not on the access whitelist"
     case Throttled -> "too many failed authentication attempts from this address; retry later"
+    case SessionEnded -> "your session has ended; sign in again"
   }
 }
 
@@ -303,6 +306,22 @@ pub func currentImportTokenId(): String {
   return t
 }
 
+/// Stamp the hash of the browser session that authenticated the current request
+/// (docs/browser-sessions.md), "" when it was authenticated some other way. Only the
+/// auth middleware calls this. A long-lived stream reads it to re-check the session
+/// while it is open.
+pub func setCurrentWebSessionHash(hash: in String): Unit {
+  threadSetData(getNamedDataSlot("cloud-agents-web-session"), hash)
+}
+
+pub func currentWebSessionHash(): String {
+  val t = threadGetData(getNamedDataSlot("cloud-agents-web-session"))
+  if DotNetString.IsNullOrEmpty(t) {
+    return ""
+  }
+  return t
+}
+
 /// Stamp the unverified client address text (the `X-Forwarded-For` header, as
 /// sent) and `User-Agent` of the current request's thread, for the security audit
 /// trail (docs/security-events.md). The auth middleware calls this first on every
@@ -312,6 +331,7 @@ pub func setRequestMeta(source: in String, userAgent: in String): Unit {
   threadSetData(getNamedDataSlot("cloud-agents-request-source"), source)
   threadSetData(getNamedDataSlot("cloud-agents-request-user-agent"), userAgent)
   threadSetData(getNamedDataSlot("cloud-agents-request-mechanism"), "")
+  threadSetData(getNamedDataSlot("cloud-agents-web-session"), "")
   threadSetData(getNamedDataSlot("cloud-agents-retry-after"), "")
   threadSetData(getNamedDataSlot("cloud-agents-throttle-charged"), "")
 }

@@ -5,8 +5,9 @@ import { completeLogin, takeReturnPath, takeStoredState } from '../lib/auth';
 
 /// GitHub redirects here with ?code=…&state=… after the user authorizes the
 /// app. Verify the state matches the one this device generated (CSRF
-/// binding), exchange the one-time code server-side, persist the grant, and
-/// land on the repo browser — which the fresh token immediately powers.
+/// binding), exchange the one-time code server-side for a browser session (an
+/// HttpOnly cookie plus a CSRF token: the GitHub token stays on the server), and
+/// land on the repo browser.
 export function AuthCallback() {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
@@ -44,8 +45,8 @@ export function AuthCallback() {
     }
     api
       .exchangeCode(code)
-      .then(({ token, login }) => {
-        completeLogin(token, login);
+      .then(({ login, csrfToken }) => {
+        completeLogin(login, csrfToken);
         // Send the user back to wherever RequireAuth redirected them from;
         // falls back to /repos when sign-in didn't originate from a guard
         // redirect (e.g. the nav bar's button).

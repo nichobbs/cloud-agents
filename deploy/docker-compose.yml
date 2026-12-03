@@ -16,6 +16,12 @@ services:
       # Empty whitelist admits no GitHub user; "1" (exactly) opts in to letting any
       # authenticated GitHub user sign in. The operator token is unaffected.
       - CLOUD_AGENTS_OPEN_SIGNUP=${CLOUD_AGENTS_OPEN_SIGNUP:-}
+      # Browser sessions (docs/browser-sessions.md): all optional.
+      - CLOUD_AGENTS_ACCEPT_GITHUB_BEARER=${CLOUD_AGENTS_ACCEPT_GITHUB_BEARER:-}
+      - CLOUD_AGENTS_COOKIE_SECURE=${CLOUD_AGENTS_COOKIE_SECURE:-1}
+      - CLOUD_AGENTS_SESSION_TTL_HOURS=${CLOUD_AGENTS_SESSION_TTL_HOURS:-}
+      - CLOUD_AGENTS_SESSION_IDLE_HOURS=${CLOUD_AGENTS_SESSION_IDLE_HOURS:-}
+      - CLOUD_AGENTS_ALLOWED_ORIGINS=${CLOUD_AGENTS_ALLOWED_ORIGINS:-}
       # Per-source failed-authentication throttle (docs/auth-throttle.md): credential guesses per
       # source per minute before 429 (default 10, exactly 0 disables) and how many
       # X-Forwarded-For entries from the right to skip to find the client (default 1,

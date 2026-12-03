@@ -1,15 +1,17 @@
-/// GitHub OAuth login state on this device.
+/// GitHub OAuth login state on this device (docs/browser-sessions.md).
 ///
-/// The OAuth token returned by POST /api/auth/github/exchange becomes the
-/// API bearer token (the same localStorage slot the static-token flow uses,
-/// so every existing api.ts call picks it up unchanged) and doubles as the
-/// GitHub connection powering the repo browser and PR/CI panels.
+/// The browser holds NO GitHub token and no bearer. Signing in leaves an HttpOnly
+/// session cookie the page cannot read, which the browser sends on its own; the page
+/// keeps only the login name (display, and the "I think I am signed in" hint) and the
+/// session's CSRF token, which it sends as a header on every request so the server can
+/// tell the app from a cross-site page. The CSRF token lives in memory and is learned
+/// again from the server after a reload (`bootstrapSession`).
 
 import { api } from './api';
-import { setConnection, clearConnection } from './connections';
+import { clearConnection, getConnection } from './connections';
 import { clearRepoCache } from './github';
 
-const TOKEN_KEY = 'cloud_agents_token';
+const LEGACY_TOKEN_KEY = 'cloud_agents_token';
 const LOGIN_KEY = 'cloud_agents_login';
 const STATE_KEY = 'cloud_agents_oauth_state';
 const RETURN_TO_KEY = 'cloud_agents_oauth_return_to';
@@ -24,16 +26,39 @@ function notifyAuthChanged(): void {
   window.dispatchEvent(new Event(AUTH_CHANGED_EVENT));
 }
 
-export function getApiToken(): string {
-  return localStorage.getItem(TOKEN_KEY) ?? '';
+let csrfToken = '';
+
+/** The session's CSRF token ('' until sign-in or `bootstrapSession`). Sent as
+ *  `X-CloudAgents-CSRF` by lib/api.authHeaders. Not a credential on its own. */
+export function getCsrfToken(): string {
+  return csrfToken;
 }
 
 export function getLogin(): string {
   return localStorage.getItem(LOGIN_KEY) ?? '';
 }
 
+/** Whether this device believes it is signed in: a hint from the stored login. The
+ *  server decides; a 401 clears the hint (lib/api.apiFetch). */
 export function isSignedIn(): boolean {
-  return getLogin().length > 0 && getApiToken().length > 0;
+  return getLogin().length > 0;
+}
+
+/** Delete what earlier versions of the app kept: the GitHub OAuth token used as the
+ *  API bearer, and the copy of it in the GitHub connection. Safe to call any number
+ *  of times; the GitHub connection is cleared only when it IS that token (a personal
+ *  access token the user pasted themselves is theirs and stays). */
+export function purgeLegacyToken(): void {
+  try {
+    const legacy = localStorage.getItem(LEGACY_TOKEN_KEY) ?? '';
+    if (legacy && getConnection('github') === legacy) {
+      clearConnection('github');
+      clearRepoCache();
+    }
+    localStorage.removeItem(LEGACY_TOKEN_KEY);
+  } catch {
+    /* storage unavailable: nothing was kept */
+  }
 }
 
 /** Random URL-safe state for the OAuth round trip (CSRF binding). */
@@ -85,44 +110,53 @@ export function takeReturnPath(): string {
   return p;
 }
 
-/** Persist a successful exchange: bearer token, display login, and the
- *  GitHub connection for the repo/PR/CI panels (fresh token → fresh caches). */
-export function completeLogin(token: string, login: string): void {
-  localStorage.setItem(TOKEN_KEY, token);
+/** Persist a successful exchange: the display login and the session's CSRF token. The
+ *  GitHub token never reaches the page, so there is no GitHub connection to set up:
+ *  the repo, PR and CI panels go through the server (lib/github). */
+export function completeLogin(login: string, csrf: string): void {
+  purgeLegacyToken();
   localStorage.setItem(LOGIN_KEY, login);
-  setConnection('github', token);
+  csrfToken = csrf;
   clearRepoCache();
   notifyAuthChanged();
 }
 
-/** Forget everything this device knows about the signed-in user, and ask the
- *  server (best-effort) to drop the token's validation-cache row so its next
- *  presentation must revalidate live. The server call fires FIRST — while the
- *  token is still in storage for authHeaders() — but the local forget is
- *  synchronous and unconditional: a failed or slow server round trip never
- *  blocks or cancels signing out on this device. */
+function forgetLocally(): void {
+  localStorage.removeItem(LOGIN_KEY);
+  csrfToken = '';
+  clearRepoCache();
+  notifyAuthChanged();
+}
+
+/** Sign out: ask the server to end the session (clearing the cookie), and forget the
+ *  login here either way. The server call fires FIRST so it still carries the CSRF
+ *  token, but the local forget is synchronous and unconditional: a failed or slow
+ *  round trip never blocks signing out on this device. */
 export function signOut(): void {
   void api.logout().catch(() => {
-    /* best-effort — the device forgets the token regardless */
+    /* best-effort — the device forgets the login regardless */
   });
-  localStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(LOGIN_KEY);
-  clearConnection('github');
-  clearRepoCache();
-  notifyAuthChanged();
+  forgetLocally();
 }
 
-/** Attempt to proactively refresh the token with the server. Returns true if refreshed. */
-export async function refreshSessionToken(): Promise<boolean> {
+/** The server ended the session (401): forget the login here without calling logout. */
+export function sessionEnded(): void {
+  forgetLocally();
+}
+
+/** After a page load: if this device believes it is signed in, ask the server who the
+ *  cookie says it is, and learn the CSRF token. Returns whether the session is live. A
+ *  401 clears the hint; a network failure leaves it (the next request decides). */
+export async function bootstrapSession(): Promise<boolean> {
+  purgeLegacyToken();
   if (!isSignedIn()) return false;
   try {
-    const grant = await api.refreshToken();
-    if (grant && grant.token) {
-      completeLogin(grant.token, grant.login || getLogin());
-      return true;
-    }
-  } catch {
-    /* ignore background refresh failure */
+    const me = await api.getSession();
+    csrfToken = me.csrfToken;
+    if (me.login && me.login !== getLogin()) localStorage.setItem(LOGIN_KEY, me.login);
+    return true;
+  } catch (err) {
+    if (err instanceof Error && /^401\b/.test(err.message)) forgetLocally();
+    return false;
   }
-  return false;
 }

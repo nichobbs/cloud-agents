@@ -1,127 +1,71 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { api, apiFetch } from './api';
-import { completeLogin, getApiToken, isSignedIn, takeReturnPath } from './auth';
+import { api, apiFetch, authHeaders } from './api';
+import { completeLogin, getCsrfToken, isSignedIn, sessionEnded, takeReturnPath } from './auth';
 
 beforeEach(() => {
   localStorage.clear();
   sessionStorage.clear();
+  sessionEnded(); // the CSRF token is module state
 });
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('authHeaders', () => {
+  it('carries only the CSRF token, never an Authorization bearer', () => {
+    completeLogin('octocat', 'csrf-abc');
+    const h = authHeaders() as Record<string, string>;
+    expect(h['X-CloudAgents-CSRF']).toBe('csrf-abc');
+    expect(h['Authorization']).toBeUndefined();
+    expect(Object.keys(h)).toEqual(['X-CloudAgents-CSRF']);
+  });
+
+  it('is empty when there is no session', () => {
+    expect(authHeaders()).toEqual({});
+  });
+});
+
 describe('apiFetch 401 handling', () => {
-  it('retries request with fresh token when refreshToken succeeds on 401', async () => {
-    completeLogin('gho_old', 'octocat');
-
-    const fetchMock = vi.fn()
-      // First call (listSessions): 401
-      .mockResolvedValueOnce(new Response('401 unauthorized', { status: 401 }))
-      // Second call (refreshToken POST /api/auth/github/refresh): 200 with new token
-      .mockResolvedValueOnce(new Response(JSON.stringify({ token: 'gho_new', login: 'octocat', userId: 'gh-1' }), { status: 200 }))
-      // Third call (retried listSessions): 200
-      .mockResolvedValueOnce(new Response(JSON.stringify({ sessions: [] }), { status: 200 }));
-
+  it('ends the sign-in and saves the return path when the session has ended', async () => {
+    completeLogin('octocat', 'csrf-abc');
+    const fetchMock = vi.fn().mockResolvedValueOnce(new Response('{"error":"your session has ended; sign in again"}', { status: 401 }));
     vi.stubGlobal('fetch', fetchMock);
 
-    const res = await apiFetch('/api/sessions', { headers: { Authorization: 'Bearer gho_old' } });
-    expect(res.status).toBe(200);
-    expect(getApiToken()).toBe('gho_new');
-  });
-
-  it('signs out and saves return path when refreshToken fails on 401', async () => {
-    completeLogin('gho_old', 'octocat');
-
-    const fetchMock = vi.fn()
-      // First call: 401
-      .mockResolvedValueOnce(new Response('401 unauthorized', { status: 401 }))
-      // Second call (refreshToken): 401
-      .mockResolvedValueOnce(new Response('401 unauthorized', { status: 401 }));
-
-    vi.stubGlobal('fetch', fetchMock);
-
-    const res = await apiFetch('/api/sessions', { headers: { Authorization: 'Bearer gho_old' } });
+    const res = await apiFetch('/api/sessions', { headers: authHeaders() });
     expect(res.status).toBe(401);
+    // No token refresh and no retry: the server keeps and refreshes the GitHub token.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(isSignedIn()).toBe(false);
+    expect(getCsrfToken()).toBe('');
     expect(takeReturnPath()).toBe(window.location.pathname + window.location.search);
-  });
-
-  it('signs out and saves return path when the post-refresh retry still comes back 401 (#857)', async () => {
-    completeLogin('gho_old', 'octocat');
-
-    const fetchMock = vi.fn()
-      // First call (listSessions): 401
-      .mockResolvedValueOnce(new Response('401 unauthorized', { status: 401 }))
-      // Second call (refreshToken): succeeds with a fresh token...
-      .mockResolvedValueOnce(new Response(JSON.stringify({ token: 'gho_new', login: 'octocat', userId: 'gh-1' }), { status: 200 }))
-      // ...but the retried request with that fresh token is STILL 401 (e.g.
-      // the user was removed from the whitelist between refresh and retry).
-      .mockResolvedValueOnce(new Response('401 unauthorized', { status: 401 }));
-
-    vi.stubGlobal('fetch', fetchMock);
-
-    const res = await apiFetch('/api/sessions', { headers: { Authorization: 'Bearer gho_old' } });
-    expect(res.status).toBe(401);
-    expect(isSignedIn()).toBe(false);
-    expect(takeReturnPath()).toBe(window.location.pathname + window.location.search);
-  });
-
-  it('queues concurrent 401 requests behind a single refresh and retries all with fresh token', async () => {
-    completeLogin('gho_old', 'octocat');
-
-    let refreshCalls = 0;
-    let sessionsAttempt = 0;
-    let promptsAttempt = 0;
-
-    const fetchMock = vi.fn().mockImplementation((input: string) => {
-      if (input.includes('/api/auth/github/refresh')) {
-        refreshCalls++;
-        return Promise.resolve(new Response(JSON.stringify({ token: 'gho_new', login: 'octocat', userId: 'gh-1' }), { status: 200 }));
-      }
-      if (input.includes('/api/sessions')) {
-        sessionsAttempt++;
-        if (sessionsAttempt === 1) return Promise.resolve(new Response('401 unauthorized', { status: 401 }));
-        return Promise.resolve(new Response(JSON.stringify({ sessions: [] }), { status: 200 }));
-      }
-      if (input.includes('/api/prompts')) {
-        promptsAttempt++;
-        if (promptsAttempt === 1) return Promise.resolve(new Response('401 unauthorized', { status: 401 }));
-        return Promise.resolve(new Response(JSON.stringify({ prompts: [] }), { status: 200 }));
-      }
-      return Promise.resolve(new Response('404 not found', { status: 404 }));
-    });
-
-    vi.stubGlobal('fetch', fetchMock);
-
-    const [res1, res2] = await Promise.all([
-      apiFetch('/api/sessions', { headers: { Authorization: 'Bearer gho_old' } }),
-      apiFetch('/api/prompts', { headers: { Authorization: 'Bearer gho_old' } }),
-    ]);
-
-    expect(res1.status).toBe(200);
-    expect(res2.status).toBe(200);
-    expect(refreshCalls).toBe(1);
-    expect(getApiToken()).toBe('gho_new');
   });
 
   it('does not sign out when a 401 only means the vaulted GitHub connection expired', async () => {
-    completeLogin('gho_old', 'octocat');
+    completeLogin('octocat', 'csrf-abc');
 
     const fetchMock = vi.fn().mockResolvedValueOnce(
       new Response('Your GitHub connection has expired — please sign in with GitHub again.', { status: 401 }),
     );
     vi.stubGlobal('fetch', fetchMock);
 
-    const res = await apiFetch('/api/sessions/s1/pr', { headers: { Authorization: 'Bearer gho_old' } });
+    const res = await apiFetch('/api/sessions/s1/pr', { headers: authHeaders() });
     expect(res.status).toBe(401);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(isSignedIn()).toBe(true);
-    expect(getApiToken()).toBe('gho_old');
+    expect(getCsrfToken()).toBe('csrf-abc');
+  });
+
+  it('leaves the sign-in alone when an /api/auth/ request answers 401', async () => {
+    completeLogin('octocat', 'csrf-abc');
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(new Response('not signed in', { status: 401 })));
+    const res = await apiFetch('/api/auth/session', {});
+    expect(res.status).toBe(401);
+    expect(isSignedIn()).toBe(true);
   });
 
   it('summarises a gateway HTML error page instead of surfacing the markup', async () => {
-    completeLogin('gho_old', 'octocat');
+    completeLogin('octocat', 'csrf-abc');
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
       new Response('<!DOCTYPE html><html><body>A timeout occurred</body></html>', { status: 524 }),
     ));

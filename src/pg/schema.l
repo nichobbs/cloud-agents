@@ -58,12 +58,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0005_claude_session_import", statements = claudeSessionImportStatements()),
     PgMigration(version = "0006_graph_ingest_tokens", statements = graphIngestTokenStatements()),
     PgMigration(version = "0007_security_events", statements = securityEventStatements()),
-    PgMigration(version = "0008_kill_switch", statements = killSwitchStatements())
+    PgMigration(version = "0008_kill_switch", statements = killSwitchStatements()),
+    PgMigration(version = "0009_web_sessions", statements = webSessionStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0008_kill_switch"
+  return "0009_web_sessions"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1160,4 +1161,33 @@ func listContainerSessionsFn(): String {
     "OR (p_kind = 'tenant' AND s.tenant_id = p_tenant) " +
     "OR (p_kind = 'user' AND s.user_id = p_user AND (p_tenant = '' OR s.tenant_id = p_tenant))) " +
     "ORDER BY s.cancel_requested, s.tenant_id, s.id LIMIT LEAST(GREATEST(p_limit, 0), 5001) $fn$"
+}
+
+/// 0009: browser sessions (docs/browser-sessions.md). A GLOBAL table (a session is
+/// read before any tenant is known, like `import_tokens`), so
+/// `CloudAgents.PgStore.WebSessions` authorises each read itself. Only the SHA-256
+/// of the session id is stored, never the id; the session's own copy of the user's
+/// GitHub token is stored encrypted with the credential vault's key and format. The
+/// service role may read, insert, update and delete rows (the sweep deletes ended
+/// ones); nothing here is a secret in the clear.
+func webSessionStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.web_sessions (" + "token_hash text PRIMARY KEY, " +
+      "public_id text NOT NULL UNIQUE, " +
+      "user_id text NOT NULL CHECK (user_id <> ''), " +
+      "login text NOT NULL DEFAULT '', " +
+      "github_token_encrypted text NOT NULL, " +
+      "created_at timestamptz NOT NULL DEFAULT now(), " +
+      "last_used_at timestamptz NOT NULL DEFAULT now(), " +
+      "expires_at timestamptz NOT NULL, " +
+      "github_validated_at timestamptz NOT NULL DEFAULT now(), " +
+      "revoked_at timestamptz, " +
+      "revoked_reason text NOT NULL DEFAULT '', " +
+      "created_source text NOT NULL DEFAULT '', " +
+      "created_user_agent text NOT NULL DEFAULT '')",
+    "CREATE INDEX web_sessions_user ON public.web_sessions (user_id, created_at DESC)",
+    "CREATE INDEX web_sessions_ended ON public.web_sessions (expires_at)",
+    "REVOKE ALL ON public.web_sessions FROM PUBLIC",
+    "GRANT SELECT, INSERT, UPDATE, DELETE ON public.web_sessions TO cloudagents_app"
+  ]
 }

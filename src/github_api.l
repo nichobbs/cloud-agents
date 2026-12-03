@@ -350,6 +350,52 @@ pub func httpGetWithBearer(url: in String, bearerToken: in String, userAgent: in
   }
 }
 
+/// Whether the GitHub proxy's request follows redirects. It never does: the bearer
+/// would be replayed to whatever host a 3xx names. Its own function so a test can pin
+/// it (the request itself needs the network).
+pub func githubApiGetFollowsRedirects(): Bool {
+  return false
+}
+
+
+/// GET an api.github.com URL with `bearerToken`, for the server-side GitHub proxy
+/// (CloudAgents.Proxy), with the guarantees that surface needs: the URL must begin
+/// `https://api.github.com/` (checked here as well as by the proxy's own allowlist),
+/// redirects are NOT followed (the bearer is never replayed to another host; a 3xx is
+/// an error), only a 2xx answer is returned, the body is read as UTF-8 to at most
+/// maxProxyResponseBytes, and the request times out after 15 seconds. The only
+/// headers are Authorization, Accept and User-Agent.
+pub func httpGetGitHubApi(url: in String, bearerToken: in String, userAgent: in String): Result[String, String] {
+  if not url.startsWith("https://api.github.com/") {
+    return Err(error = "GET failed: refused: not an api.github.com URL")
+  }
+  return try {
+    val req = createRequest(url)
+    setMethod(req, "GET")
+    setTimeout(req, requestTimeoutMillis)
+    setReadWriteTimeout(req, requestTimeoutMillis)
+    setAllowAutoRedirect(req, githubApiGetFollowsRedirects())
+    setUserAgent(req, userAgent)
+    setAccept(req, "application/json")
+    headerSet(getHeaders(req), "Authorization", "Bearer " + bearerToken)
+    val resp = getHttpResponse(req)
+    defer {
+      httpResponseDispose(resp)
+    }
+    match checkSuccessStatus("GET", url, getStatusCode(resp)) {
+      case Ok(_) -> ()
+      case Err(e) -> return Err(error = e)
+    }
+    val stream = getHttpResponseStream(resp)
+    defer {
+      streamDispose(stream)
+    }
+    Ok(value = readAllUtf8(stream))
+  } catch Bug as b {
+    Err(error = "GET " + url + " failed: " + b.message)
+  }
+}
+
 /// The HTTP status a failed request reported, or 0 when it reported none (a
 /// transport failure). Every error from this module reads
 /// `"<METHOD> <url> failed: <message>"`, and the platform names the status as
