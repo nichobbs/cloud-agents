@@ -387,3 +387,44 @@ test "Test getSpace returns None for a non-member in the same tenant" {
   }
   assertEqual(match mine { case Some(v) -> v.status; case None -> "none" }, "active", "status updated")
 }
+
+/// Concurrency: the harness has no threads, so this pins the lock path.
+/// removeMember serialises on lockSpaceSql(); a second unit asking for the same
+/// lock while the first holds it must be blocked (lock_timeout makes it fail).
+test "Test removeMember's space lock blocks a concurrent holder" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  val c1 = serviceConn()
+  val c2 = serviceConn()
+  defer {
+    c1.close()
+    c2.close()
+  }
+  val t1 = match CloudAgents.Pg.beginTenantUnit(c1, a) {
+    case Ok(t) -> t
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  val t2 = match CloudAgents.Pg.beginTenantUnit(c2, a) {
+    case Ok(t) -> t
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  match CloudAgents.Pg.queryIn(t1, CloudAgents.PgStore.Spaces.lockSpaceSql(), [sp.id]) {
+    case Ok(r) -> assertEqual(toString(r.length), "1", "first unit locks the space")
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  match CloudAgents.Pg.execIn(t2, "SET LOCAL lock_timeout = '300ms'", []) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  val blocked = match CloudAgents.Pg.queryIn(t2, CloudAgents.PgStore.Spaces.lockSpaceSql(), [sp.id]) {
+    case Ok(_) -> false
+    case Err(_) -> true
+  }
+  CloudAgents.Pg.rollbackUnit(t2)
+  CloudAgents.Pg.rollbackUnit(t1)
+  assertTrue(blocked, "a second holder of the space lock waits")
+}

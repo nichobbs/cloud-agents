@@ -10,7 +10,14 @@
 //!   take effect only when the caller is a member; owner-only rules are the
 //!   handler's call through `memberRole`;
 //! - `createSpace` writes the space and its owner member in one unit;
-//! - `removeMember` never removes the last owner (one atomic DELETE).
+//! - `removeMember` never removes the last owner: it first takes a row lock on
+//!   the space (`lockSpaceSql`), serialising concurrent removals in that space,
+//!   then DELETEs with the owner count evaluated after the lock (a fresh
+//!   READ COMMITTED snapshot), so two simultaneous removals cannot both pass;
+//! - several members may hold the `owner` role; `spaces.owner_user_id` is the
+//!   creator and informational only.
+//! - `addMember` and `setSpaceStatus` return Unit and are silent no-ops for a
+//!   non-member caller: handlers must gate with `memberRole` first.
 @runtime_checked
 package CloudAgents.PgStore.Spaces
 
@@ -55,7 +62,8 @@ func toSpace(r: in DbRow): CloudAgents.Spaces.Model.Space {
 }
 
 /// Create a space in status `planning`, with the caller as its owner member,
-/// in one transaction.
+/// in one transaction. `owner_user_id` records the creator and is informational:
+/// authority comes from the `owner` role in `space_members`.
 pub func createSpace(
   name: in String, sourceRef: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[CloudAgents.Spaces.Model.Space, CloudAgents.Db.DbError] {
@@ -167,8 +175,16 @@ pub func addMember(
   return Ok(value = ())
 }
 
+/// The statement `removeMember` runs first to serialise removals per space.
+pub func lockSpaceSql(): String {
+  return "SELECT id FROM spaces WHERE id = @p0 FOR UPDATE"
+}
+
 /// Remove a member. False when nothing was removed: the user is not a member,
-/// the caller is not one, or it would remove the space's last owner.
+/// the caller is not one, or it would remove the space's last owner (any role
+/// `owner` counts, not just `spaces.owner_user_id`). The space row is locked
+/// first so concurrent removals queue and each sees the other's result.
+/// Handlers must gate with `memberRole` first.
 pub func removeMember(
   spaceId: in String, userId: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[Bool, CloudAgents.Db.DbError] {
@@ -176,6 +192,7 @@ pub func removeMember(
   defer {
     CloudAgents.PgStore.release(u)
   }
+  CloudAgents.PgStore.q(u, lockSpaceSql(), [spaceId])?
   val n = CloudAgents.PgStore.ex(u, "DELETE FROM space_members t WHERE t.space_id = @p0 AND t.user_id = @p1 " + "AND EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = t.tenant_id AND me.space_id = t.space_id " + "AND me.user_id = @p2) " + "AND (t.role <> 'owner' OR (SELECT count(*) FROM space_members o WHERE o.tenant_id = t.tenant_id " + "AND o.space_id = t.space_id AND o.role = 'owner') > 1)", [spaceId, userId, sc.userId])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = n > 0)
