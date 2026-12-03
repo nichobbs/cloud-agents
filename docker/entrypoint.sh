@@ -367,6 +367,14 @@ EOF
     # CLOUD_AGENTS_* vars, HOME, ...) through unchanged — exactly as it
     # already did for the final `claude` invocation before this change, which
     # is why nothing below needs its own `runuser` wrapper any more.
+    # Repository MCP trust (docs/runner-isolation.md): a managed setting, which the cloned
+    # repository cannot override, says its .mcp.json servers are not auto-enabled, unless the
+    # session trusts the repository. Best-effort: the project settings below carry the same
+    # decision.
+    # shellcheck source=repo-mcp-trust.sh
+    source /usr/local/bin/repo-mcp-trust.sh
+    cloud_agents_write_managed_mcp_policy /etc/claude-code \
+        || echo "entrypoint: could not write the managed MCP policy, continuing" >&2
     export CLOUD_AGENTS_ENTRYPOINT_STAGE=user
     exec runuser -u claude-user -m -- "$0" "$@"
 fi
@@ -409,7 +417,9 @@ fi
 # user-supplied and this entrypoint does not render/overwrite that path the
 # way it does /workspace/.claude/mcp.json. That's an intentional tradeoff
 # here, not an oversight: this container IS the sandbox, the same trust model
-# entrypoint-gemini.sh already states explicitly for --yolo.
+# entrypoint-gemini.sh already states explicitly for --yolo. EXCEPT for the repository's
+# MCP servers, which run commands at startup outside the permission prompt: those are NOT
+# trusted unless the session says so (docker/repo-mcp-trust.sh, docs/runner-isolation.md).
 #
 # ~/.claude.json lives on the home volume, which is shared across all of a
 # user's sessions (docker_manager.l's homeVolumeBindFor is keyed on
@@ -615,6 +625,13 @@ elif [ "${CALLBACKS_ACTIVE}" = "1" ] && [ -f /etc/claude/settings-callbacks.json
 elif [ -f /etc/claude/settings.json.template ]; then
     cp /etc/claude/settings.json.template /workspace/.claude/settings.json
 fi
+
+# The repository's own .mcp.json is not trusted unless the session says so (docs/runner-isolation.md):
+# the rendered settings say so explicitly (enableAllProjectMcpServers, disabledMcpjsonServers).
+# shellcheck source=repo-mcp-trust.sh
+source /usr/local/bin/repo-mcp-trust.sh
+cloud_agents_apply_repo_mcp_policy /workspace/.claude/settings.json /workspace/.mcp.json \
+    || echo "entrypoint: could not apply the repository MCP trust policy to the settings, continuing" >&2
 
 # Render the session's profile-granted skills/subagents/MCP servers into
 # Claude's own native config (docker/inject-library.sh). Reconciled every

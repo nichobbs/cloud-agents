@@ -778,6 +778,29 @@ export const api = {
     return (await res.json()) as ObserverSettings;
   },
 
+  /** Whether a profile trusts a cloned repository's own .mcp.json (off by default), the deployment's
+   *  setting, and the effective result (docs/runner-isolation.md). */
+  getRepoMcpTrust: async (profileId: string): Promise<{ trust: boolean; deployment: string; effective: boolean }> => {
+    const res = await apiFetch(`${BASE}/api/profiles/${encodeURIComponent(profileId)}/repo-mcp-trust`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    return res.json();
+  },
+
+  setRepoMcpTrust: async (
+    profileId: string,
+    trust: boolean,
+  ): Promise<{ trust: boolean; deployment: string; effective: boolean }> => {
+    const res = await apiFetch(`${BASE}/api/profiles/${encodeURIComponent(profileId)}/repo-mcp-trust`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ trust }),
+    });
+    if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
+    return res.json();
+  },
+
   /** The observer's state for a session. A 404 (ApiError) means an older backend. */
   getObserverStatus: async (sessionId: string): Promise<ObserverStatus> => {
     const res = await apiFetch(`${BASE}/api/sessions/${sessionId}/ledger/observer`, {

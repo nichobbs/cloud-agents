@@ -839,3 +839,62 @@ test "Network policy resolves and fails closed for unknown profiles" {
     case Err(e) -> assertTrue(false, "policy read failed: " + CloudAgents.Db.dbErrorMessage(e))
   }
 }
+
+test "A profile's repository MCP trust is off by default, per profile, owner-only, and reported with the deployment setting" {
+  if not live() {
+    return
+  }
+  val userId = freshUser("prof-repo-mcp")
+  val sc = CloudAgents.Pg.personalScope(userId)
+  val p = mustProfile(addProfile(sc, "mcp-default", "", "none", "selected", [], [], [], [], "all", []))
+  val other = mustProfile(addProfile(sc, "mcp-other", "", "none", "selected", [], [], [], [], "all", []))
+  match CloudAgents.Repository.profileRepoMcpTrust(sc, p.id) {
+    case Ok(b) -> assertFalse(b, "a new profile does not trust the repository's MCP servers")
+    case Err(e) -> assertTrue(false, "read failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.Repository.profileRepoMcpTrust(sc, "") {
+    case Ok(b) -> assertFalse(b, "no profile: off")
+    case Err(e) -> assertTrue(false, "read failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.Repository.profileRepoMcpTrust(sc, "does-not-exist") {
+    case Ok(b) -> assertFalse(b, "an unresolved profile: off")
+    case Err(e) -> assertTrue(false, "read failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.Repository.setProfileRepoMcpTrust(sc, p.id, true) {
+    case Ok(n) -> assertEqualInt(n, 1, "one profile updated")
+    case Err(e) -> assertTrue(false, "set failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.Repository.profileRepoMcpTrust(sc, p.id) {
+    case Ok(b) -> assertTrue(b, "now on")
+    case Err(e) -> assertTrue(false, "read failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.Repository.profileRepoMcpTrust(sc, other.id) {
+    case Ok(b) -> assertFalse(b, "another profile is untouched")
+    case Err(e) -> assertTrue(false, "read failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  val stranger = freshUser("prof-repo-mcp-stranger")
+  match CloudAgents.Repository.setProfileRepoMcpTrust(CloudAgents.Pg.personalScope(stranger), p.id, false) {
+    case Ok(n) -> assertEqualInt(n, 0, "another user cannot change it")
+    case Err(e) -> assertTrue(false, "set failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  // Saving the profile itself does not reset the opt-in.
+  CloudAgents.Auth.setCurrentUserId(userId)
+  match getRepoMcpTrustHandler(p.id) {
+    case Ok(j) -> {
+      assertTrue(j.contains("\"trust\":true"), "the handler reports it: " + j)
+      assertTrue(j.contains("\"deployment\":\"profile\""), "and the default deployment setting: " + j)
+      assertTrue(j.contains("\"effective\":true"), "so it is effective: " + j)
+    }
+    case Err(e) -> assertTrue(false, "handler failed: " + e.message)
+  }
+  match setRepoMcpTrustHandler("does-not-exist", RepoMcpTrustRequest(trust = true)) {
+    case Ok(_) -> assertTrue(false, "an unknown profile is a 404")
+    case Err(e) -> assertEqualInt(e.status, 404, "404")
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REPO_MCP_TRUST", "never")
+  match getRepoMcpTrustHandler(p.id) {
+    case Ok(j) -> assertTrue(j.contains("\"effective\":false") and j.contains("\"deployment\":\"never\""), "never closes the opt-in: " + j)
+    case Err(e) -> assertTrue(false, "handler failed: " + e.message)
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_REPO_MCP_TRUST", "")
+}

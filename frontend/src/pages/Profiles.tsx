@@ -97,6 +97,8 @@ export function Profiles() {
   const editingIdRef = useRef<string | null>(null);
   const [observer, setObserver] = useState<ObserverSettings>(DEFAULT_OBSERVER);
   const [observerLoading, setObserverLoading] = useState(false);
+  const [trustRepoMcp, setTrustRepoMcp] = useState(false);
+  const [repoMcpDeployment, setRepoMcpDeployment] = useState('profile');
   const [enabledHarnessIds, setEnabledHarnessIds] = useState<Set<string> | null>(null);
 
   // Which harnesses actually have a runner image on this deployment (#523).
@@ -155,6 +157,8 @@ export function Profiles() {
     setDelegateAllow('');
     setObserver(DEFAULT_OBSERVER);
     setObserverLoading(false);
+    setTrustRepoMcp(false);
+    setRepoMcpDeployment('profile');
   };
 
   const startEdit = (p: Profile) => {
@@ -173,6 +177,18 @@ export function Profiles() {
     setSetupScript(p.setupScript ?? '');
     setDelegateAllow(p.delegateAllow ?? '');
     setObserver(DEFAULT_OBSERVER);
+    setTrustRepoMcp(false);
+    api
+      .getRepoMcpTrust(p.id)
+      .then(t => {
+        if (editingIdRef.current === p.id) {
+          setTrustRepoMcp(t.trust);
+          setRepoMcpDeployment(t.deployment);
+        }
+      })
+      .catch(() => {
+        // An older backend has no such route: the box stays off, which is the safe state.
+      });
     setObserverLoading(true);
     api
       .getObserverSettings(p.id)
@@ -242,6 +258,15 @@ export function Profiles() {
         setEditingId(profileId);
         await reload();
         setError(err instanceof Error ? err.message : 'Failed to save observer settings');
+        return;
+      }
+      try {
+        await api.setRepoMcpTrust(profileId, trustRepoMcp);
+      } catch (err) {
+        editingIdRef.current = profileId;
+        setEditingId(profileId);
+        await reload();
+        setError(err instanceof Error ? err.message : 'Failed to save the repository MCP trust setting');
         return;
       }
       clearForm();
@@ -502,6 +527,28 @@ export function Profiles() {
             Which workers the agent may hand tasks to with <code>delegate-task</code>: comma-separated{' '}
             <code>opencode</code>, <code>claude</code>, <code>codex</code> or <code>gemini</code>, optionally with{' '}
             <code>:model</code> (wildcards allowed), e.g. <code>opencode:*-free, codex:gpt-5*</code>. Empty allows any.
+          </div>
+        </div>
+
+        <div style={grantsBoxStyle}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', ...labelStyle }}>
+            <input
+              type="checkbox"
+              checked={trustRepoMcp}
+              disabled={repoMcpDeployment === 'never'}
+              onChange={e => setTrustRepoMcp(e.target.checked)}
+            />
+            Trust the repository's MCP servers (they run commands when a session starts)
+          </label>
+          <div style={hintStyle}>
+            A cloned repository can ship a <code>.mcp.json</code> defining MCP servers. Claude starts them
+            before any prompt, outside the permission checks, with this session's environment (model keys,
+            GitHub token). Leave this off unless you trust every repository sessions with this profile will
+            clone. The other harnesses run with approvals bypassed already, so this setting changes what
+            Claude loads.
+            {repoMcpDeployment === 'never' && ' This deployment does not allow it (CLOUD_AGENTS_REPO_MCP_TRUST=never).'}
+            {repoMcpDeployment === 'always' &&
+              ' This deployment trusts every repository regardless of this box (CLOUD_AGENTS_REPO_MCP_TRUST=always).'}
           </div>
         </div>
 

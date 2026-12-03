@@ -284,6 +284,7 @@ COPY docker/delegate-task.sh /usr/local/bin/delegate-task
 # the claude harness keeps its own MCP registration, so register_callbacks_mcp
 # itself is never called here.
 COPY docker/register-callbacks-mcp.sh /usr/local/bin/register-callbacks-mcp.sh
+COPY docker/repo-mcp-trust.sh /usr/local/bin/repo-mcp-trust.sh
 # entrypoint.sh sources this (never runs it as its own process — see its own
 # header comment for why) to unset NODE_EXTRA_CA_CERTS before the harness
 # starts when no corporate/proxy root CA was baked in, avoiding the TLS
@@ -294,7 +295,7 @@ COPY docker/settings.json.template /etc/claude/settings.json.template
 COPY docker/settings-callbacks.json.template /etc/claude/settings-callbacks.json.template
 COPY docker/branch-policy-rules.md /etc/cloud-agents/branch-policy-rules.md
 COPY docker/session-tools-guide.md /etc/cloud-agents/session-tools-guide.md
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/reconcile-repos.sh /usr/local/bin/create-fallback-branch.sh /usr/local/bin/inject-library.sh /usr/local/bin/render-branch-policy.sh /usr/local/bin/register-callbacks-mcp.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh /usr/local/bin/cloud-agents-shim /usr/local/bin/delegate-task
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/reconcile-repos.sh /usr/local/bin/create-fallback-branch.sh /usr/local/bin/inject-library.sh /usr/local/bin/render-branch-policy.sh /usr/local/bin/register-callbacks-mcp.sh /usr/local/bin/repo-mcp-trust.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh /usr/local/bin/cloud-agents-shim /usr/local/bin/delegate-task
 
 # Build-time shim smoke test (#805/#814, same as the other four runner
 # images): run the shim with no env and expect its own missing-required-env
