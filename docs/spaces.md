@@ -80,7 +80,7 @@ behaves as before.
 The plan is versioned text. A contributor or owner saves a draft
 (`POST /api/spaces/{id}/plan`), the owner approves a version. **The first plan
 approval moves the space from `planning` to `active`** (`approvePlan` in the
-store, same transaction). Approving supersedes the previously approved version.
+store, same transaction; so does an approved `plan_change` proposal, below). Approving supersedes the previously approved version.
 A **stale draft cannot be approved**: `approvePlan` refuses (409) a draft whose
 version is lower than an already-approved version, and also a version that is
 not a draft (missing, malformed, already approved); nothing changes. The owner
@@ -102,8 +102,10 @@ see `validateProposal`).
 - Approving a `contract_change` inserts **exactly one new contract version**
   (`max(version)+1`, recording `proposal_id`) in the same transaction. Rejecting
   creates none. Approving a `plan_change` inserts a new approved plan version and
-  supersedes the previous one; it does not by itself move a `planning` space to
-  `active` (only a plan approval does). A `question` produces no version.
+  supersedes the previous one, and moves a `planning` space to `active` in the
+  same transaction (an already `active` space is left alone; a rejection changes
+  nothing), so the planner's `space_propose` `plan_change` opens the plan gate
+  once the owner approves it. A `question` produces no version.
 - The owner can also withdraw an open proposal.
 
 ## The agent tools

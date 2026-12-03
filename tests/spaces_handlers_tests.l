@@ -1067,6 +1067,20 @@ test "Test createSession in a planning space allows the planner area" {
   assertTrue(okBody(listSpaceSessionsHandler(id)).contains(sid), "listed in the space")
 }
 
+test "Test createSession is allowed for a non-planner area once a plan_change proposal is approved" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Plan change gate")
+  assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, "frontend"))), 409, "planning: refused")
+  val pid = raise(id, "plan_change", "the plan", "plan body")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "ok"))), 200, "approve")
+  assertTrue(okBody(getSpaceHandler(id)).contains("\"status\":\"active\""), "space is active")
+  val sid = createdId(CloudAgents.Handlers.createSession(newReq(id, "frontend")))
+  assertTrue(spaceOf(sid) == Some(value = id), "attached after the plan_change approval")
+}
+
 test "Test createSession in an active space attaches the session" {
   if not live() {
     return

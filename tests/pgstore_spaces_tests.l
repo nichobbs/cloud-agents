@@ -587,6 +587,27 @@ test "Test plan_change approved creates an approved plan version" {
   assertEqual(plans[0].status, "superseded", "v1 superseded")
   assertEqual(plans[1].version + ":" + plans[1].status + ":" + plans[1].body, "2:approved:plan two", "v2 approved from proposal")
   assertEqual(plans[1].approvedBy, a.userId, "approver")
+  assertEqual(spaceStatus(sp.id, a), "active", "space already active stays active")
+}
+
+test "Test plan_change approved activates a planning space and rejected leaves it planning" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  assertEqual(spaceStatus(sp.id, a), "planning", "starts planning")
+  val rej = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "plan_change", "plan x", a), a))
+  assertTrue(not isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, rej.id, "rejected", "no", a.userId, a))), "rejected")
+  assertEqual(spaceStatus(sp.id, a), "planning", "a rejected plan_change leaves the space planning")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a)).length), "0", "no plan from a rejection")
+  val ok = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "plan_change", "plan one", a), a))
+  assertTrue(not isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, ok.id, "approved", "yes", a.userId, a))), "approved")
+  assertEqual(spaceStatus(sp.id, a), "active", "an approved plan_change activates the planning space")
+  val c = unwrap(CloudAgents.PgStore.Spaces.raiseProposal(proposal(sp.id, "contract_change", "c", a), a))
+  assertTrue(not isNone(unwrap(CloudAgents.PgStore.Spaces.decideProposal(sp.id, c.id, "approved", "yes", a.userId, a))), "contract approved")
+  assertEqual(spaceStatus(sp.id, a), "active", "still active")
 }
 
 test "Test withdrawProposal only works on an open proposal" {

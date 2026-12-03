@@ -588,8 +588,10 @@ pub func listProposals(
 /// `approved` + contract_change inserts the next contract version from
 /// `proposedBody`; `approved` + plan_change inserts the next plan version as
 /// `approved` and supersedes the previous approved one. All in one unit. An
-/// invalid decision is an Err. Approving a plan_change does not move the space
-/// out of `planning` (only `approvePlan` does).
+/// approved plan_change also moves a `planning` space to `active` (the same
+/// statement `approvePlan` runs; an active space is left alone), so the planner's
+/// plan_change is a way to open the plan gate. A rejection changes no space. An
+/// invalid decision is an Err.
 pub func decideProposal(
   spaceId: in String, proposalId: in String, decision: in String, reason: in String, decidedBy: in String,
   sc: in CloudAgents.Pg.TenantScope
@@ -617,6 +619,7 @@ pub func decideProposal(
     CloudAgents.PgStore.ex(u, "UPDATE space_plans SET status = 'superseded' WHERE space_id = @p0 AND status = 'approved'", [spaceId])?
     val author = if decided.raisedByUser.length.toInt() > 0 { decided.raisedByUser } else { decidedBy }
     CloudAgents.PgStore.ex(u, "INSERT INTO space_plans (space_id, version, body, status, created_by, approved_by, created_at, approved_at) " + "SELECT @p0, coalesce(max(version), 0) + 1, @p1, 'approved', @p2, @p3, " + CloudAgents.Pg.msIn(4) + ", " + CloudAgents.Pg.msIn(4) + " FROM space_plans WHERE space_id = @p0", [spaceId, decided.proposedBody, author, decidedBy, ts])?
+    CloudAgents.PgStore.ex(u, "UPDATE spaces SET status = 'active', updated_at = " + CloudAgents.Pg.msIn(1) + " WHERE id = @p0 AND status = 'planning'", [spaceId, ts])?
   }
   CloudAgents.PgStore.commit(u)?
   return Ok(value = Some(value = decided))
