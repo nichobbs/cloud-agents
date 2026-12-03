@@ -5,6 +5,8 @@ import { getStoredOrgId, storeOrgId } from './activeOrg';
 import { getCsrfToken, isSignedIn, sessionEnded, setReturnPath } from './auth';
 import type { EntryDetail, InboxEntry, LedgerFeedback, LedgerSnapshot, LedgerSyncReport, ObserverSettings, ObserverStatus, WorkItem } from './ledger';
 
+import type { ContractVersion, NeedsYouItem, PlanVersion, Proposal, Space, SpaceSessionSummary } from './spaces';
+
 const BASE = (import.meta.env['VITE_API_URL'] as string | undefined) ?? '';
 
 /** One repository linked to a session (multi-repo sessions). `branch` is '' for
@@ -674,6 +676,101 @@ export const api = {
   // ─── Session highlights (summarizer-extracted notable items) ────────────────
 
   // ─── Session ledger (docs/session-ledger.md) ─────────────────────────────────
+
+  // ---- Feature spaces ----
+
+  listSpaces: async (): Promise<Space[]> => {
+    const res = await apiFetch(`${BASE}/api/spaces`, { headers: authHeaders() });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    const body = (await res.json()) as { spaces?: Space[] };
+    return body.spaces ?? [];
+  },
+
+  createSpace: async (name: string, sourceRef: string): Promise<Space> => {
+    const res = await apiFetch(`${BASE}/api/spaces`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name, sourceRef }),
+    });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    return (await res.json()) as Space;
+  },
+
+  getSpace: async (id: string): Promise<Space> => {
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}`, { headers: authHeaders() });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    return (await res.json()) as Space;
+  },
+
+  listSpaceSessions: async (id: string): Promise<SpaceSessionSummary[]> => {
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/sessions`, { headers: authHeaders() });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    const body = (await res.json()) as { sessions?: SpaceSessionSummary[] };
+    return body.sessions ?? [];
+  },
+
+  getNeedsYou: async (id: string): Promise<NeedsYouItem[]> => {
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/needs-you`, { headers: authHeaders() });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    const body = (await res.json()) as { items?: NeedsYouItem[] };
+    return body.items ?? [];
+  },
+
+  getPlan: async (id: string): Promise<PlanVersion> => {
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/plan`, { headers: authHeaders() });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    return (await res.json()) as PlanVersion;
+  },
+
+  getContract: async (id: string): Promise<ContractVersion> => {
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/contract`, { headers: authHeaders() });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    return (await res.json()) as ContractVersion;
+  },
+
+  listProposals: async (id: string, status = ''): Promise<Proposal[]> => {
+    const q = status ? `?status=${encodeURIComponent(status)}` : '';
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/proposals${q}`, { headers: authHeaders() });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    const body = (await res.json()) as { proposals?: Proposal[] };
+    return body.proposals ?? [];
+  },
+
+  decideProposal: async (id: string, pid: string, decision: string, reason: string): Promise<Proposal> => {
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/proposals/${encodeURIComponent(pid)}/decide`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision, reason }),
+    });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    return (await res.json()) as Proposal;
+  },
+
+  approvePlan: async (id: string, version: string): Promise<PlanVersion> => {
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/plan/${encodeURIComponent(version)}/approve`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    return (await res.json()) as PlanVersion;
+  },
+
+  pauseSession: async (id: string, sid: string): Promise<void> => {
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sid)}/pause`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+  },
+
+  redirectSession: async (id: string, sid: string, body: string): Promise<void> => {
+    const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sid)}/redirect`, {
+      method: 'POST',
+      headers: { ...authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ body }),
+    });
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+  },
 
   /** The session ledger; with `after` (a previous `cursor`) only what changed
    *  since. */
