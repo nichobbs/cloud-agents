@@ -704,6 +704,17 @@ export const api = {
     return body.sessions ?? [];
   },
 
+  /** Read-only transcript of a space-attached session; any space member (404 otherwise). */
+  getSpaceSessionMessages: async (id: string, sid: string): Promise<Message[]> => {
+    const res = await apiFetch(
+      `${BASE}/api/spaces/${encodeURIComponent(id)}/sessions/${encodeURIComponent(sid)}/messages`,
+      { headers: authHeaders() },
+    );
+    if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
+    const body = (await res.json()) as { messages?: Message[] };
+    return body.messages ?? [];
+  },
+
   getNeedsYou: async (id: string): Promise<NeedsYouItem[]> => {
     const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/needs-you`, { headers: authHeaders() });
     if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
