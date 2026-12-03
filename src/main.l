@@ -11,6 +11,7 @@ import CloudAgents.Docker
 import CloudAgents.GraphIngestDrain
 import CloudAgents.Groups
 import CloudAgents.Spaces
+import CloudAgents.SpaceCallbacks
 import CloudAgents.Handlers
 import CloudAgents.Highlights
 import CloudAgents.Interactions
@@ -1921,6 +1922,26 @@ impl Web.Handler for RouteLedgerCallback {
   }
 }
 
+record RouteSpaceCallback {
+}
+
+// Agent-side feature-space tools (src/handlers/space_callbacks.l): the same
+// session-callback-token auth and {ok, error, reply} envelope as the ledger.
+impl Web.Handler for RouteSpaceCallback {
+  func handle(req: in Web.Request): Web.Response {
+    return ledgerJsonResp(
+      ledgerEnvelopeJson(
+        CloudAgents.SpaceCallbacks.spaceCallbackHandler(
+          pparam(req, "id"),
+          pparam(req, "op"),
+          callbackAuthHeader(req),
+          req.body
+        )
+      )
+    )
+  }
+}
+
 // Feature spaces (part 1): spaces, members and attached sessions. Every
 // response is JSON text built by the handler; a non-member always gets 404.
 record RouteCreateSpace {
@@ -3226,6 +3247,7 @@ pub func main(): Unit {
   // (container callback auth, one route dispatching on {op}), the owner's
   // review/feedback API, and the cross-session inbox.
   router = Web.addPost(router, "/api/sessions/{id}/callbacks/ledger/{op}", RouteLedgerCallback())
+  router = Web.addPost(router, "/api/sessions/{id}/callbacks/space/{op}", RouteSpaceCallback())
   router = Web.addGet(router, "/api/sessions/{id}/ledger", RouteGetLedger())
   router = Web.addGet(router, "/api/sessions/{id}/ledger/entries/{eid}", RouteGetLedgerEntry())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/entries/{eid}/review", RouteReviewLedgerEntry())
