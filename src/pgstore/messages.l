@@ -104,6 +104,26 @@ pub func listMessages(
   return Ok(value = acc)
 }
 
+/// All messages in a session, in sequence order, with no owner filter (the
+/// tenant's row-level security still applies). It has NO membership check of
+/// its own: callers MUST have checked space membership first, normally by
+/// reading the session through `CloudAgents.PgStore.Sessions.getSessionInSpace`.
+pub func listMessagesInSession(
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[slice[CloudAgents.Repository.Message], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT " + messageCols() + " FROM messages WHERE session_id = @p0 ORDER BY seq, id COLLATE \"C\"", [sessionId])?
+  CloudAgents.PgStore.commit(u)?
+  var acc: slice[CloudAgents.Repository.Message] = []
+  for r in rows {
+    acc = acc.append(toMessage(r))
+  }
+  return Ok(value = acc)
+}
+
 /// A session's agent messages with a sequence number above `afterSeq`, in
 /// order. `afterSeq` is a stored (zero-padded) seq, or "" for all of them.
 pub func agentMessagesAfterSeq(

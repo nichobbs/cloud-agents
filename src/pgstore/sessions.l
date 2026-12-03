@@ -227,6 +227,27 @@ pub func getSession(
   return Ok(value = Some(value = toSession(rows[0])))
 }
 
+/// A session attached to the space, for a caller who is a member of that
+/// space, or None. Not owner-filtered: any member reads any session in the
+/// space. The gate is in the SQL: the session must have a `space_sessions`
+/// row for `spaceId` AND the caller must have a `space_members` row for it, so
+/// a non-member, a removed member, a guessed id or a session attached to a
+/// different space all read None. Row mapping is shared with `getSession`.
+pub func getSessionInSpace(
+  spaceId: in String, sessionId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Option[CloudAgents.SessionStore.AgentSession], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT " + sessionCols() + " FROM sessions WHERE id = @p1 " + "AND EXISTS (SELECT 1 FROM space_sessions x WHERE x.tenant_id = sessions.tenant_id " + "AND x.session_id = sessions.id AND x.space_id = @p0 " + "AND EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = x.tenant_id " + "AND me.space_id = x.space_id AND me.user_id = @p2))", [spaceId, sessionId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  return Ok(value = Some(value = toSession(rows[0])))
+}
+
 pub func updateSessionContainerFor(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, containerId: in String
 ): Result[Unit, CloudAgents.Db.DbError] {

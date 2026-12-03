@@ -16,6 +16,9 @@ import CloudAgents.Pg.Schema
 import CloudAgents.Scope.{TenantScope}
 import CloudAgents.Spaces.Model
 import CloudAgents.PgStore.Spaces
+import CloudAgents.PgStore.Sessions
+import CloudAgents.PgStore.Messages
+import CloudAgents.SessionStore
 import CloudAgents.Db
 
 func live(): Bool {
@@ -663,4 +666,163 @@ test "Test approvePlan sequential v1 then v2 still supersedes, including past ve
   val plans = unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a))
   assertEqual(plans[8].status, "superseded", "v9 superseded")
   assertEqual(plans[9].status, "approved", "v10 approved")
+}
+
+func mkSession(id: in String): CloudAgents.SessionStore.AgentSession {
+  return CloudAgents.SessionStore.makeAgentSession(
+    sessionId = id,
+    repoUrl = "https://github.com/acme/" + id,
+    branch = "main",
+    containerId = "",
+    harness = "claude",
+    model = "m1",
+    nativeSessionId = id
+  )
+}
+
+/// A tenant row, as sign-in creates it: `session_routes` references `tenants`.
+func ensureTenant(tenantId: in String): Unit {
+  val conn = serviceConn()
+  defer {
+    conn.close()
+  }
+  match conn.execute(LyricDb.sql("INSERT INTO tenants (id, name, kind) VALUES (@p0, @p0, 'personal') ON CONFLICT (id) DO NOTHING"), [tenantId]) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("tenant insert failed: " + e.message)
+  }
+}
+
+func addSess(sc: in CloudAgents.Pg.TenantScope, id: in String): Unit {
+  ensureTenant(sc.tenantId)
+  match CloudAgents.PgStore.Sessions.addSession(mkSession(id), sc) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("addSession failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func inSpace(
+  spaceId: in String, sessionId: in String, sc: in CloudAgents.Pg.TenantScope
+): Option[CloudAgents.SessionStore.AgentSession] {
+  return match CloudAgents.PgStore.Sessions.getSessionInSpace(spaceId, sessionId, sc) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func absent[T](o: in Option[T]): Bool {
+  return match o {
+    case Some(_) -> false
+    case None -> true
+  }
+}
+
+func present[T](o: in Option[T]): Bool {
+  return not absent(o)
+}
+
+func attachOk(spaceId: in String, sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Unit {
+  val ok = match CloudAgents.PgStore.Spaces.attachSession(spaceId, sessionId, "", sc) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(ok, "attached")
+}
+
+test "Test getSessionInSpace returns another member's session" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val b = otherUser(a)
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  match CloudAgents.PgStore.Spaces.addMember(sp.id, b.userId, "contributor", a) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val sid = "sess-" + uid()
+  addSess(a, sid)
+  attachOk(sp.id, sid, a)
+  val m = match CloudAgents.PgStore.Messages.addMessage(sid, a, "user", "hello space") {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(m.content, "hello space", "message stored")
+  // b is a member but not the owner of the session.
+  val seen = inSpace(sp.id, sid, b)
+  assertEqual(match seen { case Some(v) -> v.sessionId; case None -> "none" }, sid, "member reads the session")
+  val msgs = match CloudAgents.PgStore.Messages.listMessagesInSession(sid, b) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(toString(msgs.length), "1", "member reads the transcript")
+  assertEqual(msgs[0].content, "hello space", "transcript content")
+  // once removed, the same member reads nothing.
+  val removed = match CloudAgents.PgStore.Spaces.removeMember(sp.id, b.userId, a) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(removed, "b removed")
+  assertTrue(absent(inSpace(sp.id, sid, b)), "removed member reads nothing")
+  assertTrue(present(inSpace(sp.id, sid, a)), "owner still reads it")
+}
+
+test "Test getSessionInSpace returns None for a non-member" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val c = otherUser(a)
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  val sid = "sess-" + uid()
+  addSess(a, sid)
+  attachOk(sp.id, sid, a)
+  assertTrue(absent(inSpace(sp.id, sid, c)), "non-member reads nothing")
+  assertTrue(absent(inSpace(sp.id, "no-such-" + uid(), a)), "unknown id reads nothing")
+}
+
+test "Test getSessionInSpace returns None for a session attached to a different space" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val s1 = okSpace(CloudAgents.PgStore.Spaces.createSpace("One", "", a))
+  val s2 = okSpace(CloudAgents.PgStore.Spaces.createSpace("Two", "", a))
+  val sid = "sess-" + uid()
+  addSess(a, sid)
+  attachOk(s1.id, sid, a)
+  assertTrue(absent(inSpace(s2.id, sid, a)), "member of s2 cannot read s1's session through s2")
+  assertTrue(present(inSpace(s1.id, sid, a)), "reads it through its own space")
+  val loose = "sess-" + uid()
+  addSess(a, loose)
+  assertTrue(absent(inSpace(s1.id, loose, a)), "an unattached session is not in the space")
+}
+
+test "Test getSession still refuses another user's session" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val b = otherUser(a)
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  match CloudAgents.PgStore.Spaces.addMember(sp.id, b.userId, "contributor", a) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val sid = "sess-" + uid()
+  addSess(a, sid)
+  attachOk(sp.id, sid, a)
+  val other = match CloudAgents.PgStore.Sessions.getSession(sid, b) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(absent(other), "owner-filtered getSession is unchanged, even for a space member")
+  val mine = match CloudAgents.PgStore.Sessions.getSession(sid, a) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(present(mine), "owner still reads it")
 }
