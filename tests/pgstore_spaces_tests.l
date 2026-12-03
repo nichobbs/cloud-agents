@@ -629,3 +629,38 @@ test "Test plans, contracts and proposals are membership-gated" {
   assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listContracts(sp.id, a)).length), "0", "no contract")
   assertEqual(spaceStatus(sp.id, a), "planning", "space untouched")
 }
+
+test "Test approvePlan refuses a stale draft older than the approved plan" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  draft(sp, "one", a)
+  draft(sp, "two", a)
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "2", a.userId, a)), "approve v2")
+  assertTrue(not unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "1", a.userId, a)), "stale v1 refused")
+  val plans = unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a))
+  assertEqual(plans[0].version + ":" + plans[0].status, "1:draft", "v1 still a draft")
+  assertEqual(plans[1].version + ":" + plans[1].status, "2:approved", "v2 still approved")
+}
+
+test "Test approvePlan sequential v1 then v2 still supersedes, including past version 9" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  var i = 0
+  while i < 10 {
+    draft(sp, "v", a)
+    i = i + 1
+  }
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "9", a.userId, a)), "approve v9")
+  assertTrue(unwrap(CloudAgents.PgStore.Spaces.approvePlan(sp.id, "10", a.userId, a)), "v10 numerically above v9")
+  val plans = unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a))
+  assertEqual(plans[8].status, "superseded", "v9 superseded")
+  assertEqual(plans[9].status, "approved", "v10 approved")
+}

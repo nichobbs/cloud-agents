@@ -393,8 +393,10 @@ pub func savePlanDraft(
 /// Approve a draft plan version: it becomes `approved`, the previously approved
 /// version becomes `superseded`, and a `planning` space moves to `active`; all in
 /// one unit under the space lock. False (nothing changed) when the version is not
-/// a draft (missing, already approved or superseded, malformed) or the caller is
-/// not a member. Note it supersedes whatever other version is approved, newer or not.
+/// a draft (missing, already approved or superseded, malformed), the caller is
+/// not a member, or an already-approved version of the space is numerically higher
+/// than this draft (a stale draft never replaces a newer approved plan; the handler
+/// answers 409). The check runs after the space lock, in the approving UPDATE itself.
 pub func approvePlan(
   spaceId: in String, version: in String, approvedBy: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[Bool, CloudAgents.Db.DbError] {
@@ -406,7 +408,7 @@ pub func approvePlan(
   if not lockMemberSpace(u, spaceId, sc.userId)? {
     return Ok(value = false)
   }
-  val n = CloudAgents.PgStore.ex(u, "UPDATE space_plans SET status = 'approved', approved_by = @p2, approved_at = " + CloudAgents.Pg.msIn(3) + " WHERE space_id = @p0 AND version::text = @p1 AND status = 'draft'", [spaceId, version, approvedBy, ts])?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE space_plans SET status = 'approved', approved_by = @p2, approved_at = " + CloudAgents.Pg.msIn(3) + " WHERE space_id = @p0 AND version::text = @p1 AND status = 'draft' " + "AND NOT EXISTS (SELECT 1 FROM space_plans o WHERE o.tenant_id = space_plans.tenant_id AND o.space_id = space_plans.space_id " + "AND o.status = 'approved' AND o.version > space_plans.version)", [spaceId, version, approvedBy, ts])?
   if n == 0 {
     return Ok(value = false)
   }
