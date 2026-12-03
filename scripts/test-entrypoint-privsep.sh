@@ -37,6 +37,12 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
     exit 0
 fi
 
+# Extra `docker run` flags for every RUNNER container below (not the helper `in_image` runs): set
+# PRIVSEP_RUN_FLAGS to the isolation policy's flags (docs/runner-isolation.md) to prove the entrypoint's
+# root prelude and privilege drop work under dropped capabilities, no-new-privileges and limits.
+# scripts/check-docker-proxy.sh does this in CI.
+read -r -a PRIVSEP_FLAGS <<< "${PRIVSEP_RUN_FLAGS:-}"
+
 IMAGE="cloud-agents-entrypoint-privsep-test:$$"
 BUILD_CTX="$(mktemp -d)"
 WORK="$(mktemp -d)"
@@ -204,7 +210,7 @@ in_image chown -R "$CLAUDE_USER_UID" /work/repo.git
 
 run_container() {
     local prompt="$1"
-    docker run --rm --network none \
+    docker run --rm --network none ${PRIVSEP_FLAGS[@]+"${PRIVSEP_FLAGS[@]}"} \
         -v "$WORK/workspace:/workspace" \
         -v "$WORK/home:/home/claude-user" \
         -v "$WORK/repo.git:/repo.git:ro" \
@@ -226,7 +232,7 @@ run_container() {
 # volumes rather than reusing message 1/2's already-initialized ones.
 run_container_ex() {
     local prompt="$1" wsDir="$2" homeDir="$3"; shift 3
-    docker run --rm --network none \
+    docker run --rm --network none ${PRIVSEP_FLAGS[@]+"${PRIVSEP_FLAGS[@]}"} \
         -v "$wsDir:/workspace" \
         -v "$homeDir:/home/claude-user" \
         -v "$WORK/repo.git:/repo.git:ro" \
@@ -343,7 +349,7 @@ check "nested heal: the whole workspace is claude-user-owned" \
 # ── Inspect mode: unrelated to the privilege drop above, must keep behaving
 # exactly as before (root, no home volume, network none) ────────────────────
 echo "test-entrypoint-privsep: inspect mode..." >&2
-INSPECT_OUT="$(docker run --rm --network none \
+INSPECT_OUT="$(docker run --rm --network none ${PRIVSEP_FLAGS[@]+"${PRIVSEP_FLAGS[@]}"} \
     -v "$WORK/workspace:/workspace" \
     -e CLOUD_AGENTS_INSPECT_MODE=diff \
     "$IMAGE")"

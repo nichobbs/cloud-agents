@@ -88,7 +88,7 @@ class Endpoints(unittest.TestCase):
             "/containers/%s/../create" % cid, "/containers/../containers/create", "/containers//create", "//containers/create",
             "/containers/%2e%2e/create", "/containers/%2fcreate", "/containers/%s/start%%00" % cid, "/containers/%s/start;x" % cid,
             "/containers/%s/start\\" % cid, "/containers/%s/start\n" % cid, "/containers/a b/start", "/containers/create/",
-            "/v1.40/../containers/create", "/containers/%s/start/extra" % cid, "/Containers/create", "/containers/create%20",
+            "/v1.40/../containers/create", "/containers/%s/start/extra" % cid, "/containers/a..b/start", "/containers/..a/start", "/Containers/create", "/containers/create%20",
             "/" + "a" * 600,
         ]
         for target in cases:

@@ -249,6 +249,11 @@ class ProxyEndToEnd(unittest.TestCase):
         self.assertIn(status, (403, 413))
         self.assertEqual(self.seen(), [])
 
+    def test_a_small_body_on_a_call_that_takes_none_is_refused_too(self):
+        status, _, _ = request(self.port, "POST", "/containers/%s/start" % RUNNER_ID, b'{"a":1}')
+        self.assertEqual(status, 403)
+        self.assertEqual(self.seen(), [])
+
     def test_volume_removal_is_limited_to_workspace_volumes(self):
         status, _, _ = request(self.port, "DELETE", "/v1.43/volumes/session-gh-1-abc-workspace", None)
         self.assertEqual(status, 204)
