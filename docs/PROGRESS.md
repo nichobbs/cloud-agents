@@ -275,6 +275,61 @@ in-band), the owner API rejected an entry, the agent collected that feedback
 exactly once, and finishing the blocking item auto-unblocked the dependent
 one; the PWA views were checked at phone width against the same server.
 
+## Feature spaces MVP
+
+Team-oriented feature spaces: a shared workspace per feature slice with an
+owner-approved plan, a versioned interface contract, agent proposals the owner
+decides, and a "Needs you" view. Guide: `docs/spaces.md`; plan:
+`docs/superpowers/plans/2026-12-03-feature-space-mvp.md`. Verification levels
+below are stated as run, not as hoped: "live-PG" means the suite ran against a
+local Postgres 16 with `CLOUD_AGENTS_REQUIRE_LIVE_PG=1` (a skip would fail).
+
+| Task | Deliverable | Status | Verified by |
+|---|---|---|---|
+| 1 | Pure model and rules (`src/spaces/model.l`) | done | `spaces_core_tests` (offline) |
+| 2 | Migration `0012_spaces` (`src/pg/schema.l`) | done | `pgstore_spaces_tests`, live-PG (table and CHECK-vocabulary tests; not every CHECK is pinned) |
+| 3 | Spaces, members, attached sessions store | done | live-PG; the `removeMember` lock is pinned as a statement, not by a concurrent run |
+| 4 | Plans, contract, proposals store | done | live-PG; stale-draft refusal and exactly-one contract version tested sequentially |
+| 5 | Space-scoped session and message reads | done | live-PG (`getSessionInSpace`, `listMessagesInSession`) |
+| 6 | Space, member and session-attach handlers and routes | done | `spaces_handlers_tests` (live-PG), route wiring compiled |
+| 7 | Plan, contract, proposal and needs-you handlers | done | live-PG; sequential double-decide only |
+| 8 | Transcript read, pause, redirect | done, partly unverified | DB half live-PG (including pausing another member's session). **Docker half of pause (`stopPausedRun`) and the `finishCancelledRun` extraction are verified only by compile and code reading**: they need a Docker host |
+| 9 | Plan gate on `createSession` (`spaceId`, `area`) | done | live-PG; existing session, main and jobs suites unchanged and green when run |
+| 10 | Agent callbacks and `space_*` shim tools | done | `space_callbacks_tests` (live-PG), shim suites; the CI shim tool-list sync check was run locally and passes (27 tools in all four copies) |
+| 11 | Frontend: spaces list and detail pages | done earlier (separate review) | frontend tests; not re-run here |
+| 12 | Frontend: needs-you, agents panel, navigation | done earlier (separate review) | frontend tests; not re-run here |
+| F1 | Frontend: Decisions, Plan, Contract and Activity tabs show loading and failure, not the empty state | done | frontend tests (7/7 in the touched file) |
+| 13 | `docs/spaces.md`, `scripts/verify-spaces.sh`, this section | done | see below |
+
+**End-to-end (`scripts/verify-spaces.sh`).** Run for real against the built
+server (`bin/CloudAgents.dll`, started on a local port with a static API token)
+and local Postgres, no Docker: create a space, plan gate refuses a backend
+session (409), save and approve a plan (space becomes active), create a session,
+raise a contract proposal through `callbacks/space/propose` with a session
+token, decide it as owner, contract version 0 to 1; it printed `spaces: ok`.
+Against a stopped API the same script fails with `spaces: FAIL ... could not
+reach`. The callback token is test scaffolding (a `psql` update of
+`session_routes.callback_token_hash`, because the runner that normally mints it
+needs Docker). CI does not run this script yet (only `bash -n`).
+
+**Not verified, stated plainly.**
+- Real concurrent races: the harness has no threads, so two simultaneous
+  deciders or approvers are not tested; the design relies on `FOR UPDATE` on the
+  space row plus the version primary key (`src/pgstore/spaces.l`).
+- Docker half of pause and `finishCancelledRun` (above).
+- A live run of a space session on a Docker host (agent actually calling
+  `space_*` tools from a container).
+- The full `lyric test` was not run for this task (about 45 minutes); the
+  suites listed above were run one at a time.
+
+**Known gaps and deferred** (details in `docs/spaces.md`): only the creator is an
+owner (the API grants contributor and viewer only); no HTTP route to remove a
+member, change a role or move a space to done or archived; `space_propose` is
+not blocked for done or archived spaces; existing `selected`-mode profiles must
+be granted the three tools by hand; no quorum (`mayApprove` is the seam); no
+mid-run injection (redirect lands at the next boundary); `savePlanDraft` has no
+body cap; `requestCancelInSpace` has no run-sequence guard.
+
 ## Recent hardening (2026-07)
 
 - **Live output streaming.** `POST /api/sessions/{id}/messages` now streams the

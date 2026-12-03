@@ -115,7 +115,8 @@ jobs:
             scripts/repro-web-request-crash.sh \
             scripts/repro-docker-crash.sh \
             scripts/repro-crosspkg-long-crash.sh \
-            scripts/repro-generic-extern-instance-typeload.sh; do
+            scripts/repro-generic-extern-instance-typeload.sh \
+            scripts/verify-spaces.sh; do
             bash -n "$f" && echo "ok: $f"
           done
 
