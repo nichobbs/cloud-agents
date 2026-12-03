@@ -55,16 +55,17 @@ test "timeoutFromRaw honors a valid override" {
 // CloudAgents.Docker injects CLOUD_AGENTS_ENABLED_TOOLS as a comma-separated
 // allowlist only for a 'selected'-mode profile; main.l wraps every addTool
 // call in `if toolIsEnabled(enabledToolsCsv, "<name>")`. These cases mirror
-// main.l's exact 24-tool set (the original phase-6 tools, add_task/list_tasks/complete_task from the repo-scoped
+// main.l's exact 27-tool set (the original phase-6 tools, add_task/list_tasks/complete_task from the repo-scoped
 // task list slice, notify, phase 8's schedule_job/list_jobs/update_job/
-// cancel_job, and the session ledger's eight ledger_* tools) so a passing
+// cancel_job, the session ledger's eight ledger_* tools, and the feature space's
+// three space_* tools) so a passing
 // suite proves the real registration gate, not just the parsing helper in
 // isolation.
 //
 // The same set is kept in src/handlers/profiles.l (validShimToolNames),
 // frontend/src/pages/Profiles.tsx and main.l; CI's tool-list sync step
 // fails if any copy drifts, so update them together.
-val allShimToolNames: slice[String] = ["request_permission", "ask_user", "report_progress", "request_secret", "report_artifact", "remember", "recall", "forget", "add_task", "list_tasks", "complete_task", "notify", "schedule_job", "list_jobs", "update_job", "cancel_job", "ledger_get_state", "ledger_register_items", "ledger_set_item_status", "ledger_record_decision", "ledger_record_deviation", "ledger_ask", "ledger_note", "ledger_check_feedback"]
+val allShimToolNames: slice[String] = ["request_permission", "ask_user", "report_progress", "request_secret", "report_artifact", "remember", "recall", "forget", "add_task", "list_tasks", "complete_task", "notify", "schedule_job", "list_jobs", "update_job", "cancel_job", "ledger_get_state", "ledger_register_items", "ledger_set_item_status", "ledger_record_decision", "ledger_record_deviation", "ledger_ask", "ledger_note", "ledger_check_feedback", "space_get_context", "space_propose", "space_check_decisions"]
 
 func enabledSubsetOf(csv: in String): slice[String] {
   var acc: slice[String] = []
@@ -77,7 +78,7 @@ func enabledSubsetOf(csv: in String): slice[String] {
 }
 
 test "toolIsEnabled registers every tool when the env var is empty (unchanged behaviour)" {
-  assertEqualInt(enabledSubsetOf("").length.toInt(), 24, "empty CSV enables all 24 known tools")
+  assertEqualInt(enabledSubsetOf("").length.toInt(), 27, "empty CSV enables all 27 known tools")
 }
 
 test "toolIsEnabled restricts registration to a non-empty allowlist" {

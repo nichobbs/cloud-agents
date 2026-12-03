@@ -64,6 +64,9 @@ const SHIM_TOOL_NAMES = [
   'request_permission',
   'request_secret',
   'schedule_job',
+  'space_check_decisions',
+  'space_get_context',
+  'space_propose',
   'update_job',
 ];
 

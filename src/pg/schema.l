@@ -63,12 +63,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0010_run_credential_grants", statements = runCredentialGrantStatements()),
     PgMigration(version = "0011_run_credential_grants_fallback", statements = runCredentialGrantFallbackStatements()),
     PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements()),
-    PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements())
+    PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements()),
+    PgMigration(version = "0014_spaces", statements = spaceStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0013_import_token_expiry"
+  return "0014_spaces"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1255,4 +1256,66 @@ func importTokenExpiryStatements(): slice[String] {
     "UPDATE public.import_tokens SET expires_at = CASE WHEN revoked_at IS NULL THEN now() + interval '90 days' ELSE created_at END",
     "ALTER TABLE public.import_tokens ALTER COLUMN expires_at SET NOT NULL"
   ]
+}
+
+/// Migration 0014: spaces (docs/superpowers feature-space-mvp). A space groups sessions
+/// around one plan and one contract; every table is tenant-owned (forced RLS) and, like the
+/// rest of the tenant tables, carries no foreign keys: ids are matched in the store. The
+/// CHECK constraints mirror the vocabularies in `CloudAgents.Spaces.Model`. A session is in
+/// at most one space (`space_sessions` is keyed by session).
+func spaceStatements(): slice[String] {
+  return concat(
+    [
+      tenantTable(
+        "spaces",
+        "id text NOT NULL, name text NOT NULL, owner_user_id text NOT NULL, " +
+          "source_ref text NOT NULL DEFAULT '', " +
+          "status text NOT NULL CHECK (status IN ('planning', 'active', 'done', 'archived')), " +
+          "created_at timestamptz NOT NULL, updated_at timestamptz NOT NULL, " +
+          "PRIMARY KEY (tenant_id, id)"
+      ),
+      tenantTable(
+        "space_members",
+        "space_id text NOT NULL, user_id text NOT NULL, " +
+          "role text NOT NULL CHECK (role IN ('owner', 'contributor', 'viewer')), " +
+          "PRIMARY KEY (tenant_id, space_id, user_id)"
+      ),
+      tenantTable(
+        "space_sessions",
+        "space_id text NOT NULL, session_id text NOT NULL, area text NOT NULL DEFAULT '', " +
+          "PRIMARY KEY (tenant_id, session_id)"
+      ),
+      tenantTable(
+        "space_plans",
+        "space_id text NOT NULL, version integer NOT NULL CHECK (version >= 1), body text NOT NULL, " +
+          "status text NOT NULL CHECK (status IN ('draft', 'approved', 'superseded')), " +
+          "created_by text NOT NULL, approved_by text NOT NULL DEFAULT '', " +
+          "created_at timestamptz NOT NULL, approved_at timestamptz, " +
+          "PRIMARY KEY (tenant_id, space_id, version)"
+      ),
+      tenantTable(
+        "space_contracts",
+        "space_id text NOT NULL, version integer NOT NULL CHECK (version >= 1), body text NOT NULL, " +
+          "proposal_id text NOT NULL DEFAULT '', created_at timestamptz NOT NULL, " +
+          "PRIMARY KEY (tenant_id, space_id, version)"
+      ),
+      tenantTable(
+        "space_proposals",
+        "id text NOT NULL, space_id text NOT NULL, " +
+          "kind text NOT NULL CHECK (kind IN ('plan_change', 'contract_change', 'question')), " +
+          "status text NOT NULL CHECK (status IN ('open', 'decided', 'withdrawn')), " +
+          "title text NOT NULL, detail text NOT NULL DEFAULT '', options_json text NOT NULL DEFAULT '[]', " +
+          "recommendation text NOT NULL DEFAULT '', proposed_body text NOT NULL DEFAULT '', " +
+          "raised_by_session text NOT NULL DEFAULT '', raised_by_user text NOT NULL DEFAULT '', " +
+          "decision text NOT NULL DEFAULT '' CHECK (decision IN ('', 'approved', 'rejected')), " +
+          "decided_by text NOT NULL DEFAULT '', reason text NOT NULL DEFAULT '', " +
+          "created_at timestamptz NOT NULL, decided_at timestamptz, " +
+          "PRIMARY KEY (tenant_id, id)"
+      ),
+      [
+        "CREATE INDEX space_proposals_space ON public.space_proposals (tenant_id, space_id, status)",
+        "CREATE INDEX space_sessions_space ON public.space_sessions (tenant_id, space_id)"
+      ]
+    ]
+  )
 }

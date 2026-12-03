@@ -10,6 +10,8 @@ import CloudAgents.Crypto
 import CloudAgents.Docker
 import CloudAgents.GraphIngestDrain
 import CloudAgents.Groups
+import CloudAgents.Spaces
+import CloudAgents.SpaceCallbacks
 import CloudAgents.Handlers
 import CloudAgents.Highlights
 import CloudAgents.Interactions
@@ -752,7 +754,7 @@ record RouteCreateSession {
 
 impl Web.Handler for RouteCreateSession {
   func handle(req: in Web.Request): Web.Response {
-    val decoded = match CreateSessionRequest.fromJson(req.body) { case Ok(d) -> d; case Err(_) -> return badBody() }
+    val decoded = match CreateSessionRequest.fromJson(CloudAgents.Handlers.patchMissingSpaceFields(req.body)) { case Ok(d) -> d; case Err(_) -> return badBody() }
     return createSessionResp(CloudAgents.Handlers.createSession(decoded))
   }
 }
@@ -1957,6 +1959,255 @@ impl Web.Handler for RouteLedgerCallback {
   }
 }
 
+record RouteSpaceCallback {
+}
+
+// Agent-side feature-space tools (src/handlers/space_callbacks.l): the same
+// session-callback-token auth and {ok, error, reply} envelope as the ledger.
+impl Web.Handler for RouteSpaceCallback {
+  func handle(req: in Web.Request): Web.Response {
+    return ledgerJsonResp(
+      ledgerEnvelopeJson(
+        CloudAgents.SpaceCallbacks.spaceCallbackHandler(
+          pparam(req, "id"),
+          pparam(req, "op"),
+          callbackAuthHeader(req),
+          req.body
+        )
+      )
+    )
+  }
+}
+
+// Feature spaces (part 1): spaces, members and attached sessions. Every
+// response is JSON text built by the handler; a non-member always gets 404.
+record RouteCreateSpace {
+}
+
+impl Web.Handler for RouteCreateSpace {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.CreateSpaceRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.createSpaceHandler(decoded))
+  }
+}
+
+record RouteListSpaces {
+}
+
+impl Web.Handler for RouteListSpaces {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.listSpacesHandler())
+  }
+}
+
+record RouteGetSpace {
+}
+
+impl Web.Handler for RouteGetSpace {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.getSpaceHandler(pparam(req, "id")))
+  }
+}
+
+record RouteAddSpaceMember {
+}
+
+impl Web.Handler for RouteAddSpaceMember {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.AddMemberRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.addMemberHandler(pparam(req, "id"), decoded))
+  }
+}
+
+record RouteRemoveSpaceMember {
+}
+
+impl Web.Handler for RouteRemoveSpaceMember {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.removeSpaceMemberHandler(pparam(req, "id"), pparam(req, "userId")))
+  }
+}
+
+record RouteSetSpaceMemberRole {
+}
+
+impl Web.Handler for RouteSetSpaceMemberRole {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.SetMemberRoleRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.setSpaceMemberRoleHandler(pparam(req, "id"), pparam(req, "userId"), decoded))
+  }
+}
+
+record RouteSetSpaceStatus {
+}
+
+impl Web.Handler for RouteSetSpaceStatus {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.SetSpaceStatusRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.setSpaceStatusHandler(pparam(req, "id"), decoded))
+  }
+}
+
+record RouteAttachSpaceSession {
+}
+
+impl Web.Handler for RouteAttachSpaceSession {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.AttachSessionRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.attachSessionHandler(pparam(req, "id"), decoded))
+  }
+}
+
+record RouteListSpaceSessions {
+}
+
+impl Web.Handler for RouteListSpaceSessions {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.listSpaceSessionsHandler(pparam(req, "id")))
+  }
+}
+
+record RouteSaveSpacePlan {
+}
+
+impl Web.Handler for RouteSaveSpacePlan {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.SavePlanRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.savePlanDraftHandler(pparam(req, "id"), decoded))
+  }
+}
+
+record RouteApproveSpacePlan {
+}
+
+impl Web.Handler for RouteApproveSpacePlan {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.approvePlanHandler(pparam(req, "id"), pparam(req, "version")))
+  }
+}
+
+record RouteGetSpacePlan {
+}
+
+impl Web.Handler for RouteGetSpacePlan {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.getPlanHandler(pparam(req, "id")))
+  }
+}
+
+record RouteGetSpaceContract {
+}
+
+impl Web.Handler for RouteGetSpaceContract {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.getContractHandler(pparam(req, "id")))
+  }
+}
+
+record RouteListSpaceProposals {
+}
+
+impl Web.Handler for RouteListSpaceProposals {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.listProposalsHandler(pparam(req, "id"), qparam(req, "status")))
+  }
+}
+
+record RouteDecideSpaceProposal {
+}
+
+impl Web.Handler for RouteDecideSpaceProposal {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.DecideProposalRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.decideProposalHandler(pparam(req, "id"), pparam(req, "pid"), decoded))
+  }
+}
+
+record RouteWithdrawSpaceProposal {
+}
+
+impl Web.Handler for RouteWithdrawSpaceProposal {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.withdrawProposalHandler(pparam(req, "id"), pparam(req, "pid")))
+  }
+}
+
+record RouteSpaceNeedsYou {
+}
+
+impl Web.Handler for RouteSpaceNeedsYou {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.needsYouHandler(pparam(req, "id")))
+  }
+}
+
+record RouteSpaceMessages {
+}
+
+impl Web.Handler for RouteSpaceMessages {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.spaceMessagesHandler(pparam(req, "id"), pparam(req, "sid")))
+  }
+}
+
+// Pause is two steps: the space handler does the owner/membership checks and sets
+// the cancel marker (sync, testable); only when it says a run was active does the
+// route call the Docker half (CloudAgents.Handlers.stopPausedRun), which a handler
+// package cannot import. A pause of a session that is not running stops nothing.
+record RoutePauseSpaceSession {
+}
+
+impl Web.Handler for RoutePauseSpaceSession {
+  func handle(req: in Web.Request): Web.Response {
+    val sid = pparam(req, "sid")
+    val marked = CloudAgents.Spaces.pauseSessionMarker(pparam(req, "id"), sid)
+    match marked {
+      case Err(e) -> return Web.errorResponse(e)
+      case Ok(false) -> return jsonResp(200, CloudAgents.Spaces.pauseAnswerJson(sid, false))
+      case Ok(true) -> {
+        match CloudAgents.Handlers.stopPausedRun(sid) {
+          case Err(e) -> return Web.errorResponse(e)
+          case Ok(_) -> return jsonResp(200, CloudAgents.Spaces.pauseAnswerJson(sid, true))
+        }
+      }
+    }
+  }
+}
+
+record RouteRedirectSpaceSession {
+}
+
+impl Web.Handler for RouteRedirectSpaceSession {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.RedirectRequest.fromJson(req.body) {
+      case Ok(r) -> r
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.redirectSessionHandler(pparam(req, "id"), pparam(req, "sid"), decoded))
+  }
+}
+
 record RouteGetLedger {
 }
 
@@ -3117,6 +3368,7 @@ pub func main(): Unit {
   // (container callback auth, one route dispatching on {op}), the owner's
   // review/feedback API, and the cross-session inbox.
   router = Web.addPost(router, "/api/sessions/{id}/callbacks/ledger/{op}", RouteLedgerCallback())
+  router = Web.addPost(router, "/api/sessions/{id}/callbacks/space/{op}", RouteSpaceCallback())
   router = Web.addGet(router, "/api/sessions/{id}/ledger", RouteGetLedger())
   router = Web.addGet(router, "/api/sessions/{id}/ledger/entries/{eid}", RouteGetLedgerEntry())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/entries/{eid}/review", RouteReviewLedgerEntry())
@@ -3124,6 +3376,28 @@ pub func main(): Unit {
   router = Web.addPost(router, "/api/sessions/{id}/ledger/items", RouteAddLedgerItems())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/item-state", RouteLedgerItemState())
   router = Web.addGet(router, "/api/ledger/inbox", RouteLedgerInbox())
+
+  // Feature spaces (part 1).
+  router = Web.addPost(router, "/api/spaces", RouteCreateSpace())
+  router = Web.addGet(router, "/api/spaces", RouteListSpaces())
+  router = Web.addGet(router, "/api/spaces/{id}", RouteGetSpace())
+  router = Web.addPost(router, "/api/spaces/{id}/members", RouteAddSpaceMember())
+  router = Web.addDelete(router, "/api/spaces/{id}/members/{userId}", RouteRemoveSpaceMember())
+  router = Web.addPost(router, "/api/spaces/{id}/members/{userId}/role", RouteSetSpaceMemberRole())
+  router = Web.addPost(router, "/api/spaces/{id}/status", RouteSetSpaceStatus())
+  router = Web.addPost(router, "/api/spaces/{id}/sessions", RouteAttachSpaceSession())
+  router = Web.addGet(router, "/api/spaces/{id}/sessions", RouteListSpaceSessions())
+  router = Web.addPost(router, "/api/spaces/{id}/plan", RouteSaveSpacePlan())
+  router = Web.addPost(router, "/api/spaces/{id}/plan/{version}/approve", RouteApproveSpacePlan())
+  router = Web.addGet(router, "/api/spaces/{id}/plan", RouteGetSpacePlan())
+  router = Web.addGet(router, "/api/spaces/{id}/contract", RouteGetSpaceContract())
+  router = Web.addGet(router, "/api/spaces/{id}/proposals", RouteListSpaceProposals())
+  router = Web.addPost(router, "/api/spaces/{id}/proposals/{pid}/decide", RouteDecideSpaceProposal())
+  router = Web.addPost(router, "/api/spaces/{id}/proposals/{pid}/withdraw", RouteWithdrawSpaceProposal())
+  router = Web.addGet(router, "/api/spaces/{id}/needs-you", RouteSpaceNeedsYou())
+  router = Web.addGet(router, "/api/spaces/{id}/sessions/{sid}/messages", RouteSpaceMessages())
+  router = Web.addPost(router, "/api/spaces/{id}/sessions/{sid}/pause", RoutePauseSpaceSession())
+  router = Web.addPost(router, "/api/spaces/{id}/sessions/{sid}/redirect", RouteRedirectSpaceSession())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/sync", RouteLedgerSessionSync())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/observe", RouteObserveNow())
   router = Web.addGet(router, "/api/sessions/{id}/ledger/observer", RouteObserverStatus())

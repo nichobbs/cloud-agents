@@ -37,7 +37,7 @@ val delegateWorkerHarnesses: slice[String] = ["opencode", "claude", "codex", "ge
 // profile_tools.tool_name may be drawn from in 'selected' mode
 // (docs/phase7-autonomy.md §7).
 //
-// 24 tools (#621: this count has no automated safeguard against drifting
+// 27 tools (#621: this count has no automated safeguard against drifting
 // from the shim's own registrations — a future change adding/renaming/
 // removing a shim tool without updating this list would silently accept a
 // dead name or reject a live one). If this count changes, also update
@@ -45,8 +45,10 @@ val delegateWorkerHarnesses: slice[String] = ["opencode", "claude", "codex", "ge
 // allShimToolNames. schedule_job/list_jobs/update_job/cancel_job are the
 // phase-8 scheduled-jobs tools (docs/phase8-scheduling.md); the eight
 // ledger_* tools are the session ledger's (docs/session-ledger.md), which
-// retired add_followup_task and add_todo/update_todo/list_todos.
-val validShimToolNames: slice[String] = ["request_permission", "ask_user", "report_progress", "request_secret", "report_artifact", "remember", "recall", "forget", "add_task", "list_tasks", "complete_task", "notify", "schedule_job", "list_jobs", "update_job", "cancel_job", "ledger_get_state", "ledger_register_items", "ledger_set_item_status", "ledger_record_decision", "ledger_record_deviation", "ledger_ask", "ledger_note", "ledger_check_feedback"]
+// retired add_followup_task and add_todo/update_todo/list_todos. The three
+// space_* tools are the feature space's (src/handlers/space_callbacks.l): agents read
+// the plan and contract and propose changes; they never decide.
+val validShimToolNames: slice[String] = ["request_permission", "ask_user", "report_progress", "request_secret", "report_artifact", "remember", "recall", "forget", "add_task", "list_tasks", "complete_task", "notify", "schedule_job", "list_jobs", "update_job", "cancel_job", "ledger_get_state", "ledger_register_items", "ledger_set_item_status", "ledger_record_decision", "ledger_record_deviation", "ledger_ask", "ledger_note", "ledger_check_feedback", "space_get_context", "space_propose", "space_check_decisions"]
 
 @generate(Json)
 pub record SaveProfileRequest {

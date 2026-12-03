@@ -22,6 +22,7 @@ import CloudAgents.SessionStore
 import CloudAgents.Db
 import CloudAgents.Streaming
 import CloudAgents.Capture.Render
+import CloudAgents.Spaces
 import CloudAgents.Text
 import CloudAgents.Webhooks
 import Std.Uuid
@@ -200,6 +201,44 @@ pub func patchMissingAttachmentsField(body: in String): String {
     return body
   }
   return body.substring(0, closeIdx) + ",\"attachments\":[]" + body.substring(closeIdx, body.length - closeIdx)
+}
+
+/// Same technique and reason as `patchMissingAttachmentsField`, for the two
+/// optional feature-space fields appended to CreateSessionRequest: a client
+/// that predates them (or simply has no space) sends a body with no `spaceId`
+/// / `area` key, which the derived decoder would reject (verified: without
+/// this patch such a body fails to decode, see tests/spaces_handlers_tests.l).
+/// Patches `"spaceId":""` and/or `"area":""` in only when the key is absent;
+/// a body that already carries both is returned byte-identical.
+pub func patchMissingSpaceFields(body: in String): String {
+  val doc = match Std.Json.tryParseJson(body) { case Ok(d) -> d; case Err(_) -> return body }
+  defer {
+    Std.Json.disposeJson(doc)
+  }
+  val root = Std.Json.rootElement(doc)
+  // Only an object can lack a key: `null`, an array, a string or a number is
+  // returned unchanged so the decoder rejects it as a clean 400. (JsonValueKind
+  // Object = 1.)
+  if Std.Json.valueKind(root) != 1 {
+    return body
+  }
+  var extra = ""
+  match Std.Json.tryGetProperty(root, "spaceId") {
+    case Some(_) -> ()
+    case None -> { extra = extra + ",\"spaceId\":\"\"" }
+  }
+  match Std.Json.tryGetProperty(root, "area") {
+    case Some(_) -> ()
+    case None -> { extra = extra + ",\"area\":\"\"" }
+  }
+  if extra.length == 0 {
+    return body
+  }
+  val closeIdx = lastIndexOfChar(body, "}")
+  if closeIdx < 0 {
+    return body
+  }
+  return body.substring(0, closeIdx) + extra + body.substring(closeIdx, body.length - closeIdx)
 }
 
 /// One ASCII letter, uppercase -> lowercase; anything else unchanged. An
@@ -421,6 +460,10 @@ pub record CreateSessionRequest {
   pub branch: String
   pub harness: String
   pub model: String
+  /// Optional (default ""): create the session inside this feature space.
+  pub spaceId: String = ""
+  /// Optional (default ""): the session's area in that space; required with spaceId.
+  pub area: String = ""
 }
 
 @generate(Json)
@@ -564,6 +607,17 @@ pub func createSession(req: in CreateSessionRequest): Result[CreateSessionRespon
     return Err(Web.badRequest("model contains invalid characters or is too long"))
   }
 
+  // Feature-space plan gate. After the existing validation and before any row
+  // exists (the container only starts at send time), so a refused request
+  // leaves no session. A request without spaceId never reaches the spaces store.
+  val inSpace = req.spaceId.length > 0
+  if inSpace {
+    CloudAgents.Spaces.spaceGateForNewSession(req.spaceId, req.area)?
+  } else {
+    if req.area.length > 0 {
+      return Err(Web.badRequest("area requires spaceId"))
+    }
+  }
   val sessionId = generateSessionId()
   val harness = if req.harness.length == 0 { "claude" } else { req.harness }
   // CLOUD_AGENTS_ENABLED_HARNESSES (#523) was UI-only — nothing server-side
@@ -589,9 +643,25 @@ pub func createSession(req: in CreateSessionRequest): Result[CreateSessionRespon
   )  // pre-assigned so every run gets a stable resume ID
 
   match addSession(session, CloudAgents.Auth.requestScope()) {
-    case Ok(_) -> return Ok(CreateSessionResponse(sessionId = sessionId))
+    case Ok(_) -> ()
     case Err(e) -> return Err(Web.internalError("failed to persist session: " + CloudAgents.Db.dbErrorMessage(e)))
   }
+  if inSpace {
+    // Same request: attach right after the row exists. A failure here must not
+    // be reported as success, so remove the half-created row (best effort; the
+    // row is the caller's own and unattached, never a runnable session).
+    match CloudAgents.Spaces.attachNewSession(req.spaceId, sessionId, req.area) {
+      case Ok(_) -> ()
+      case Err(e) -> {
+        match CloudAgents.SessionStore.deleteSessionRecord(sessionId, CloudAgents.Auth.requestScope()) {
+          case Ok(_) -> ()
+          case Err(_) -> println("WARN: could not remove unattached session " + sessionId)
+        }
+        return Err(e)
+      }
+    }
+  }
+  return Ok(CreateSessionResponse(sessionId = sessionId))
 }
 
 /// Branch an existing session from a specified message turn into a new child session (thread).
@@ -1455,6 +1525,74 @@ pub func streamSendMessage(
   }
 }
 
+/// Everything a cancel does AFTER its marker is recorded: take the callback token
+/// away, terminate the container, mark the run 'cancelled' (only once the container
+/// is gone), send the completion webhook and queue the observer pass. Shared by
+/// `cancelRun` (the session's owner) and `stopPausedRun` (a space owner pausing a
+/// member's session); `sc` is always the SESSION OWNER's scope, since the run's
+/// rows are the owner's. Behaviour of `cancelRun` is unchanged by the extraction.
+func finishCancelledRun(id: in String, sc: in CloudAgents.Pg.TenantScope): Result[Unit, Web.ApiError] {
+  val containerId = match getSession(id, sc) {
+    case Ok(Some(fresh)) -> fresh.containerId
+    case Ok(None) -> ""
+    case Err(e) -> return Err(Web.internalError("session lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
+  }
+  // The callback token dies with the cancel: a run that is being stopped gets no
+  // more API access in the meantime (best-effort; the run's end clears it too).
+  val _ = CloudAgents.SessionStore.invalidateCallbackToken(id, sc)
+  // Capture the active run's id BEFORE finishSessionRuns marks it
+  // 'cancelled', so the completion webhook can carry the real run id rather
+  // than an empty one (#258). Best-effort: on a lookup miss/error we skip
+  // the event rather than emit one with an empty run_id (same rationale as
+  // #256). There is at most one 'running' row per session.
+  var runId = ""
+  match CloudAgents.Repository.listRuns(id, sc) {
+    case Ok(runs) -> {
+      var k = 0
+      while k < runs.length and runId.length == 0 {
+        if runs[k].status == "running" {
+          runId = runs[k].id
+        }
+        k = k + 1
+      }
+    }
+    case Err(_) -> ()
+  }
+  if containerId.length > 0 {
+    match CloudAgents.Docker.terminateSessionContainer(containerId) {
+      case Ok(_) -> ()
+      case Err(e) -> return Err(Web.internalError("failed to terminate container: " + e))
+    }
+  }
+  // No container to wait for (or it is gone): record the cancel.
+  val _ = CloudAgents.Repository.finishSessionRuns(id, sc, "cancelled")
+  // A cancel is a run completion too — notify like succeeded/failed
+  // (#252), but only with a real run id (#258).
+  if runId.length > 0 {
+    val _ = CloudAgents.Repository.enqueueWebhookEvent(sc, id, runId, "cancelled")
+    // Session ledger observer (docs/session-ledger.md §10): queue an
+    // end-of-run pass if this session is observed. Best-effort.
+    CloudAgents.Ledger.Observer.onRunFinished(id)
+  }
+  return Ok(())
+}
+
+/// The Docker half of a space pause (docs/superpowers plan "Feature space MVP",
+/// Task 8). Called by the `/api/spaces/{id}/sessions/{sid}/pause` route ONLY after
+/// `CloudAgents.Spaces.pauseSessionMarker` returned true, i.e. after the space
+/// owner check, the space-membership/attachment gate and the cancel marker. The
+/// session owner's scope comes from the session's route (the run's rows are the
+/// owner's). Same effect as `cancelRun`: container terminated, run marked
+/// 'cancelled', callback token cleared.
+pub func stopPausedRun(id: in String): Result[Unit, Web.ApiError] {
+  val sc = match CloudAgents.SessionStore.sessionRouteScope(id) {
+    case Ok(Some(v)) -> v
+    case Ok(None) -> return Err(Web.notFound("Session not found"))
+    case Err(e) -> return Err(Web.internalError("session lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
+  }
+  return finishCancelledRun(id, sc)
+}
+
 /// Cancel an in-progress run. The cancel is recorded FIRST, as a marker on the
 /// session the run's start path checks (CloudAgents.Docker.startRefusal), so it
 /// works at every point of a run's life:
@@ -1502,49 +1640,7 @@ pub func cancelRun(id: in String): Result[Unit, Web.ApiError] {
         case Ok(false) -> return Err(Web.conflict("the run ended or a new one began; nothing was cancelled"))
         case Err(e) -> return Err(Web.internalError("failed to record the cancel: " + CloudAgents.Db.dbErrorMessage(e)))
       }
-      val containerId = match getSession(id, CloudAgents.Auth.requestScope()) {
-        case Ok(Some(fresh)) -> fresh.containerId
-        case Ok(None) -> ""
-        case Err(e) -> return Err(Web.internalError("session lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
-      }
-      // The callback token dies with the cancel: a run that is being stopped gets no
-      // more API access in the meantime (best-effort; the run's end clears it too).
-      val _ = CloudAgents.SessionStore.invalidateCallbackToken(id, CloudAgents.Auth.requestScope())
-      // Capture the active run's id BEFORE finishSessionRuns marks it
-      // 'cancelled', so the completion webhook can carry the real run id rather
-      // than an empty one (#258). Best-effort: on a lookup miss/error we skip
-      // the event rather than emit one with an empty run_id (same rationale as
-      // #256). There is at most one 'running' row per session.
-      var runId = ""
-      match CloudAgents.Repository.listRuns(id, CloudAgents.Auth.requestScope()) {
-        case Ok(runs) -> {
-          var k = 0
-          while k < runs.length and runId.length == 0 {
-            if runs[k].status == "running" {
-              runId = runs[k].id
-            }
-            k = k + 1
-          }
-        }
-        case Err(_) -> ()
-      }
-      if containerId.length > 0 {
-        match CloudAgents.Docker.terminateSessionContainer(containerId) {
-          case Ok(_) -> ()
-          case Err(e) -> return Err(Web.internalError("failed to terminate container: " + e))
-        }
-      }
-      // No container to wait for (or it is gone): record the cancel.
-      val _ = CloudAgents.Repository.finishSessionRuns(id, CloudAgents.Auth.requestScope(), "cancelled")
-      // A cancel is a run completion too — notify like succeeded/failed
-      // (#252), but only with a real run id (#258).
-      if runId.length > 0 {
-        val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Auth.requestScope(), id, runId, "cancelled")
-        // Session ledger observer (docs/session-ledger.md §10): queue an
-        // end-of-run pass if this session is observed. Best-effort.
-        CloudAgents.Ledger.Observer.onRunFinished(id)
-      }
-      return Ok(())
+      return finishCancelledRun(id, CloudAgents.Auth.requestScope())
     }
   }
 }

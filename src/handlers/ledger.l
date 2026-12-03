@@ -74,7 +74,7 @@ func envelopeOf(r: in Result[String, LedgerFailure]): LedgerToolEnvelope {
 /// Verify the Authorization bearer is THIS session's callback token — the
 /// same contract as CloudAgents.Callbacks: 404 for an unknown session, 401
 /// for a missing / wrong token or a session with callbacks off.
-func authorizeContainer(sessionId: in String, authHeaderValue: in String): Result[Unit, Web.ApiError] {
+pub func authorizeContainer(sessionId: in String, authHeaderValue: in String): Result[Unit, Web.ApiError] {
   val storedHash = match CloudAgents.SessionStore.callbackTokenHashForSession(sessionId) {
     case Ok(Some(t)) -> t
     case Ok(None) -> return Err(Web.notFound("Session not found"))

@@ -67,4 +67,11 @@ describe('Nav', () => {
     fireEvent.click(screen.getByRole('link', { name: 'Repos' }));
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
   });
+
+  it('lists Spaces beside Sessions', () => {
+    renderNav();
+    const links = screen.getAllByRole('link').map(l => l.textContent);
+    expect(links.indexOf('Spaces')).toBe(links.indexOf('Sessions') + 1);
+    expect(screen.getByRole('link', { name: 'Spaces' })).toHaveAttribute('href', '/spaces');
+  });
 });

@@ -658,6 +658,37 @@ pub func addFeedback(
   return Ok(value = fb)
 }
 
+/// `addFeedback` (session-level, no item) for a session attached to a space, for
+/// a space member other than the session's owner; the owner-scoped service path
+/// (`giveFeedback`) is unchanged. The gate is in the SQL, read in the same unit as
+/// the insert: the session needs a `space_sessions` row for `spaceId` AND the
+/// caller a `space_members` row for it, otherwise nothing is written and the
+/// answer is None. The caller's ROLE is not checked here: handlers must require
+/// `mayApprove` first, and validate kind and body (`validateFeedback`).
+pub func addFeedbackInSpace(
+  spaceId: in String,
+  sessionId: in String,
+  sc: in CloudAgents.Pg.TenantScope,
+  kind: in String,
+  body: in String,
+  by: in String,
+): Result[Option[Feedback], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val gate = CloudAgents.PgStore.q(u, "SELECT 1 AS one FROM space_sessions x WHERE x.space_id = @p0 AND x.session_id = @p1 " + "AND EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = x.tenant_id " + "AND me.space_id = x.space_id AND me.user_id = @p2)", [spaceId, sessionId, sc.userId])?
+  if gate.length == 0 {
+    CloudAgents.PgStore.commit(u)?
+    return Ok(value = None)
+  }
+  val ts = now()
+  val seq = bump(u, sessionId, ts)?
+  val fb = insertFeedback(u, sessionId, "", "", kind, body, by, ts, seq)?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = Some(value = fb))
+}
+
 /// A session's feedback, oldest first (bounded).
 /// Past the cap these are the NEWEST feedbackRowCap rows, oldest first.
 pub func listFeedback(
@@ -1016,6 +1047,31 @@ pub func setPolicyCache(
 /// tenant, blocking first, then oldest first (bounded).
 pub func inboxForUser(sc: in CloudAgents.Pg.TenantScope): Result[slice[LedgerStore.InboxEntry], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + entryCols("e") + ", s.repo_url AS repo_url, s.branch AS branch FROM ledger_entries e " + "JOIN sessions s ON s.id = e.session_id WHERE s.user_id = @p0 AND e.review_state = 'pending' " + "AND e.severity IN ('review', 'blocking') ORDER BY CASE e.severity WHEN 'blocking' THEN 0 ELSE 1 END, e.created_at, e.id COLLATE \"C\" LIMIT 500", [sc.userId])?
+  var acc: slice[LedgerStore.InboxEntry] = []
+  var i = 0
+  while i < rows.length.toInt() {
+    acc = acc.append(
+      LedgerStore.InboxEntry(
+        ledgerEntry = toEntry(rows[i]),
+        repoUrl = c(rows[i], "repo_url"),
+        branch = c(rows[i], "branch")
+      )
+    )
+    i = i + 1
+  }
+  return Ok(value = acc)
+}
+
+/// The same attention queue as `inboxForUser`, but for one space: pending
+/// review / blocking entries of the sessions attached to `spaceId`, whoever owns
+/// them. The caller must be a member of the space, tested in this SQL (an EXISTS
+/// on `space_members`), so a non-member, or an unknown space, gets an empty list;
+/// the original `inboxForUser` (owner-scoped) is deliberately untouched. Same
+/// ordering and bound.
+pub func inboxForSpace(
+  spaceId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[slice[LedgerStore.InboxEntry], CloudAgents.Db.DbError] {
+  val rows = query(sc, "SELECT " + entryCols("e") + ", s.repo_url AS repo_url, s.branch AS branch FROM ledger_entries e " + "JOIN sessions s ON s.tenant_id = e.tenant_id AND s.id = e.session_id " + "JOIN space_sessions ss ON ss.tenant_id = e.tenant_id AND ss.session_id = e.session_id AND ss.space_id = @p0 " + "WHERE EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = ss.tenant_id AND me.space_id = ss.space_id AND me.user_id = @p1) " + "AND e.review_state = 'pending' AND e.severity IN ('review', 'blocking') " + "ORDER BY CASE e.severity WHEN 'blocking' THEN 0 ELSE 1 END, e.created_at, e.id COLLATE \"C\" LIMIT 500", [spaceId, sc.userId])?
   var acc: slice[LedgerStore.InboxEntry] = []
   var i = 0
   while i < rows.length.toInt() {
