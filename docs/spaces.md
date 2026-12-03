@@ -237,7 +237,11 @@ Scalars cross JSON as strings (versions, timestamps are epoch-ms strings).
 - `requestCancelInSpace` sets the marker without a run-sequence guard, so a pause
   racing a run's end can leave a marker that the next run start clears
   (`tryBeginRun` resets the flag).
-- `savePlanDraft` has no body-length cap (the agent callback does).
+- Size caps: a plan draft body is at most 100000 characters and a decision
+  reason at most 8000 (both 400 over). `listPlans`, `listContracts` and
+  `listProposals` return at most the newest 500 rows, still oldest first, so a
+  space with more history shows its most recent 500 (the older rows stay in the
+  database; there is no paging yet). There is no per-space proposal count limit.
 
 Deferred by the design (not built): roles beyond owner approval, structured
 decision records with integrations, spawn-session automation, non-supported

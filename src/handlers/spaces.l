@@ -35,6 +35,8 @@ import CloudAgents.Ledger.Model
 val maxSpaceNameLen = 200
 val maxSourceRefLen = 500
 val maxAreaLen = 100
+val maxPlanBodyLen = 100000
+val maxDecisionReasonLen = 8000
 
 @generate(Json)
 pub record CreateSpaceRequest {
@@ -336,7 +338,8 @@ func listJson(parts: in slice[String]): String {
 }
 
 /// `POST /api/spaces/{id}/plan`: save a new draft plan version. Owner or
-/// contributor (404 non-member, 403 viewer); `body` must not be blank.
+/// contributor (404 non-member, 403 viewer); `body` must not be blank and is at
+/// most `maxPlanBodyLen` characters (400).
 pub func savePlanDraftHandler(spaceId: in String, req: in SavePlanRequest): Result[String, Web.ApiError] {
   val sc = CloudAgents.Auth.requestScope()
   val role = requireMember(spaceId, sc)?
@@ -345,6 +348,9 @@ pub func savePlanDraftHandler(spaceId: in String, req: in SavePlanRequest): Resu
   }
   if req.body.trim().length == 0 {
     return Err(error = Web.badRequest("body is required"))
+  }
+  if req.body.length > maxPlanBodyLen {
+    return Err(error = Web.badRequest("body is too long (max " + toString(maxPlanBodyLen) + " characters)"))
   }
   return match CloudAgents.PgStore.Spaces.savePlanDraft(spaceId, req.body, sc.userId, sc) {
     case Ok(p) -> Ok(value = p.toJson())
@@ -438,7 +444,8 @@ pub func listProposalsHandler(spaceId: in String, status: in String): Result[Str
 
 /// `POST /api/spaces/{id}/proposals/{pid}/decide`: approve or reject an open
 /// proposal. Owner only (404 non-member, 403 other roles), checked before the
-/// body: `decision` must be approved or rejected and `reason` non-blank (400).
+/// body: `decision` must be approved or rejected and `reason` non-blank and at
+/// most `maxDecisionReasonLen` characters (400).
 /// The reason is stored with the decision and echoed in the response. 409 when
 /// the proposal is not open (already decided or withdrawn, or unknown), so of two
 /// racing owners exactly one wins.
@@ -456,6 +463,9 @@ pub func decideProposalHandler(
   val reason = req.reason.trim()
   if reason.length == 0 {
     return Err(error = Web.badRequest("reason is required"))
+  }
+  if reason.length > maxDecisionReasonLen {
+    return Err(error = Web.badRequest("reason is too long (max " + toString(maxDecisionReasonLen) + " characters)"))
   }
   return match CloudAgents.PgStore.Spaces.decideProposal(spaceId, proposalId, req.decision, reason, sc.userId, sc) {
     case Ok(Some(p)) -> Ok(value = p.toJson())

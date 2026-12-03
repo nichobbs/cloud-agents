@@ -610,6 +610,47 @@ test "Test plan_change approved activates a planning space and rejected leaves i
   assertEqual(spaceStatus(sp.id, a), "active", "still active")
 }
 
+test "Test listPlans, listContracts and listProposals return the newest 500, oldest first" {
+  if not live() {
+    return
+  }
+  migrate()
+  val a = fresh()
+  val sp = okSpace(CloudAgents.PgStore.Spaces.createSpace("S", "", a))
+  execScoped(
+    a,
+    "INSERT INTO public.space_plans (space_id, version, body, status, created_by, created_at) " +
+      "SELECT @p0, g, 'plan ' || g, 'superseded', @p1, now() FROM generate_series(1, 502) g",
+    [sp.id, a.userId]
+  )
+  execScoped(
+    a,
+    "INSERT INTO public.space_contracts (space_id, version, body, created_at) " +
+      "SELECT @p0, g, 'contract ' || g, now() FROM generate_series(1, 501) g",
+    [sp.id]
+  )
+  execScoped(
+    a,
+    "INSERT INTO public.space_proposals (id, space_id, kind, status, title, created_at) " +
+      "SELECT @p0 || '-' || lpad(g::text, 4, '0'), @p0, 'question', 'open', 'q ' || g, now() + g * interval '1 second' " +
+      "FROM generate_series(1, 501) g",
+    [sp.id]
+  )
+  val plans = unwrap(CloudAgents.PgStore.Spaces.listPlans(sp.id, a))
+  assertEqual(toString(plans.length), "500", "plans capped")
+  assertEqual(plans[0].version, "3", "oldest returned plan is the 3rd (newest 500 of 502)")
+  assertEqual(plans[499].version, "502", "newest plan last (ascending order kept)")
+  val cs = unwrap(CloudAgents.PgStore.Spaces.listContracts(sp.id, a))
+  assertEqual(toString(cs.length), "500", "contracts capped")
+  assertEqual(cs[0].version, "2", "oldest returned contract")
+  assertEqual(cs[499].version, "501", "newest contract last")
+  val ps = unwrap(CloudAgents.PgStore.Spaces.listProposals(sp.id, "", a))
+  assertEqual(toString(ps.length), "500", "proposals capped")
+  assertEqual(ps[0].title, "q 2", "oldest returned proposal")
+  assertEqual(ps[499].title, "q 501", "newest proposal last")
+  assertEqual(toString(unwrap(CloudAgents.PgStore.Spaces.listProposals(sp.id, "decided", a)).length), "0", "status filter still applies")
+}
+
 test "Test withdrawProposal only works on an open proposal" {
   if not live() {
     return

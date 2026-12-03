@@ -327,8 +327,8 @@ owner (the API grants contributor and viewer only); no HTTP route to remove a
 member, change a role or move a space to done or archived; `space_propose` is
 not blocked for done or archived spaces; existing `selected`-mode profiles must
 be granted the three tools by hand; no quorum (`mayApprove` is the seam); no
-mid-run injection (redirect lands at the next boundary); `savePlanDraft` has no
-body cap; `requestCancelInSpace` has no run-sequence guard.
+mid-run injection (redirect lands at the next boundary); plan, contract and
+proposal lists show only the newest 500 rows (no paging); `requestCancelInSpace` has no run-sequence guard.
 
 ## Recent hardening (2026-07)
 

@@ -571,6 +571,49 @@ test "Test decideProposalHandler requires a reason" {
   assertEqual(proposals(id)[0].reason, "because the API needs it", "the reason is stored")
 }
 
+/// A string of exactly `n` copies of "x" (built by doubling, not n concatenations).
+func xs(n: in Int): String {
+  var acc = "x"
+  while acc.length < n {
+    acc = acc + acc
+  }
+  return acc.substring(0, n)
+}
+
+test "Test savePlanDraftHandler caps the body at 100000 characters" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Plan cap")
+  mustAddMember(id, w.a, "viewer")
+  assertEqualInt(statusOf(savePlanDraftHandler(id, SavePlanRequest(body = xs(100001)))), 400, "just over")
+  assertEqualInt(plans(id).length.toInt(), 0, "nothing saved")
+  assertEqualInt(statusOf(savePlanDraftHandler(id, SavePlanRequest(body = xs(100000)))), 200, "exactly at the cap")
+  assertEqualInt(plans(id).length.toInt(), 1, "saved")
+  // The role check still comes first.
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(savePlanDraftHandler(id, SavePlanRequest(body = xs(100001)))), 403, "viewer over the cap is 403, not 400")
+}
+
+test "Test decideProposalHandler caps the reason at 8000 characters" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Reason cap")
+  mustAddMember(id, w.a, "contributor")
+  val pid = raise(id, "contract_change", "c", "body")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = xs(8001)))), 400, "just over")
+  assertEqual(proposals(id)[0].status, "open", "still open after the refusal")
+  assertEqualInt(contracts(id).length.toInt(), 0, "no contract written")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = xs(8001)))), 403, "contributor over the cap is 403, not 400")
+  actAs(w.owner, w.org)
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = xs(8000)))), 200, "exactly at the cap")
+  assertEqualInt(proposals(id)[0].reason.length.toInt(), 8000, "the whole reason stored")
+}
+
 test "Test decideProposalHandler is 409 the second time" {
   if not live() {
     return

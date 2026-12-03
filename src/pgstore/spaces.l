@@ -459,7 +459,7 @@ pub func approvePlan(
   return Ok(value = true)
 }
 
-/// Every plan version, oldest first (empty for a non-member caller).
+/// The newest 500 plan versions, oldest first (empty for a non-member caller).
 pub func listPlans(
   spaceId: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[slice[CloudAgents.Spaces.Model.PlanVersion], CloudAgents.Db.DbError] {
@@ -467,7 +467,7 @@ pub func listPlans(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val rows = CloudAgents.PgStore.q(u, "SELECT " + planCols() + " FROM space_plans p WHERE p.space_id = @p0 AND " + memberOfRow("p", "@p1") + " ORDER BY p.version", [spaceId, sc.userId])?
+  val rows = CloudAgents.PgStore.q(u, "SELECT * FROM (SELECT " + planCols() + " FROM space_plans p WHERE p.space_id = @p0 AND " + memberOfRow("p", "@p1") + " ORDER BY p.version DESC LIMIT 500) n ORDER BY n.version::bigint", [spaceId, sc.userId])?
   CloudAgents.PgStore.commit(u)?
   var acc: slice[CloudAgents.Spaces.Model.PlanVersion] = []
   for r in rows {
@@ -492,7 +492,7 @@ pub func latestApprovedPlan(
   return Ok(value = Some(value = toPlan(rows[0])))
 }
 
-/// Every contract version, oldest first (empty for a non-member caller).
+/// The newest 500 contract versions, oldest first (empty for a non-member caller).
 pub func listContracts(
   spaceId: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[slice[CloudAgents.Spaces.Model.ContractVersion], CloudAgents.Db.DbError] {
@@ -500,7 +500,7 @@ pub func listContracts(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val rows = CloudAgents.PgStore.q(u, "SELECT " + contractCols() + " FROM space_contracts c WHERE c.space_id = @p0 AND " + memberOfRow("c", "@p1") + " ORDER BY c.version", [spaceId, sc.userId])?
+  val rows = CloudAgents.PgStore.q(u, "SELECT * FROM (SELECT " + contractCols() + " FROM space_contracts c WHERE c.space_id = @p0 AND " + memberOfRow("c", "@p1") + " ORDER BY c.version DESC LIMIT 500) n ORDER BY n.version::bigint", [spaceId, sc.userId])?
   CloudAgents.PgStore.commit(u)?
   var acc: slice[CloudAgents.Spaces.Model.ContractVersion] = []
   for r in rows {
@@ -564,7 +564,7 @@ pub func raiseProposal(
   )
 }
 
-/// The space's proposals, oldest first; `status` "" = all (empty for a non-member caller).
+/// The space's newest 500 proposals, oldest first; `status` "" = all (empty for a non-member caller).
 pub func listProposals(
   spaceId: in String, status: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[slice[CloudAgents.Spaces.Model.Proposal], CloudAgents.Db.DbError] {
@@ -572,7 +572,7 @@ pub func listProposals(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val rows = CloudAgents.PgStore.q(u, "SELECT " + proposalCols() + " FROM space_proposals x WHERE x.space_id = @p0 AND (@p2 = '' OR x.status = @p2) AND " + memberOfRow("x", "@p1") + " ORDER BY x.created_at, x.id COLLATE \"C\"", [spaceId, sc.userId, status])?
+  val rows = CloudAgents.PgStore.q(u, "SELECT * FROM (SELECT " + proposalCols() + " FROM space_proposals x WHERE x.space_id = @p0 AND (@p2 = '' OR x.status = @p2) AND " + memberOfRow("x", "@p1") + " ORDER BY x.created_at DESC, x.id COLLATE \"C\" DESC LIMIT 500) n ORDER BY n.created_at::bigint, n.id COLLATE \"C\"", [spaceId, sc.userId, status])?
   CloudAgents.PgStore.commit(u)?
   var acc: slice[CloudAgents.Spaces.Model.Proposal] = []
   for r in rows {
