@@ -855,21 +855,46 @@ pub func authenticateRequestWith(
   oauthOn: in Bool,
   allowUnauthenticated: in Bool,
 ): AuthOutcome {
+  return authenticateRequestRotating(path, authHeaderValue, apiToken, "", oauthOn, allowUnauthenticated)
+}
+
+/// `authenticateRequest` with the operator token's previous value (rotation overlap,
+/// docs/secret-rotation.md) accepted wherever the current one is.
+pub func authenticateRequestPrevious(
+  path: in String, authHeaderValue: in String, apiToken: in String, apiPrevious: in String
+): AuthOutcome {
+  return authenticateRequestRotating(
+    path, authHeaderValue, apiToken, apiPrevious, oauthConfigured(), allowUnauthenticatedConfigured()
+  )
+}
+
+/// `authenticateRequestWith` plus the previous operator value. The previous value is the
+/// same credential as the current one, so it authenticates as the same operator identity
+/// and is never wider.
+pub func authenticateRequestRotating(
+  path: in String,
+  authHeaderValue: in String,
+  apiToken: in String,
+  apiPrevious: in String,
+  oauthOn: in Bool,
+  allowUnauthenticated: in Bool,
+): AuthOutcome {
+  val prev = CloudAgents.Auth.effectiveOperatorPrevious(apiToken, apiPrevious)
   match CloudAgents.Auth.extractBearerToken(authHeaderValue) {
     case None -> {
       if oauthOn {
         return CloudAgents.Auth.deniedOutcome(CloudAgents.Auth.missingTokenError())
       }
-      return CloudAgents.Auth.enforce(path, authHeaderValue, apiToken, allowUnauthenticated)
+      return CloudAgents.Auth.enforceRotating(path, authHeaderValue, apiToken, prev, allowUnauthenticated)
     }
     case Some(token) -> {
-      if apiToken.length > 0 and CloudAgents.Auth.constantTimeEquals(token, apiToken) {
+      if CloudAgents.Auth.matchGeneration(token, apiToken, prev) != CloudAgents.Auth.generationNone() {
         return CloudAgents.Auth.allowedOutcome(CloudAgents.Auth.operatorUserId())
       }
       if oauthOn {
         return authenticateGitHubBearer(token)
       }
-      return CloudAgents.Auth.enforce(path, authHeaderValue, apiToken, allowUnauthenticated)
+      return CloudAgents.Auth.enforceRotating(path, authHeaderValue, apiToken, prev, allowUnauthenticated)
     }
   }
 }

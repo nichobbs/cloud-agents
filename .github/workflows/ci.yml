@@ -74,6 +74,7 @@ jobs:
             scripts/install.sh \
             scripts/run-api.sh \
             scripts/e2e-http.sh \
+            scripts/test-rotation.sh \
             scripts/test-lyric-config-env.sh \
             scripts/test-reconcile-repos.sh \
             scripts/test-opencode-entrypoint.sh \
@@ -640,6 +641,19 @@ jobs:
         env:
           LYRIC_CONFIG_DB_CONNECTION_URL: postgres://cloudagents_app:app-ci@127.0.0.1:5432/cloudagents
         run: ./scripts/e2e-http.sh
+
+      # Secret rotation end to end (docs/secret-rotation.md): the operator token, the maintenance
+      # token and the vault key are rotated on the running server, the previous values are accepted
+      # during the overlap and refused afterwards, and `--reencrypt` moves the stored values to the
+      # new key. The script needs a vault with no values under other keys, so the encrypted tables
+      # of this scratch CI database are emptied first (the live suites recreate what they need).
+      - name: Secret rotation end to end
+        env:
+          LYRIC_CONFIG_DB_CONNECTION_URL: postgres://cloudagents_app:app-ci@127.0.0.1:5432/cloudagents
+          CLOUD_AGENTS_MIGRATE_DATABASE_URL: postgres://cloudagents_owner:owner-ci@127.0.0.1:5432/cloudagents
+        run: |
+          psql "$CLOUD_AGENTS_MIGRATE_DATABASE_URL" -X -q -c "TRUNCATE credentials, github_oauth_refresh, tenant_graph_ingest_tokens, web_sessions"
+          ./scripts/test-rotation.sh
 
       # LYRIC_CONFIG_* env-var-to-config-block wiring, end to end
       # (nichobbs/cloud-agents#678): boots bin/CloudAgents.dll twice — once

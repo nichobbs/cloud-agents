@@ -63,12 +63,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0010_run_credential_grants", statements = runCredentialGrantStatements()),
     PgMigration(version = "0011_run_credential_grants_fallback", statements = runCredentialGrantFallbackStatements()),
     PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements()),
-    PgMigration(version = "0013_spaces", statements = spaceStatements())
+    PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements()),
+    PgMigration(version = "0014_spaces", statements = spaceStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0013_spaces"
+  return "0014_spaces"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1245,7 +1246,19 @@ func profileRepoMcpTrustStatements(): slice[String] {
   return ["ALTER TABLE public.profiles ADD COLUMN trust_repo_mcp boolean NOT NULL DEFAULT false"]
 }
 
-/// Migration 0013: spaces (docs/superpowers feature-space-mvp). A space groups sessions
+/// Migration 0013: import tokens expire (docs/secret-rotation.md). `expires_at` is judged on the
+/// database clock when the token is resolved. Tokens that exist now are given 90 days from this
+/// migration, so nothing is immortal and nothing stops working on upgrade day (a new token gets the
+/// configured default, 30 days); a revoked token's date is its creation time.
+func importTokenExpiryStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.import_tokens ADD COLUMN expires_at timestamptz",
+    "UPDATE public.import_tokens SET expires_at = CASE WHEN revoked_at IS NULL THEN now() + interval '90 days' ELSE created_at END",
+    "ALTER TABLE public.import_tokens ALTER COLUMN expires_at SET NOT NULL"
+  ]
+}
+
+/// Migration 0014: spaces (docs/superpowers feature-space-mvp). A space groups sessions
 /// around one plan and one contract; every table is tenant-owned (forced RLS) and, like the
 /// rest of the tenant tables, carries no foreign keys: ids are matched in the store. The
 /// CHECK constraints mirror the vocabularies in `CloudAgents.Spaces.Model`. A session is in

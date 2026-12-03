@@ -114,12 +114,12 @@ export function Imports() {
 
       {tokens.map(t => (
         <div key={t.id} style={rowStyle}>
-          <span style={labelStyle}>{t.label}{t.revoked ? ' (revoked)' : ''}</span>
+          <span style={labelStyle}>{t.label}{t.revoked ? ' (revoked)' : t.expired ? ' (expired)' : ''}</span>
           <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
             <span style={metaStyle}>
-              created {formatTime(t.createdAt)} · last used {t.lastUsedAt ? formatTime(t.lastUsedAt) : 'never'}
+              created {formatTime(t.createdAt)} · last used {t.lastUsedAt ? formatTime(t.lastUsedAt) : 'never'} · {t.expired ? 'expired' : 'expires'} {formatTime(t.expiresAt)}
             </span>
-            {!t.revoked && (
+            {!t.revoked && !t.expired && (
               <button style={deleteBtnStyle} onClick={() => { void revoke(t); }} aria-label={`Revoke ${t.label}`}>
                 Revoke
               </button>

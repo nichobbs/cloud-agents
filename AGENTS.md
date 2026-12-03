@@ -293,6 +293,15 @@ network mode and DNS: everything else comes from the proxy. A cloned repository'
 trusted unless the session says so (`CLOUD_AGENTS_REPO_MCP_TRUST`, a profile opt-in,
 `docker/repo-mcp-trust.sh`).
 
+**Secret rotation** (`docs/secret-rotation.md` is the inventory of every static secret and the runbooks):
+the operator and maintenance tokens each accept a current and a `_PREVIOUS` value (constant-time against
+both, the audit actor says `operator:previous` / `maintenance:previous`, the previous value is never wider
+than the current one), vault ciphertext is `k1:<key id>:<body>` with `ENCRYPTION_KEY_PREVIOUS` for decryption
+and `dotnet bin/CloudAgents.dll --reencrypt [--dry-run] [--limit N]` (service role, every `*_encrypted`
+column listed in `CloudAgents.PgStore.Reencrypt.targets`, a test fails on a new one) to move everything to
+the current key, and import tokens expire (`expires_at`, default 30 days, database clock). A new column that
+holds ciphertext must be added to `targets()`; a new static secret goes in the inventory table.
+
 **Kill switch** (`docs/kill-switch.md`): `POST /api/admin/freeze` / `unfreeze` (scope `global`,
 `tenant` or `user`; the operator token for any scope, an org owner or admin for their own
 organisation and its members, never a plain member; an operator-placed freeze only the operator
