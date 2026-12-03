@@ -1,6 +1,6 @@
 # Runner container isolation and Docker socket mediation
 
-Status: design for review, then implementation in the commits that follow it. Related:
+Status: implemented (the proxy, the compose and image changes and the repository MCP trust); the CI checks run on Docker. Related:
 `docs/runner-credentials.md` (what a run is handed), `docs/egress-policy.md` (where a run can
 connect), `docs/kill-switch.md`, `docs/credentials.md`.
 
@@ -325,6 +325,22 @@ the credentials they are handed (`docs/runner-credentials.md`), not trust prompt
   namespaces and a custom seccomp profile.
 - **Existing mounted named volumes' contents** (a login written by an earlier run persists:
   `docs/runner-credentials.md` D6).
+
+## Implementation notes
+
+- `deploy/docker-proxy/policy.py` is the pure policy (endpoint matching, create rewriting, strict
+  configuration); `proxy.py` is the server. `GET /containers/json` is refused: nothing the API does lists
+  containers (the kill switch and cancel act on the container ids stored on the session rows).
+- The proxy forwards the daemon's answer for the allowed calls unchanged except for headers it does not
+  relay; error answers it produces itself are `{"message": "..."}` with status 403 (policy), 400 (a malformed
+  body), 404 (no such container), 413 (too large) or 502 (the daemon is unreachable).
+- Every refused request is one stderr line (method, path without query, status). A body is never logged, so
+  the credentials in `Env` are not either.
+- `scripts/check-compose-paths.sh` asserts the topology: the socket only on `docker-proxy`, the API non-root
+  and pointed at the proxy, `docker_control` internal with exactly the API and the proxy, the proxy non-root,
+  read-only, capability-less and publishing no port.
+- `Lyric.Docker`'s `stopContainer`, `waitContainer`, `getContainerLogs` and `removeContainer` pass through;
+  `containerIsTty`'s inspect is the same `GET /containers/{id}/json` the label check uses.
 
 ## Tests and CI
 

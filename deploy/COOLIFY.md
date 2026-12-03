@@ -73,8 +73,8 @@ compose file for what differs and why.
      `createRunnerContainer` reads both from the `api` service's own process
      environment and forwards them into every runner container it spawns, so
      they must be set here (Compose doesn't forward arbitrary host env vars
-     on its own). Since `api` reaches Docker over the host socket mount
-     below (docker-outside-of-docker), `NODE_EXTRA_CA_CERTS` must name a path
+     on its own). Since runners are created on the host's own daemon
+     (docker-outside-of-docker, through the docker-proxy), `NODE_EXTRA_CA_CERTS` must name a path
      on the **Coolify host's own filesystem**, not a path inside the `api`
      container — it's bind-mounted straight into each runner as
      `/etc/host-ca.pem:ro`, and that bind-mount source is resolved by the
@@ -162,32 +162,36 @@ their work inline, hence their longer timeouts. The `maintenance` container's lo
 redeploy, crash or Docker restart, a session whose run was cut off stays
 `RUNNING` until `reap` frees it (`docs/phase11-postgres-tenancy.md` §5.3a).
 
-## Docker socket
+## Docker socket and the Docker proxy
 
-`api` still needs `/var/run/docker.sock` mounted to launch runner
-containers as siblings of itself — same as the standalone-VM setup, but the
-blast radius is bigger here: this host also runs your other Coolify
-projects, and the mounted socket gives `api` (and anything that compromises
-it) root-equivalent control over their containers too, not just this app's.
-Coolify has no built-in more-restricted transport for this as of writing
-(see the PR discussion / commit history for context) — if that matters more
-than convenience, put this app on its own VM instead of a shared Coolify
-host.
+Only the `docker-proxy` service mounts `/var/run/docker.sock`; `api` has no socket, runs as a
+non-root user and reaches Docker through the proxy (`docs/runner-isolation.md`). The proxy
+forwards only the calls the API makes and rewrites every container-create to the isolation policy
+(dropped capabilities, `no-new-privileges`, memory, CPU and PID limits, no host binds, runner
+images only), so a compromised `api` can no longer start a privileged container or touch your
+other Coolify projects' containers: the proxy acts only on containers it created itself. The
+blast radius of the **proxy** is still the whole host (it holds the socket), which is why it is a
+small, non-root, read-only, capability-less service on a network with nothing but `api`. If that
+matters more than convenience, put this app on its own VM instead of a shared Coolify host.
 
-Coolify has had bugs where a file-path bind mount lands as a directory
-instead of the real file/socket. After the first deploy, confirm it worked:
+Set `CLOUD_AGENTS_DOCKER_GID` in the environment variables tab to the host's docker group id
+(`stat -c %g /var/run/docker.sock`; the default 999 is common on Debian and Ubuntu). Tune the
+limits with `DOCKER_PROXY_MEMORY` (default 4g), `DOCKER_PROXY_CPUS` (2) and `DOCKER_PROXY_PIDS` (512).
+
+Coolify has had bugs where a file-path bind mount lands as a directory instead of the real
+file/socket. After the first deploy, confirm it worked on the **proxy**:
 
 ```sh
-docker compose exec api test -S /var/run/docker.sock && echo ok
+docker compose exec docker-proxy python3 -c "import os,stat; print(stat.S_ISSOCK(os.stat('/var/run/docker.sock').st_mode))"
 ```
 
-If that fails, the mount didn't come through as a socket — and note
-`/api/health` won't tell you that: `checkHealth()`
-(`src/handlers/sessions.l`) only probes the database, there's no Docker
-connectivity check anywhere in the stack. Uptime monitoring pointed at
-`/api/health` (per `RUNBOOK.md`) will report healthy even with a broken
-`docker.sock` mount — the `test -S` command above is the only way to catch
-this failure mode.
+If that prints `False`, the mount didn't come through as a socket, and the API's runs fail with
+"the Docker daemon could not be reached" (502 in `docker compose logs docker-proxy`). Note
+`/api/health` won't tell you that: `checkHealth()` (`src/handlers/sessions.l`) only probes the
+database; the check above, or a first session, is how to catch it.
+
+Containers created before the proxy existed lack its label and are refused: remove them once with
+the host's Docker (`docker ps -aq --filter name=session- | xargs -r docker rm -f`).
 
 ## Runner base images
 

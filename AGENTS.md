@@ -281,6 +281,19 @@ and `GET /api/sessions/{id}/credential-grants`. A new credential path must go th
 `RunnerCredentials.selectCredentials` and be recorded; never log or store an installation token,
 a JWT or the App key.
 
+**Runner isolation** (`docs/runner-isolation.md`): the API holds no Docker socket and runs as uid 10001.
+`deploy/docker-proxy/` (Python, standard library only) is the only service with the socket: it allows the
+few calls the API makes (create, start, stop, wait, logs, inspect, remove a container; remove a workspace
+volume; ping), **rewrites every `POST /containers/create` body to the policy** (all capabilities dropped but
+CHOWN/DAC_OVERRIDE/FOWNER/SETUID/SETGID, `no-new-privileges`, memory/CPU/PID limits, no host binds or
+privileged mode, the runner images and volume patterns only) and acts only on containers it labelled
+`cloud-agents.managed`. A new Docker call in `docker_manager.l` needs its endpoint added to
+`deploy/docker-proxy/policy.py` with a test; a new bind or network a runner needs goes in the policy
+(`DOCKER_PROXY_*`), never as a wider allowlist. `Lyric.Docker`'s create sets only image, env, binds,
+network mode and DNS: everything else comes from the proxy. A cloned repository's `.mcp.json` is not
+trusted unless the session says so (`CLOUD_AGENTS_REPO_MCP_TRUST`, a profile opt-in,
+`docker/repo-mcp-trust.sh`).
+
 **Kill switch** (`docs/kill-switch.md`): `POST /api/admin/freeze` / `unfreeze` (scope `global`,
 `tenant` or `user`; the operator token for any scope, an org owner or admin for their own
 organisation and its members, never a plain member; an operator-placed freeze only the operator
