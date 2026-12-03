@@ -90,7 +90,7 @@ dotnet bin/CloudAgents.dll --reencrypt --limit 500 # stop after 500 rewrites (re
   can read all tenants at once. The service role already reads and writes exactly these rows, can list
   `users` and `tenants`, and needs no new grant. The command visits each user and each tenant in its
   own scoped transaction, so the isolation is exactly the running service's. Run it with the same
-  environment as the API (compose: `docker compose run --rm api dotnet bin/CloudAgents.dll --reencrypt`).
+  environment as the API (compose: `docker compose run --rm api --reencrypt`, the image entrypoint already runs the dll).
 - **What it covers**, and only this (a test fails if a new `*_encrypted` column is not listed):
   `credentials.value_encrypted`, `github_oauth_refresh.refresh_token`,
   `tenant_graph_ingest_tokens.value_encrypted`, `web_sessions.github_token_encrypted`.
@@ -104,11 +104,22 @@ dotnet bin/CloudAgents.dll --reencrypt --limit 500 # stop after 500 rewrites (re
   service provisions a user's and a tenant's row before it stores anything for them, so none is
   missed in practice; a value owned by an id with no `users`/`tenants` row would not be seen, and the
   after-count would not include it.
+- **`--limit N`** takes a whole number (at most 9 digits); anything else exits 2 rather than meaning
+  "no limit".
 - **Report**: counts by key id before and after, rewritten, failed. **Exit code**: 0 when every value
   is under the current key and nothing is unreadable (the previous key can go); 1 when something is
   left or unreadable (keep the previous key and look at the counts); 2 when refused or
   misconfigured. A value under a third key (neither current nor previous) is reported as stuck and
   left byte-for-byte unchanged.
+
+## Upgrading to the keyed format, and rolling back
+
+From this release every new or changed vault value is written as `k1:<key id>:<body>`, with no flag. A
+build from before this release cannot read it (it fails to decode, and the runner then starts without
+that credential, with a warning). So: **deploy the new build to every API instance before anything
+can write** (a mixed fleet makes old instances unable to read what new ones write), and treat a
+rollback after the new build has run as unsafe for every value written since: restore those values or
+roll forward. A two-release rollout (read the new format first, write it later) is not implemented.
 
 ## Runbooks
 
@@ -147,8 +158,13 @@ still on the old value, which is the point), or run step 5 straight after step 3
    From here, new and changed values are written under the new key and every old value still reads.
 3. `--reencrypt --dry-run`: the counts show how many values are under the previous key and how many are
    legacy. Then run `--reencrypt`. Repeat until it exits 0 (it is safe to interrupt and to repeat).
-4. Verify: `--reencrypt --dry-run` shows every value under the current key id, none under the
-   previous one or `legacy`.
+4. Verify: `--reencrypt --dry-run` exits 0 (it exits 1 while anything would be rewritten or is stuck)
+   and shows every value under the current key id, none under the previous one or `legacy`. Then run
+   the **orphan check** as the table owner, because RLS hides these rows from the service role and
+   `--reencrypt` cannot count them (the credential tables have no foreign keys to `users`/`tenants`):
+   `SELECT count(*) FROM credentials c WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.user_id)`
+   and the same shape for `github_oauth_refresh` (user) and `tenant_graph_ingest_tokens` (tenant). Any
+   non-zero count is a value still under the old key that removing the previous key would strand.
 5. Remove `ENCRYPTION_KEY_PREVIOUS`; redeploy.
 6. **Backups.** A database backup taken before step 3 holds ciphertext under the old key: it is
    readable only with the old key. Keep the old key (in the secret manager, not in the stack's env)

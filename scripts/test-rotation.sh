@@ -129,12 +129,12 @@ expect "a credential written now is stored under key B" 204 POST /api/credential
 
 echo "==> phase 3: --reencrypt under key B (previous key A)"
 env CLOUD_AGENTS_API_TOKEN="$OP_B" ENCRYPTION_KEY="$KEY_B" ENCRYPTION_KEY_PREVIOUS="$KEY_A" \
-  dotnet "$OUT" --reencrypt --dry-run >"$LOG.dry" 2>&1 && ok "--reencrypt --dry-run exits 0" || fail "--reencrypt --dry-run failed: $(cat "$LOG.dry")"
+  dotnet "$OUT" --reencrypt --dry-run >"$LOG.dry" 2>&1 && fail "dry run with pending values should exit 1: $(cat "$LOG.dry")" || ok "--reencrypt --dry-run exits non-zero while values are pending"
 grep -q "(previous)" "$LOG.dry" && ok "the dry run counts values under the previous key" || fail "dry run shows nothing under the previous key: $(cat "$LOG.dry")"
 [ "$(blob_prefix)" = "$PFX_A" ] && ok "the dry run changed nothing" || fail "the dry run changed the stored value"
 env ENCRYPTION_KEY="$KEY_B" ENCRYPTION_KEY_PREVIOUS="$KEY_A" dotnet "$OUT" --reencrypt >"$LOG.run" 2>&1 \
   && ok "--reencrypt exits 0" || fail "--reencrypt failed: $(cat "$LOG.run")"
-grep -q "ENCRYPTION_KEY_PREVIOUS can be removed" "$LOG.run" && ok "it says the previous key can go" || fail "no all-clear: $(cat "$LOG.run")"
+grep -q "orphan check in docs/secret-rotation.md" "$LOG.run" && ok "it says the previous key can go" || fail "no all-clear: $(cat "$LOG.run")"
 [ "$(blob_prefix)" != "$PFX_A" ] && ok "the stored value is now under another key id" || fail "the stored value was not rewritten"
 env ENCRYPTION_KEY="$KEY_B" ENCRYPTION_KEY_PREVIOUS="$KEY_A" dotnet "$OUT" --reencrypt >"$LOG.run2" 2>&1 \
   && grep -q "rewritten: 0" "$LOG.run2" && ok "a second --reencrypt rewrites nothing" || fail "second run: $(cat "$LOG.run2")"

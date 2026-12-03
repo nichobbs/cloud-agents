@@ -336,7 +336,13 @@ pub func run(dryRun: in Bool, limit: in Int): Result[Report, CloudAgents.Db.DbEr
     return Ok(value = Report(before = before, after = before, rewritten = 0, failed = 0, refusal = refuse, exitCode = 2))
   }
   if dryRun {
-    return Ok(value = Report(before = before, after = before, rewritten = 0, failed = 0, refusal = "", exitCode = 0))
+    // 1 when anything would be rewritten or is stuck, so a script can gate on the code.
+    return Ok(
+      value = Report(
+        before = before, after = before, rewritten = 0, failed = 0, refusal = "",
+        exitCode = CloudAgents.ReencryptPlan.exitCode(before, curId, prevId)
+      )
+    )
   }
   var rewritten = 0
   var failed = 0
@@ -384,14 +390,14 @@ pub func runCommand(dryRun: in Bool, limit: in Int): Int {
   }
   if dryRun {
     println("dry run: nothing was changed; " + toString(CloudAgents.ReencryptPlan.pendingCount(rep.before, curId, prevId)) + " value(s) would be rewritten")
-    return 0
+    return rep.exitCode
   }
   println("rewritten: " + toString(rep.rewritten) + ", failed: " + toString(rep.failed))
   for line in CloudAgents.ReencryptPlan.renderTally("after", rep.after, curId, prevId) {
     println(line)
   }
   if rep.exitCode == 0 {
-    println("done: every stored value is under key id " + curId + "; ENCRYPTION_KEY_PREVIOUS can be removed")
+    println("done: every value this command can see is under key id " + curId + "; before removing ENCRYPTION_KEY_PREVIOUS run the orphan check in docs/secret-rotation.md (rows whose owner has no users/tenants row are invisible here)")
   } else {
     println("INCOMPLETE: values remain under another key or are unreadable (counts above); keep ENCRYPTION_KEY_PREVIOUS and run again")
   }

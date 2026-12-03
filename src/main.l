@@ -2803,7 +2803,13 @@ pub func main(): Unit {
   // ENCRYPTION_KEY (docs/secret-rotation.md) and exits without serving.
   val cmdArgs = parseCommandLine(Env.get_CommandLine())
   if hasFlag(cmdArgs, "--reencrypt") {
-    Env.Exit(CloudAgents.PgStore.Reencrypt.runCommand(hasFlag(cmdArgs, "--dry-run"), flagIntValue(cmdArgs, "--limit")))
+    val limitArg = flagIntValue(cmdArgs, "--limit")
+    if limitArg < 0 {
+      println("ERROR: --limit needs a whole number of at most 9 digits (0 or absent = no limit)")
+      Env.Exit(2)
+      return
+    }
+    Env.Exit(CloudAgents.PgStore.Reencrypt.runCommand(hasFlag(cmdArgs, "--dry-run"), limitArg))
     return
   }
   // Refuse to serve without Postgres, or under a role that could bypass
@@ -3318,18 +3324,25 @@ func hasFlag(args: in StringArray, flag: in String): Bool {
   return false
 }
 
-/// The integer after `flag` (`--limit 5`), or 0 when absent or not a number.
+/// The integer after `flag` (`--limit 5`): 0 when the flag is absent, -1 when it is present but its
+/// value is missing, not a plain number or longer than 9 digits (callers refuse rather than guess).
 func flagIntValue(args: in StringArray, flag: in String): Int {
   var idx = 1
-  while idx < getStringArrayLength(args) - 1 {
+  while idx < getStringArrayLength(args) {
     if getStringArrayValue(args, idx) == flag {
+      if idx + 1 >= getStringArrayLength(args) {
+        return -1
+      }
       val raw = getStringArrayValue(args, idx + 1)
+      if raw.length.toInt() == 0 or raw.length.toInt() > 9 {
+        return -1
+      }
       var n = 0
       var i = 0
-      while i < raw.length.toInt() and i < 9 {
+      while i < raw.length.toInt() {
         val c = raw.codeUnitAt(i)
         if c < 48 or c > 57 {
-          return 0
+          return -1
         }
         n = n * 10 + (c - 48)
         i = i + 1
