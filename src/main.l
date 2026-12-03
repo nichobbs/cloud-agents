@@ -2069,6 +2069,52 @@ impl Web.Handler for RouteSpaceNeedsYou {
   }
 }
 
+record RouteSpaceMessages {
+}
+
+impl Web.Handler for RouteSpaceMessages {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Spaces.spaceMessagesHandler(pparam(req, "id"), pparam(req, "sid")))
+  }
+}
+
+// Pause is two steps: the space handler does the owner/membership checks and sets
+// the cancel marker (sync, testable); only when it says a run was active does the
+// route call the Docker half (CloudAgents.Handlers.stopPausedRun), which a handler
+// package cannot import. A pause of a session that is not running stops nothing.
+record RoutePauseSpaceSession {
+}
+
+impl Web.Handler for RoutePauseSpaceSession {
+  func handle(req: in Web.Request): Web.Response {
+    val sid = pparam(req, "sid")
+    val marked = CloudAgents.Spaces.pauseSessionMarker(pparam(req, "id"), sid)
+    match marked {
+      case Err(e) -> return Web.errorResponse(e)
+      case Ok(false) -> return jsonResp(200, CloudAgents.Spaces.pauseAnswerJson(sid, false))
+      case Ok(true) -> {
+        match CloudAgents.Handlers.stopPausedRun(sid) {
+          case Err(e) -> return Web.errorResponse(e)
+          case Ok(_) -> return jsonResp(200, CloudAgents.Spaces.pauseAnswerJson(sid, true))
+        }
+      }
+    }
+  }
+}
+
+record RouteRedirectSpaceSession {
+}
+
+impl Web.Handler for RouteRedirectSpaceSession {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Spaces.RedirectRequest.fromJson(req.body) {
+      case Ok(r) -> r
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Spaces.redirectSessionHandler(pparam(req, "id"), pparam(req, "sid"), decoded))
+  }
+}
+
 record RouteGetLedger {
 }
 
@@ -3203,6 +3249,9 @@ pub func main(): Unit {
   router = Web.addPost(router, "/api/spaces/{id}/proposals/{pid}/decide", RouteDecideSpaceProposal())
   router = Web.addPost(router, "/api/spaces/{id}/proposals/{pid}/withdraw", RouteWithdrawSpaceProposal())
   router = Web.addGet(router, "/api/spaces/{id}/needs-you", RouteSpaceNeedsYou())
+  router = Web.addGet(router, "/api/spaces/{id}/sessions/{sid}/messages", RouteSpaceMessages())
+  router = Web.addPost(router, "/api/spaces/{id}/sessions/{sid}/pause", RoutePauseSpaceSession())
+  router = Web.addPost(router, "/api/spaces/{id}/sessions/{sid}/redirect", RouteRedirectSpaceSession())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/sync", RouteLedgerSessionSync())
   router = Web.addPost(router, "/api/sessions/{id}/ledger/observe", RouteObserveNow())
   router = Web.addGet(router, "/api/sessions/{id}/ledger/observer", RouteObserverStatus())

@@ -1455,6 +1455,74 @@ pub func streamSendMessage(
   }
 }
 
+/// Everything a cancel does AFTER its marker is recorded: take the callback token
+/// away, terminate the container, mark the run 'cancelled' (only once the container
+/// is gone), send the completion webhook and queue the observer pass. Shared by
+/// `cancelRun` (the session's owner) and `stopPausedRun` (a space owner pausing a
+/// member's session); `sc` is always the SESSION OWNER's scope, since the run's
+/// rows are the owner's. Behaviour of `cancelRun` is unchanged by the extraction.
+func finishCancelledRun(id: in String, sc: in CloudAgents.Pg.TenantScope): Result[Unit, Web.ApiError] {
+  val containerId = match getSession(id, sc) {
+    case Ok(Some(fresh)) -> fresh.containerId
+    case Ok(None) -> ""
+    case Err(e) -> return Err(Web.internalError("session lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
+  }
+  // The callback token dies with the cancel: a run that is being stopped gets no
+  // more API access in the meantime (best-effort; the run's end clears it too).
+  val _ = CloudAgents.SessionStore.invalidateCallbackToken(id, sc)
+  // Capture the active run's id BEFORE finishSessionRuns marks it
+  // 'cancelled', so the completion webhook can carry the real run id rather
+  // than an empty one (#258). Best-effort: on a lookup miss/error we skip
+  // the event rather than emit one with an empty run_id (same rationale as
+  // #256). There is at most one 'running' row per session.
+  var runId = ""
+  match CloudAgents.Repository.listRuns(id, sc) {
+    case Ok(runs) -> {
+      var k = 0
+      while k < runs.length and runId.length == 0 {
+        if runs[k].status == "running" {
+          runId = runs[k].id
+        }
+        k = k + 1
+      }
+    }
+    case Err(_) -> ()
+  }
+  if containerId.length > 0 {
+    match CloudAgents.Docker.terminateSessionContainer(containerId) {
+      case Ok(_) -> ()
+      case Err(e) -> return Err(Web.internalError("failed to terminate container: " + e))
+    }
+  }
+  // No container to wait for (or it is gone): record the cancel.
+  val _ = CloudAgents.Repository.finishSessionRuns(id, sc, "cancelled")
+  // A cancel is a run completion too — notify like succeeded/failed
+  // (#252), but only with a real run id (#258).
+  if runId.length > 0 {
+    val _ = CloudAgents.Repository.enqueueWebhookEvent(sc, id, runId, "cancelled")
+    // Session ledger observer (docs/session-ledger.md §10): queue an
+    // end-of-run pass if this session is observed. Best-effort.
+    CloudAgents.Ledger.Observer.onRunFinished(id)
+  }
+  return Ok(())
+}
+
+/// The Docker half of a space pause (docs/superpowers plan "Feature space MVP",
+/// Task 8). Called by the `/api/spaces/{id}/sessions/{sid}/pause` route ONLY after
+/// `CloudAgents.Spaces.pauseSessionMarker` returned true, i.e. after the space
+/// owner check, the space-membership/attachment gate and the cancel marker. The
+/// session owner's scope comes from the session's route (the run's rows are the
+/// owner's). Same effect as `cancelRun`: container terminated, run marked
+/// 'cancelled', callback token cleared.
+pub func stopPausedRun(id: in String): Result[Unit, Web.ApiError] {
+  val sc = match CloudAgents.SessionStore.sessionRouteScope(id) {
+    case Ok(Some(v)) -> v
+    case Ok(None) -> return Err(Web.notFound("Session not found"))
+    case Err(e) -> return Err(Web.internalError("session lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
+  }
+  return finishCancelledRun(id, sc)
+}
+
 /// Cancel an in-progress run. The cancel is recorded FIRST, as a marker on the
 /// session the run's start path checks (CloudAgents.Docker.startRefusal), so it
 /// works at every point of a run's life:
@@ -1502,49 +1570,7 @@ pub func cancelRun(id: in String): Result[Unit, Web.ApiError] {
         case Ok(false) -> return Err(Web.conflict("the run ended or a new one began; nothing was cancelled"))
         case Err(e) -> return Err(Web.internalError("failed to record the cancel: " + CloudAgents.Db.dbErrorMessage(e)))
       }
-      val containerId = match getSession(id, CloudAgents.Auth.requestScope()) {
-        case Ok(Some(fresh)) -> fresh.containerId
-        case Ok(None) -> ""
-        case Err(e) -> return Err(Web.internalError("session lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
-      }
-      // The callback token dies with the cancel: a run that is being stopped gets no
-      // more API access in the meantime (best-effort; the run's end clears it too).
-      val _ = CloudAgents.SessionStore.invalidateCallbackToken(id, CloudAgents.Auth.requestScope())
-      // Capture the active run's id BEFORE finishSessionRuns marks it
-      // 'cancelled', so the completion webhook can carry the real run id rather
-      // than an empty one (#258). Best-effort: on a lookup miss/error we skip
-      // the event rather than emit one with an empty run_id (same rationale as
-      // #256). There is at most one 'running' row per session.
-      var runId = ""
-      match CloudAgents.Repository.listRuns(id, CloudAgents.Auth.requestScope()) {
-        case Ok(runs) -> {
-          var k = 0
-          while k < runs.length and runId.length == 0 {
-            if runs[k].status == "running" {
-              runId = runs[k].id
-            }
-            k = k + 1
-          }
-        }
-        case Err(_) -> ()
-      }
-      if containerId.length > 0 {
-        match CloudAgents.Docker.terminateSessionContainer(containerId) {
-          case Ok(_) -> ()
-          case Err(e) -> return Err(Web.internalError("failed to terminate container: " + e))
-        }
-      }
-      // No container to wait for (or it is gone): record the cancel.
-      val _ = CloudAgents.Repository.finishSessionRuns(id, CloudAgents.Auth.requestScope(), "cancelled")
-      // A cancel is a run completion too — notify like succeeded/failed
-      // (#252), but only with a real run id (#258).
-      if runId.length > 0 {
-        val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Auth.requestScope(), id, runId, "cancelled")
-        // Session ledger observer (docs/session-ledger.md §10): queue an
-        // end-of-run pass if this session is observed. Best-effort.
-        CloudAgents.Ledger.Observer.onRunFinished(id)
-      }
-      return Ok(())
+      return finishCancelledRun(id, CloudAgents.Auth.requestScope())
     }
   }
 }

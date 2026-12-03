@@ -18,6 +18,10 @@ import CloudAgents.Auth
 import CloudAgents.Db
 import CloudAgents.Pg
 import CloudAgents.Pg.Migrate
+import CloudAgents.Repository
+import CloudAgents.Scope
+import CloudAgents.Ledger.Service
+import CloudAgents.LedgerHandlers
 import CloudAgents.PgStore.Ledger as LedgerPg
 import CloudAgents.Ledger.Model
 import CloudAgents.Spaces.Model
@@ -694,4 +698,218 @@ test "Test needsYouHandler lists blocking ledger entries before open proposals" 
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
   assertEqualInt(direct.length.toInt(), 0, "membership gate in SQL")
+}
+
+// ── Task 8: transcript read, pause and redirect ──────────────────────────────
+
+/// Create a session as the CURRENT identity and attach it to `spaceId`.
+func attached(spaceId: in String, tag: in String): String {
+  val sid = "sess-sp-" + tag + "-" + uid()
+  mkSession(sid)
+  assertEqualInt(statusOf(attachSessionHandler(spaceId, AttachSessionRequest(sessionId = sid, area = "api"))), 200, "attach " + tag)
+  return sid
+}
+
+func addMsg(sid: in String, role: in String, content: in String): Unit {
+  match CloudAgents.Repository.addMessage(sid, CloudAgents.Auth.requestScope(), role, content) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("addMessage failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+/// Mark the session RUNNING exactly as the start path does (as the current identity, its owner).
+func startRun(sid: in String): Unit {
+  match CloudAgents.SessionStore.tryBeginRun(sid, CloudAgents.Auth.requestScope()) {
+    case Ok(true) -> ()
+    case Ok(false) -> panic("session was already running")
+    case Err(e) -> panic("tryBeginRun failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func cancelFlag(sid: in String, ownerId: in String, orgId: in String): Bool {
+  val sc = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = ownerId)
+  return match CloudAgents.SessionStore.cancelRequested(sid, sc) {
+    case Ok(b) -> b
+    case Err(e) -> panic("cancelRequested failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func feedbackFor(sid: in String): slice[CloudAgents.Ledger.Model.Feedback] {
+  return match LedgerPg.listFeedback(sid, CloudAgents.Auth.requestScope()) {
+    case Ok(l) -> l
+    case Err(e) -> panic("listFeedback failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "Test spaceMessagesHandler is 404 for a non-member" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Transcript space")
+  mustAddMember(id, w.a, "viewer")
+  actAs(w.a, w.org)
+  val sid = "sess-sp-msg-" + uid()
+  actAs(w.owner, w.org)
+  mkSession(sid)
+  assertEqualInt(statusOf(attachSessionHandler(id, AttachSessionRequest(sessionId = sid, area = "x"))), 200, "attach")
+  addMsg(sid, "user", "secret-transcript-text")
+  // A member (even a viewer) reads it.
+  actAs(w.a, w.org)
+  val seen = okBody(spaceMessagesHandler(id, sid))
+  assertTrue(seen.contains("secret-transcript-text"), "a viewer reads the transcript: " + seen)
+  // An organisation member outside the space gets 404 and no data.
+  actAs(w.b, w.org)
+  val denied = spaceMessagesHandler(id, sid)
+  assertEqualInt(statusOf(denied), 404, "non-member")
+  match denied {
+    case Ok(_) -> assertTrue(false, "no body")
+    case Err(e) -> assertFalse(e.message.contains("secret-transcript-text"), "no data in the refusal")
+  }
+  // A removed member is a non-member again.
+  actAs(w.owner, w.org)
+  match CloudAgents.PgStore.Spaces.removeMember(id, w.a, CloudAgents.Auth.requestScope()) {
+    case Ok(true) -> ()
+    case _ -> panic("removeMember failed")
+  }
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(spaceMessagesHandler(id, sid)), 404, "removed member")
+}
+
+test "Test spaceMessagesHandler is 404 for a session in another space" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val one = mustCreate("Space one")
+  val two = mustCreate("Space two")
+  val inTwo = attached(two, "two")
+  addMsg(inTwo, "user", "two-only-text")
+  val loose = "sess-sp-loose2-" + uid()
+  mkSession(loose)
+  addMsg(loose, "user", "loose-text")
+  // The owner is a member of both spaces, yet the session is not in `one`.
+  assertEqualInt(statusOf(spaceMessagesHandler(one, inTwo)), 404, "session of another space")
+  assertEqualInt(statusOf(spaceMessagesHandler(two, inTwo)), 200, "its own space")
+  assertEqualInt(statusOf(spaceMessagesHandler(two, loose)), 404, "unattached session")
+  assertEqualInt(statusOf(spaceMessagesHandler(two, "no-such-session")), 404, "unknown session")
+}
+
+test "Test pauseSessionHandler is 403 for a contributor" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Pause space")
+  mustAddMember(id, w.a, "contributor")
+  mustAddMember(id, w.b, "viewer")
+  val sid = attached(id, "pause")
+  startRun(sid)
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(pauseSessionHandler(id, sid)), 403, "contributor")
+  actAs(w.b, w.org)
+  assertEqualInt(statusOf(pauseSessionHandler(id, sid)), 403, "viewer")
+  val outsider = newUser("outsider")
+  joinOrg(w.org, outsider)
+  actAs(outsider, w.org)
+  assertEqualInt(statusOf(pauseSessionHandler(id, sid)), 404, "non-member")
+  assertFalse(cancelFlag(sid, w.owner, w.org), "no refused pause set the cancel marker")
+  // The owner pauses the run: it was active, and the marker is set.
+  actAs(w.owner, w.org)
+  val ok = okBody(pauseSessionHandler(id, sid))
+  assertTrue(ok.contains("\"paused\":true") and ok.contains("\"active\":true"), "owner pause: " + ok)
+  assertTrue(cancelFlag(sid, w.owner, w.org), "the cancel marker is set")
+}
+
+test "Test pauseSessionHandler answers paused false for a session that is not running" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Idle pause space")
+  val sid = attached(id, "idle")
+  val body = okBody(pauseSessionHandler(id, sid))
+  assertTrue(body.contains("\"paused\":false") and body.contains("\"active\":false"), "idle: " + body)
+  assertFalse(cancelFlag(sid, w.owner, w.org), "nothing to cancel, nothing marked")
+  assertEqualInt(statusOf(pauseSessionHandler(id, "no-such-session")), 404, "unknown session")
+  val other = mustCreate("Other pause space")
+  assertEqualInt(statusOf(pauseSessionHandler(other, sid)), 404, "session of another space")
+}
+
+test "Test the original cancel and feedback paths still refuse a space member who is not the session owner" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Original paths space")
+  mustAddMember(id, w.a, "contributor")
+  actAs(w.a, w.org)
+  val sid = attached(id, "orig")
+  startRun(sid)
+  // The space owner is a member but not the session's owner.
+  actAs(w.owner, w.org)
+  val cancelled = match CloudAgents.SessionStore.requestCancel(sid, CloudAgents.Auth.requestScope()) {
+    case Ok(b) -> b
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertFalse(cancelled, "requestCancel is still owner-filtered")
+  assertFalse(cancelFlag(sid, w.a, w.org), "the marker is untouched")
+  match CloudAgents.LedgerHandlers.ledgerFeedbackHandler(sid, CloudAgents.LedgerHandlers.LedgerFeedbackRequest(item = "", kind = "directive", body = "do x")) {
+    case Ok(_) -> assertTrue(false, "the owner-scoped feedback path must refuse a non-owner")
+    case Err(e) -> assertEqualInt(e.status, 404, "ledgerFeedbackHandler 404")
+  }
+  actAs(w.a, w.org)
+  assertEqualInt(feedbackFor(sid).length.toInt(), 0, "no feedback row")
+}
+
+test "Test redirectSessionHandler stores a directive feedback for the session" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Redirect space")
+  mustAddMember(id, w.a, "contributor")
+  mustAddMember(id, w.b, "viewer")
+  actAs(w.a, w.org)
+  val sid = attached(id, "redir")
+  actAs(w.owner, w.org)
+  val reply = okBody(redirectSessionHandler(id, sid, RedirectRequest(body = "Switch to the v2 API")))
+  assertTrue(reply.contains("\"kind\":\"directive\"") and reply.contains("Switch to the v2 API"), "reply: " + reply)
+  // The row lives on the contributor's session and is undelivered, so the next run picks it up.
+  actAs(w.a, w.org)
+  val rows = feedbackFor(sid)
+  assertEqualInt(rows.length.toInt(), 1, "one feedback row")
+  assertEqual(rows[0].kind, "directive", "kind")
+  assertEqual(rows[0].body, "Switch to the v2 API", "body")
+  assertEqual(rows[0].createdBy, w.owner, "attributed to the space owner")
+  assertEqualInt(CloudAgents.Ledger.Service.undeliveredFeedbackCount(sid, CloudAgents.Auth.requestScope()), 1, "pending for the next run")
+}
+
+test "Test redirectSessionHandler is 403 for a contributor and 404 outside the space and changes nothing" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Redirect guard space")
+  mustAddMember(id, w.a, "contributor")
+  mustAddMember(id, w.b, "viewer")
+  val sid = attached(id, "rguard")
+  val other = mustCreate("Another space")
+  actAs(w.a, w.org)
+  assertEqualInt(statusOf(redirectSessionHandler(id, sid, RedirectRequest(body = "go left"))), 403, "contributor")
+  actAs(w.b, w.org)
+  assertEqualInt(statusOf(redirectSessionHandler(id, sid, RedirectRequest(body = "go left"))), 403, "viewer")
+  val outsider = newUser("outsider")
+  joinOrg(w.org, outsider)
+  actAs(outsider, w.org)
+  assertEqualInt(statusOf(redirectSessionHandler(id, sid, RedirectRequest(body = "go left"))), 404, "non-member")
+  actAs(w.owner, w.org)
+  assertEqualInt(feedbackFor(sid).length.toInt(), 0, "no refused redirect stored anything")
+  assertEqualInt(statusOf(redirectSessionHandler(other, sid, RedirectRequest(body = "go left"))), 404, "session of another space")
+  assertEqualInt(statusOf(redirectSessionHandler(id, "no-such-session", RedirectRequest(body = "go left"))), 404, "unknown session")
+  assertEqualInt(statusOf(redirectSessionHandler(id, sid, RedirectRequest(body = "   "))), 400, "blank body")
+  assertEqualInt(statusOf(redirectSessionHandler(id, sid, RedirectRequest(body = longName(8001)))), 400, "over-long body")
+  assertEqualInt(feedbackFor(sid).length.toInt(), 0, "validation failures stored nothing")
+  assertEqualInt(statusOf(redirectSessionHandler(id, sid, RedirectRequest(body = "go left"))), 200, "the owner can")
+  assertEqualInt(feedbackFor(sid).length.toInt(), 1, "exactly one row")
 }

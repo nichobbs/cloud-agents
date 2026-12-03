@@ -25,10 +25,12 @@ import CloudAgents.Pg
 import CloudAgents.SessionStore
 import CloudAgents.Streaming
 import CloudAgents.PgStore.Ledger
+import CloudAgents.PgStore.Messages
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.Spaces
 import CloudAgents.PgStore.Sessions
 import CloudAgents.Spaces.Model
+import CloudAgents.Ledger.Model
 
 val maxSpaceNameLen = 200
 val maxSourceRefLen = 500
@@ -61,6 +63,11 @@ pub record SavePlanRequest {
 pub record DecideProposalRequest {
   pub decision: String
   pub reason: String
+}
+
+@generate(Json)
+pub record RedirectRequest {
+  pub body: String
 }
 
 func dbError(e: in CloudAgents.Db.DbError): Web.ApiError {
@@ -521,4 +528,109 @@ pub func needsYouHandler(spaceId: in String): Result[String, Web.ApiError] {
     parts = parts.append(it.toJson())
   }
   return Ok(value = "{\"items\":" + listJson(parts) + "}")
+}
+
+// ── Part 3: transcript read, pause and redirect ──────────────────────────────
+// A session of the space belongs to whichever member attached it, so these use
+// space-scoped store calls (`getSessionInSpace`, `requestCancelInSpace`,
+// `addFeedbackInSpace`) whose SQL tests the caller's membership and the session's
+// attachment. The owner-scoped originals (`requestCancel`, `giveFeedback`) are not
+// loosened. Order is always: `requireMember` (404), role (403), validation (400),
+// then the store; a session that is not in this space is 404 whatever else holds.
+
+/// `GET /api/spaces/{id}/sessions/{sid}/messages`: the session's transcript,
+/// oldest first, as `{"messages":[...]}`. Any member. `listMessagesInSession` has
+/// no gate of its own, so the session is read through `getSessionInSpace` FIRST:
+/// a non-member, a removed member, a session of another space or an unknown id
+/// all get 404 and no data.
+pub func spaceMessagesHandler(spaceId: in String, sessionId: in String): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  val found = match CloudAgents.PgStore.Sessions.getSessionInSpace(spaceId, sessionId, sc) {
+    case Ok(s) -> s
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  match found {
+    case None -> return Err(error = Web.notFound("Session not found"))
+    case Some(_) -> ()
+  }
+  val msgs = match CloudAgents.PgStore.Messages.listMessagesInSession(sessionId, sc) {
+    case Ok(l) -> l
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  var parts: slice[String] = []
+  for m in msgs {
+    parts = parts.append(m.toJson())
+  }
+  return Ok(value = "{\"messages\":" + listJson(parts) + "}")
+}
+
+/// The DB half of a pause: sets the session's cancel marker when a run is in
+/// progress and answers whether one was (true) or not (false). Owner only (404
+/// non-member, 403 other roles); 404 for a session that is not in the space.
+/// This does NOT stop the container: the cancel marker only keeps a run that has
+/// not created its container from starting it. Stopping a running container needs
+/// `CloudAgents.Docker`, which a handler package cannot import (no async here, and
+/// @test_module suites could not load it), so the `/pause` route in `src/main.l`
+/// calls `CloudAgents.Handlers.stopPausedRun` after this returns true.
+pub func pauseSessionMarker(spaceId: in String, sessionId: in String): Result[Bool, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayApprove(role) {
+    return Err(error = Web.forbidden("Only a space owner can pause a session"))
+  }
+  val found = match CloudAgents.PgStore.Sessions.getSessionInSpace(spaceId, sessionId, sc) {
+    case Ok(s) -> s
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  match found {
+    case None -> return Err(error = Web.notFound("Session not found"))
+    case Some(_) -> ()
+  }
+  return match CloudAgents.PgStore.Sessions.requestCancelInSpace(spaceId, sessionId, sc) {
+    case Ok(b) -> Ok(value = b)
+    case Err(e) -> Err(error = dbError(e))
+  }
+}
+
+/// The body of a pause answer: `paused` and `active` are both true when a run was
+/// in progress and is being stopped, both false when the session was not running
+/// (not an error, nothing changes).
+pub func pauseAnswerJson(sessionId: in String, active: in Bool): String {
+  val flag = if active { "true" } else { "false" }
+  return "{\"sessionId\":" + str(sessionId) + ",\"paused\":" + flag + ",\"active\":" + flag + "}"
+}
+
+/// `POST /api/spaces/{id}/sessions/{sid}/pause` (see `pauseSessionMarker`).
+pub func pauseSessionHandler(spaceId: in String, sessionId: in String): Result[String, Web.ApiError] {
+  val active = pauseSessionMarker(spaceId, sessionId)?
+  return Ok(value = pauseAnswerJson(sessionId, active))
+}
+
+/// `POST /api/spaces/{id}/sessions/{sid}/redirect` body `{body}`: store a ledger
+/// feedback of kind `directive` on the session, delivered at its next run start
+/// (the prompt nudge) or by `ledger_check_feedback`. Owner only (404 non-member,
+/// 403 other roles), checked before the body, which must pass the ledger's own
+/// feedback validation (non-blank, at most 8000 characters) (400); 404 for a
+/// session that is not in the space. Attributed to the caller.
+pub func redirectSessionHandler(
+  spaceId: in String, sessionId: in String, req: in RedirectRequest
+): Result[String, Web.ApiError] {
+  val sc = CloudAgents.Auth.requestScope()
+  val role = requireMember(spaceId, sc)?
+  if not CloudAgents.Spaces.Model.mayApprove(role) {
+    return Err(error = Web.forbidden("Only a space owner can redirect a session"))
+  }
+  match CloudAgents.Ledger.Model.validateFeedback("directive", req.body) {
+    case Ok(_) -> ()
+    case Err(msg) -> return Err(error = Web.badRequest(msg))
+  }
+  val stored = match CloudAgents.PgStore.Ledger.addFeedbackInSpace(spaceId, sessionId, sc, "directive", req.body, sc.userId) {
+    case Ok(f) -> f
+    case Err(e) -> return Err(error = dbError(e))
+  }
+  return match stored {
+    case Some(f) -> Ok(value = f.toJson())
+    case None -> Err(error = Web.notFound("Session not found"))
+  }
 }

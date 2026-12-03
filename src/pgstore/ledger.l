@@ -658,6 +658,37 @@ pub func addFeedback(
   return Ok(value = fb)
 }
 
+/// `addFeedback` (session-level, no item) for a session attached to a space, for
+/// a space member other than the session's owner; the owner-scoped service path
+/// (`giveFeedback`) is unchanged. The gate is in the SQL, read in the same unit as
+/// the insert: the session needs a `space_sessions` row for `spaceId` AND the
+/// caller a `space_members` row for it, otherwise nothing is written and the
+/// answer is None. The caller's ROLE is not checked here: handlers must require
+/// `mayApprove` first, and validate kind and body (`validateFeedback`).
+pub func addFeedbackInSpace(
+  spaceId: in String,
+  sessionId: in String,
+  sc: in CloudAgents.Pg.TenantScope,
+  kind: in String,
+  body: in String,
+  by: in String,
+): Result[Option[Feedback], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val gate = CloudAgents.PgStore.q(u, "SELECT 1 AS one FROM space_sessions x WHERE x.space_id = @p0 AND x.session_id = @p1 " + "AND EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = x.tenant_id " + "AND me.space_id = x.space_id AND me.user_id = @p2)", [spaceId, sessionId, sc.userId])?
+  if gate.length == 0 {
+    CloudAgents.PgStore.commit(u)?
+    return Ok(value = None)
+  }
+  val ts = now()
+  val seq = bump(u, sessionId, ts)?
+  val fb = insertFeedback(u, sessionId, "", "", kind, body, by, ts, seq)?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = Some(value = fb))
+}
+
 /// A session's feedback, oldest first (bounded).
 /// Past the cap these are the NEWEST feedbackRowCap rows, oldest first.
 pub func listFeedback(

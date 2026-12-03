@@ -415,6 +415,26 @@ pub func requestCancel(sessionId: in String, sc: in CloudAgents.Pg.TenantScope):
   return Ok(value = n > 0)
 }
 
+/// `requestCancel` for a session attached to a space, for a space member other
+/// than the session's owner (the owner-filtered original is unchanged). Sets the
+/// same cancel marker on the run in progress and answers whether a run was in
+/// progress. The gate is in the SQL: the session must have a `space_sessions` row
+/// for `spaceId` AND the caller a `space_members` row for it, so a non-member, a
+/// removed member, a guessed id or a session of another space changes nothing.
+/// The caller's ROLE is not checked here: handlers must require `mayApprove`
+/// first. Imported sessions never match, like every other run-state write.
+pub func requestCancelInSpace(
+  spaceId: in String, sessionId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Bool, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val n = CloudAgents.PgStore.ex(u, "UPDATE sessions SET cancel_requested = true WHERE id = @p1 AND status = 'RUNNING' AND imported_from = '' " + "AND EXISTS (SELECT 1 FROM space_sessions x WHERE x.tenant_id = sessions.tenant_id " + "AND x.session_id = sessions.id AND x.space_id = @p0 " + "AND EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = x.tenant_id " + "AND me.space_id = x.space_id AND me.user_id = @p2))", [spaceId, sessionId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = n > 0)
+}
+
 /// The number of the run now in progress on one of the caller's sessions (bumped by
 /// every `tryBeginRun`), or None when it is not running or not the caller's.
 pub func currentRunSeq(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Option[Int], CloudAgents.Db.DbError] {
