@@ -137,10 +137,11 @@ Properties to rely on:
   lists omit `proposedBody` (the approved plan and contract carry the text).
 - **Existing profiles in `selected` tool mode must be granted the three tools
   manually** (Profiles page); there is no migration (`all`-mode profiles get
-  them). The names are kept in sync across `shim/src/space_tools.l`,
-  `shim/src/main.l`, `shim/tests/config_tests.l`, `src/handlers/profiles.l` and
-  `frontend/src/pages/Profiles.tsx` (the CI step "Verify the shim's tool list is
-  in sync" checks the copies).
+  them). The names are kept in sync across four copies that the CI step "Verify the
+  shim's tool list is in sync" checks (`shim/src/main.l`,
+  `shim/tests/config_tests.l`, `src/handlers/profiles.l` and
+  `frontend/src/pages/Profiles.tsx`), plus `shim/src/space_tools.l`, where the
+  tools are defined.
 - The tools are **not on observer sessions**: the observer branch of
   `shim/src/main.l` registers only the two observer tools.
 - **`space_propose` is not blocked for `done` or `archived` spaces.** Proposals
@@ -202,7 +203,7 @@ conflict, 400 a bad request.
 | `GET /api/spaces` | any caller | 200 `{spaces:[...]}` the caller's spaces with role | |
 | `GET /api/spaces/{id}` | member | 200 space with role | 404 |
 | `POST /api/spaces/{id}/members` `{userId, role}` | owner | 200 member | 404, 403, 400 (role not contributor/viewer, blank id, not in the organisation), 409 already a member |
-| `POST /api/spaces/{id}/sessions` `{sessionId, area}` | owner, contributor | 200 attachment | 404, 403 (viewer, not yours, observer, imported), 400 area too long, 409 already in a space |
+| `POST /api/spaces/{id}/sessions` `{sessionId, area}` | owner, contributor | 200 attachment | 404, 403 (viewer, not yours, observer, imported), 400 blank `sessionId` or area too long, 409 already in a space |
 | `GET /api/spaces/{id}/sessions` | member | 200 `{sessions:[...]}` with area, status, harness, last activity | 404 |
 | `POST /api/spaces/{id}/plan` `{body}` | owner, contributor | 200 draft plan version | 404, 403 viewer, 400 blank body |
 | `POST /api/spaces/{id}/plan/{version}/approve` | owner | 200 `{status:"approved"}` | 404, 403, 409 not an approvable draft or stale |
@@ -255,7 +256,10 @@ Postgres and prints `spaces: ok` on success: create a space, see the gate refuse
 a backend session, save and approve a plan, create a session, raise a contract
 proposal through the callback route, decide it, and check the contract went from
 version 0 to 1. Without a Docker host a session has no callback token, so the
-script writes the SHA-256 of a token it chose into `session_routes` with `psql`
-(the same seeding `scripts/e2e-http.sh` does). That is test scaffolding only; the
-callback route still requires the bearer and the script checks a wrong token is
-refused. Use a scratch database: the script leaves its space behind.
+script writes the SHA-256 of a token it chose into `session_routes.callback_token_hash`
+with `psql` (the same column and hash `scripts/e2e-http.sh` uses; this script
+UPDATEs the route row the new session already has, where e2e-http.sh INSERTs
+one). That is test scaffolding only; the callback route still requires the
+bearer and the script checks a wrong token is refused. Use a scratch database:
+the script leaves its space, its session and that session's `session_routes`
+row behind.

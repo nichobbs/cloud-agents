@@ -308,6 +308,13 @@ and call a `record*` function after the real action; never record a value, a
 bearer or a body. Read it at `GET /api/security-events` (operator: all; org
 owner or admin: their org) and `/api/security-events/detections`.
 
+**Feature spaces** (`docs/spaces.md`): a shared workspace for several sessions around one
+plan, contract and decision queue (`/api/spaces`, `CloudAgents.PgStore.Spaces`,
+`CloudAgents.Spaces`, the `space_*` shim tools and `scripts/verify-spaces.sh`). A
+`planning` space accepts only `planner` sessions until a plan (or an approved
+`plan_change` proposal) makes it `active`; read the doc before changing the gate,
+the proposal flow or the agent callbacks.
+
 Source files use `.l` extension. Entry point is `func main(): Unit` in the appropriate package.
 
 ## Before writing any Lyric code
