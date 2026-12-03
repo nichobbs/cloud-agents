@@ -451,7 +451,11 @@ fi
 # root-only `git config --system` branch is gone with the privilege drop.
 if [ -n "${GITHUB_TOKEN:-}" ]; then
     echo "entrypoint: configuring git credential helper for GitHub" >&2
-    git config --global credential.helper '!f() { cat >/dev/null; if [ "$1" = "get" ]; then echo "username=x-access-token"; echo "password=${GITHUB_TOKEN}"; fi; }; f'
+    # Scoped to github.com only (docs/runner-credentials.md D6): an unscoped helper would hand the
+    # token to ANY https host git contacts that answers 401. The unset also clears an unscoped
+    # helper an older run left in the persisted home volume's ~/.gitconfig.
+    git config --global --unset-all credential.helper || true
+    git config --global credential.https://github.com.helper '!f() { cat >/dev/null; if [ "$1" = "get" ]; then echo "username=x-access-token"; echo "password=${GITHUB_TOKEN}"; fi; }; f'
     git config --global push.autoSetupRemote true
 fi
 
