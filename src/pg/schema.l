@@ -68,7 +68,7 @@ pub func migrations(): slice[PgMigration] {
 }
 
 pub func latestVersion(): String {
-  return "0012_profile_repo_mcp_trust"
+  return "0013_import_token_expiry"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────

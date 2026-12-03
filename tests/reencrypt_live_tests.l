@@ -198,6 +198,22 @@ func report(dryRun: in Bool, limit: in Int): Reencrypt.Report {
 }
 
 
+/// Remove everything `seed` stored, so the shared test database does not accumulate values under
+/// the throwaway test keys (a later run, or `scripts/test-rotation.sh`, would count them as stuck).
+func forget(userId: in String, hash: in String): Unit {
+  match Vault.deleteCredential(us(userId), "CRED_ONE") { case _ -> () }
+  match Vault.deleteCredential(us(userId), "CRED_TWO") { case _ -> () }
+  match Vault.deleteCredential(us(userId), "CRED_NEW") { case _ -> () }
+  match Vault.deleteGitHubOAuthRefresh(us(userId)) { case _ -> () }
+  match Ingest.deleteTenantGraphIngestToken(ts(userId)) { case _ -> () }
+  val u = match CloudAgents.PgStore.openUnscoped() { case Ok(x) -> x; case Err(e) -> panic(dbErrorMessage(e)) }
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  match CloudAgents.PgStore.ex(u, "DELETE FROM web_sessions WHERE token_hash = @p0", [hash]) { case _ -> () }
+  match CloudAgents.PgStore.commit(u) { case _ -> () }
+}
+
 test "every column that holds ciphertext is in the --reencrypt target list" {
   if not live() {
     return
@@ -246,6 +262,7 @@ test "the previous key keeps decrypting every encrypted table mid-rotation, and 
   ok(Vault.putCredential(us(uid), "CRED_NEW", "new-secret"), "put under B")
   assertEqual(blobKeyId(rawCred(uid, "CRED_NEW")), idOf(keyB), "a new write uses the current key")
   assertEqual(blobKeyId(rawCred(uid, "CRED_ONE")), idOf(keyA), "an old row is untouched by reading")
+  forget(uid, hash)
   keysUnder(keyA, "")
 }
 
@@ -278,6 +295,7 @@ test "--reencrypt rewrites credentials, refresh tokens, tenant ingest tokens and
   // The previous key can now go.
   keysUnder(keyB, "")
   assertTrue(readable(uid, hash), "with the previous key removed everything still reads")
+  forget(uid, hash)
   keysUnder(keyA, "")
 }
 
@@ -300,6 +318,7 @@ test "--reencrypt refuses, and changes nothing, when rows are under another key 
   keysUnder(keyB, keyA)
   val fix = report(false, 0)
   assertEqual(fix.refusal, "", "with the previous key set it runs")
+  forget(uid, hash)
   keysUnder(keyA, "")
 }
 
@@ -322,6 +341,7 @@ test "a capped run is resumed by running again" {
   assertEqualInt(second.rewritten, pending0 - 1, "the next run does the rest, and only the rest")
   assertEqual(idsOf(uid, hash), allUnder(idOf(keyB)), "everything is under B")
   assertTrue(readable(uid, hash), "and readable")
+  forget(uid, hash)
   keysUnder(keyA, "")
 }
 
@@ -347,6 +367,7 @@ test "a value under an unknown key is reported and left alone, and does not bloc
   deleteCred(uid, "CRED_TWO")
   val again = report(false, 0)
   assertEqualInt(again.rewritten, 0, "nothing more to do")
+  forget(uid, hash)
   keysUnder(keyA, "")
 }
 
@@ -367,5 +388,30 @@ test "a value the running service writes mid-rotation survives the run" {
   assertEqual(v, "changed-by-service", "the newer value survives")
   assertEqual(blobKeyId(rawCred(uid, "CRED_ONE")), idOf(keyB), "under the current key")
   assertTrue(hash.length > 0, "seeded")
+  forget(uid, hash)
+  keysUnder(keyA, "")
+}
+
+test "a value under a configured key that fails authentication is reported unreadable and left alone" {
+  if not live() {
+    return
+  }
+  migrate()
+  keysUnder(keyA, "")
+  val uid = fresh("tamper")
+  val hash = seed(uid)
+  keysUnder(keyB, keyA)
+  val good = rawCred(uid, "CRED_ONE")
+  val lastChar = good.substring(good.length.toInt() - 1, 1)
+  val tampered = good.substring(0, good.length.toInt() - 1) + (if lastChar == "A" then "B" else "A")
+  setRawCred(uid, "CRED_ONE", tampered)
+  val r = report(false, 0)
+  assertTrue(tallyCount(r.after, "unreadable") >= 1, "reported as unreadable")
+  assertEqualInt(r.exitCode, 1, "and the run does not claim success")
+  assertEqual(rawCred(uid, "CRED_ONE"), tampered, "left byte-for-byte unchanged")
+  assertEqual(blobKeyId(rawCred(uid, "CRED_TWO")), idOf(keyB), "the others are rewritten")
+  forget(uid, hash)
+  val clean = report(false, 0)
+  assertEqual(clean.refusal, "", "no refusal")
   keysUnder(keyA, "")
 }
