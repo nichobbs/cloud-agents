@@ -638,7 +638,7 @@ pub async func stopRunnerContainerWithGrace(
     case Ok(_) -> Ok(value = ())
     case Err(e) -> {
       println("WARNING: failed to stop container " + containerId + ": " + e.message)
-      return Err(error = "Failed to stop container: " + e.message)
+      return Err(error = "Failed to stop container: " + e.message + CloudAgents.DockerPolicy.unlabelledContainerHint(e.statusCode))
     }
   }
 }
@@ -767,7 +767,7 @@ pub async func deleteRunnerContainer(client: in DockerClient, containerId: in St
       if CloudAgents.DockerPolicy.containerAlreadyGone(e.statusCode) {
         Ok(value = ())
       } else {
-        Err(error = "Failed to delete container: " + e.message)
+        Err(error = "Failed to delete container: " + e.message + CloudAgents.DockerPolicy.unlabelledContainerHint(e.statusCode))
       }
     }
   }
@@ -1851,13 +1851,12 @@ async func terminateSessionContainerAsync(containerId: in String, graceSec: in I
 
 /// Delete named workspace volume asynchronously.
 pub func deleteWorkspaceVolume(userId: in String, sessionId: in String): Result[Unit, String] {
-  var volName = ""
-  if userId.length == 0 or userId == "default" {
-    volName = "session-" + sessionId + "-workspace"
-  } else {
-    volName = "session-" + userId + "-" + sessionId + "-workspace"
+  // The name goes to a shell-out, so both ids are validated (pure, tested) and the name follows `--`.
+  val name = match CloudAgents.DockerPolicy.workspaceVolumeName(userId, sessionId) {
+    case Some(n) -> n
+    case None -> return Err(error = "refusing to remove a volume: unsafe session or user id")
   }
-  val _ = processStart("docker", "volume rm " + volName)
+  val _ = processStart("docker", CloudAgents.DockerPolicy.volumeRmArgs(name))
   return Ok(value = ())
 }
 

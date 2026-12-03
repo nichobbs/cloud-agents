@@ -417,3 +417,36 @@ test "the canonical grant form carries the fallback reason and the digest moves 
   assertTrue(canonicalGrantJson(fellBack).contains("\"appFallback\":\"no_installation\""), "the reason is in the record")
   assertFalse(grantDigest(fellBack) == grantDigest(s), "and in the digest")
 }
+
+test "names the shell, loader, git, Node and Python read as control input are reserved" {
+  val reserved: slice[String] = [
+    "BASH_ENV", "ENV", "LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT", "LD_ANYTHING", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0", "GIT_CONFIG_GLOBAL", "GIT_EXEC_PATH", "GIT_ASKPASS", "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS",
+    "PYTHONSTARTUP", "PYTHONPATH", "PATH", "SHELL", "HOME", "PROMPT_COMMAND", "BASH_FUNC_x", "HTTPS_PROXY", "SSL_CERT_FILE",
+    "CLOUD_AGENTS_ANYTHING", "PROMPT", "SESSION_ID"
+  ]
+  var i = 0
+  while i < reserved.length {
+    assertTrue(isReservedCredentialName(reserved[i]), reserved[i] + " must be reserved")
+    i = i + 1
+  }
+  val fine: slice[String] = ["GITHUB_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "MY_TOKEN", "GIT_TOKEN", "GITLAB_TOKEN", "LDAP_PASSWORD"]
+  var j = 0
+  while j < fine.length {
+    assertTrue(not isReservedCredentialName(fine[j]), fine[j] + " must not be reserved")
+    j = j + 1
+  }
+}
+
+test "selectCredentials never injects a reserved name, even one the vault still holds" {
+  val sel = selectCredentials(
+    false, "legacy", "claude",
+    ["ANTHROPIC_API_KEY", "BASH_ENV", "LD_PRELOAD", "GITHUB_TOKEN"],
+    ["a", "b", "c", "d"],
+    false, false, []
+  )
+  assertEqualInt(sel.names.length.toInt(), 2, "the two reserved names are dropped")
+  assertEqual(sel.names[0], "ANTHROPIC_API_KEY", "first kept")
+  assertEqual(sel.names[1], "GITHUB_TOKEN", "second kept")
+  assertEqual(sel.values[1], "d", "values stay parallel")
+}

@@ -10,6 +10,8 @@ import Std.Core
 import Std.Json
 import Web
 import CloudAgents.Auth
+import CloudAgents.Audit
+import CloudAgents.SecurityEvents
 import CloudAgents.Harnesses
 import CloudAgents.Repository
 import CloudAgents.Db
@@ -641,5 +643,10 @@ pub func setRepoMcpTrustHandler(pid: in String, req: in RepoMcpTrustRequest): Re
   if n == 0 {
     return Err(Web.notFound("profile not found"))
   }
+  // Names the profile and the new value only: turning trust on lets a repository's own .mcp.json run commands.
+  CloudAgents.SecurityEvents.recordRequestOk(
+    CloudAgents.Audit.ActRepoMcpTrustChange,
+    "profile:" + pid + ";trust:" + (if req.trust { "on" } else { "off" })
+  )
   return Ok(value = repoMcpTrustJson(req.trust))
 }

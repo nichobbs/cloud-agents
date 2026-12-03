@@ -383,6 +383,28 @@ pub func credentialAllowed(
 /// The credentials a run is handed, from what the vault returned: `names` and `values`
 /// are parallel. An observer gets only its harness's model credentials; every other run
 /// is filtered by `credentialAllowed`. Order is preserved. Never logs a value.
+/// Names a credential may never take, because the runner (or the shell, the dynamic loader, git,
+/// Node or Python) reads them as control input: a credential named like one would be injected into
+/// every run's environment and run code or redirect traffic. Enforced when a credential is stored
+/// (`handlers/credentials.l`) AND when a run's environment is built (`selectCredentials`), so a row
+/// that predates the list is still not injected. GITHUB_TOKEN is deliberately not reserved.
+pub func isReservedCredentialName(name: in String): Bool {
+  val n = name
+  return n == "PROMPT" or n == "REPO_URL" or n == "BRANCH" or n == "HARNESS" or n == "MODEL" or
+    n == "NATIVE_SESSION_ID" or n == "SESSION_ID" or n == "EXTRA_REPOS" or
+    n == "PATH" or n == "HOME" or n == "USER" or n == "SHELL" or n == "PWD" or n == "IFS" or
+    n == "BASH_ENV" or n == "ENV" or n == "CDPATH" or n == "PS4" or n == "PROMPT_COMMAND" or n == "BASH_FUNC" or
+    n == "NODE_OPTIONS" or n == "NODE_EXTRA_CA_CERTS" or n == "NODE_PATH" or n == "NODE_TLS_REJECT_UNAUTHORIZED" or
+    n == "PYTHONSTARTUP" or n == "PYTHONPATH" or n == "PYTHONHOME" or n == "PYTHONINSPECT" or
+    n == "RUBYOPT" or n == "RUBYLIB" or n == "PERL5OPT" or n == "PERL5LIB" or
+    n == "LD_PRELOAD" or n == "LD_LIBRARY_PATH" or n == "LD_AUDIT" or n == "LD_DEBUG" or n == "LD_BIND_NOW" or
+    n == "GIT_SSH" or n == "GIT_SSH_COMMAND" or n == "GIT_ASKPASS" or n == "SSH_ASKPASS" or n == "GIT_EXEC_PATH" or
+    n == "GIT_PROXY_COMMAND" or n == "GIT_TEMPLATE_DIR" or n == "GIT_DIR" or n == "GIT_WORK_TREE" or
+    n == "HTTP_PROXY" or n == "HTTPS_PROXY" or n == "ALL_PROXY" or n == "NO_PROXY" or
+    n == "SSL_CERT_FILE" or n == "SSL_CERT_DIR" or n == "CURL_CA_BUNDLE" or n == "REQUESTS_CA_BUNDLE" or
+    n.startsWith("GIT_CONFIG") or n.startsWith("LD_") or n.startsWith("BASH_FUNC_") or n.startsWith("CLOUD_AGENTS_")
+}
+
 pub record CredSelection {
   pub names: slice[String]
   pub values: slice[String]
@@ -404,7 +426,9 @@ pub func selectCredentials(
   var keptValues: slice[String] = []
   var i = 0
   while i < names.length {
-    val allowed = if observer {
+    val allowed = if isReservedCredentialName(names[i]) {
+      false
+    } else if observer {
       contains(modelCredentialNames(harness), names[i])
     } else {
       credentialAllowed(mode, harness, names[i], appTokenInUse, requireApp, profileGrants)

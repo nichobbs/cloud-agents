@@ -79,3 +79,55 @@ pub func formatDockerError(message: in String, details: in String): String {
 pub func containerAlreadyGone(statusCode: in Option[Int]): Bool {
   return match statusCode { case Some(code) -> code == 404; case None -> false }
 }
+
+/// The note appended to a stop or remove failure when the Docker proxy answered 403: the proxy acts
+/// only on containers it labelled `cloud-agents.managed`, so a 403 on a container the API holds an
+/// id for is a runner created before the proxy existed. Empty for any other status.
+pub func unlabelledContainerHint(statusCode: in Option[Int]): String {
+  return match statusCode {
+    case Some(code) -> if code == 403 {
+      " (refused by the Docker proxy: an unlabelled container from before the proxy; remove it manually, see scripts/remove-unlabelled-runners.sh)"
+    } else {
+      ""
+    }
+    case None -> ""
+  }
+}
+
+/// Whether `part` may appear in a workspace volume name: 1 to 128 of letters, digits, `_` and `-`,
+/// starting with a letter or digit (so it can never be read as an option or contain a path separator).
+pub func isSafeVolumeIdPart(part: in String): Bool {
+  if part.length == 0 or part.length > 128 {
+    return false
+  }
+  var i = 0
+  while i < part.length {
+    val c = part.codeUnitAt(i)
+    val alnum = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+    if not alnum and (i == 0 or (c != 45 and c != 95)) {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
+/// The workspace volume of a session, or None when an id would make the name unsafe. A blank or
+/// `default` user has no user segment.
+pub func workspaceVolumeName(userId: in String, sessionId: in String): Option[String] {
+  if not isSafeVolumeIdPart(sessionId) {
+    return None
+  }
+  if userId.length == 0 or userId == "default" {
+    return Some(value = "session-" + sessionId + "-workspace")
+  }
+  if not isSafeVolumeIdPart(userId) {
+    return None
+  }
+  return Some(value = "session-" + userId + "-" + sessionId + "-workspace")
+}
+
+/// The arguments of `docker volume rm` for `name`: the name follows `--`, so it can never be an option.
+pub func volumeRmArgs(name: in String): String {
+  return "volume rm -- " + name
+}

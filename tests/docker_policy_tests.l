@@ -70,3 +70,41 @@ test "a Docker 404 means the container is already gone, and nothing else does" {
   assertTrue(not CloudAgents.DockerPolicy.containerAlreadyGone(Some(value = 500)), "500 is a failure")
   assertTrue(not CloudAgents.DockerPolicy.containerAlreadyGone(None), "no status (connection failure) is a failure")
 }
+
+func nameOr(o: in Option[String], d: in String): String {
+  return match o { case Some(v) -> v; case None -> d }
+}
+
+func isNoneName(o: in Option[String]): Bool {
+  return match o { case Some(_) -> false; case None -> true }
+}
+
+test "a 403 from the proxy names the unlabelled-container cause, other statuses add nothing" {
+  assertTrue(unlabelledContainerHint(Some(value = 403)).length > 40, "403 hint")
+  assertEqual(unlabelledContainerHint(Some(value = 404)), "", "404 adds nothing")
+  assertEqual(unlabelledContainerHint(Some(value = 500)), "", "500 adds nothing")
+  assertEqual(unlabelledContainerHint(None), "", "no status adds nothing")
+}
+
+test "workspace volume names are built only from safe ids" {
+  assertEqual(nameOr(workspaceVolumeName("u1", "s-2_x"), ""), "session-u1-s-2_x-workspace", "normal")
+  assertEqual(nameOr(workspaceVolumeName("default", "s1"), ""), "session-s1-workspace", "default user")
+  assertEqual(nameOr(workspaceVolumeName("", "s1"), ""), "session-s1-workspace", "blank user")
+  val bad: slice[String] = ["", "-rf", "a b", "a;b", "a/b", "a$(x)", "a..b", "_x", "--force"]
+  var i = 0
+  while i < bad.length {
+    assertTrue(isNoneName(workspaceVolumeName("u1", bad[i])), "session id " + bad[i] + " refused")
+    if bad[i].length > 0 {
+      assertTrue(isNoneName(workspaceVolumeName(bad[i], "s1")), "user id " + bad[i] + " refused")
+    }
+    i = i + 1
+  }
+  var long = ""
+  var k = 0
+  while k < 129 {
+    long = long + "a"
+    k = k + 1
+  }
+  assertTrue(isNoneName(workspaceVolumeName("u1", long)), "129 chars refused")
+  assertEqual(volumeRmArgs("session-s1-workspace"), "volume rm -- session-s1-workspace", "name after --")
+}
