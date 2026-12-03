@@ -913,3 +913,26 @@ test "Test redirectSessionHandler is 403 for a contributor and 404 outside the s
   assertEqualInt(statusOf(redirectSessionHandler(id, sid, RedirectRequest(body = "go left"))), 200, "the owner can")
   assertEqualInt(feedbackFor(sid).length.toInt(), 1, "exactly one row")
 }
+
+test "Test pauseSessionHandler by the space owner marks another member's running session" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Cross-owner pause space")
+  mustAddMember(id, w.a, "contributor")
+  // The contributor owns the session: creates, attaches and starts it.
+  actAs(w.a, w.org)
+  val sid = attached(id, "xpause")
+  startRun(sid)
+  // The contributor pausing their own session is still 403 and changes nothing.
+  assertEqualInt(statusOf(pauseSessionHandler(id, sid)), 403, "contributor pausing own session")
+  assertFalse(cancelFlag(sid, w.a, w.org), "refused pause set no marker")
+  // The space owner (not the session owner) pauses it.
+  actAs(w.owner, w.org)
+  val body = okBody(pauseSessionHandler(id, sid))
+  assertTrue(body.contains("\"paused\":true") and body.contains("\"active\":true"), "cross-owner pause: " + body)
+  assertTrue(cancelFlag(sid, w.a, w.org), "marker set, read under the session owner's scope")
+  // The owner-filtered original still cannot be used by the space owner on it.
+  assertFalse(match CloudAgents.SessionStore.requestCancel(sid, CloudAgents.Auth.requestScope()) { case Ok(b) -> b; case Err(_) -> true }, "original stays owner-filtered")
+}
