@@ -1082,6 +1082,23 @@ test "Test createSession decodes a body that omits spaceId and area" {
   }
 }
 
+test "Test patchMissingSpaceFields returns a non-object body unchanged and the decoder rejects it" {
+  val bodies: slice[String] = ["null", "[]", "\"x\"", "1", "[{\"repoUrl\":\"r\"}]", "", "{"]
+  for b in bodies {
+    assertEqual(CloudAgents.Handlers.patchMissingSpaceFields(b), b, "unchanged: " + b)
+    match CloudAgents.Handlers.CreateSessionRequest.fromJson(CloudAgents.Handlers.patchMissingSpaceFields(b)) {
+      case Ok(_) -> assertTrue(false, "decoder must reject: " + b)
+      case Err(_) -> ()
+    }
+  }
+  // Key present (null): only the absent `area` is patched in, and the decoder rejects the null spaceId.
+  val nullKey = "{\"spaceId\":null}"
+  match CloudAgents.Handlers.CreateSessionRequest.fromJson(CloudAgents.Handlers.patchMissingSpaceFields(nullKey)) {
+    case Ok(_) -> assertTrue(false, "decoder must reject a null spaceId")
+    case Err(_) -> ()
+  }
+}
+
 test "Test createSession in a planning space is 409 for a non-planner area" {
   if not live() {
     return

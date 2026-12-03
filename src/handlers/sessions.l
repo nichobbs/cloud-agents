@@ -216,6 +216,12 @@ pub func patchMissingSpaceFields(body: in String): String {
     Std.Json.disposeJson(doc)
   }
   val root = Std.Json.rootElement(doc)
+  // Only an object can lack a key: `null`, an array, a string or a number is
+  // returned unchanged so the decoder rejects it as a clean 400. (JsonValueKind
+  // Object = 1.)
+  if Std.Json.valueKind(root) != 1 {
+    return body
+  }
   var extra = ""
   match Std.Json.tryGetProperty(root, "spaceId") {
     case Some(_) -> ()
