@@ -84,8 +84,11 @@ func isoOf(column: in String): String {
 
 // ─── Writing ─────────────────────────────────────────────────────────────────
 /// The insert. A failure event is inserted only while fewer than `@p9` failure
-/// rows exist in the last minute, and a success event only while fewer than `@p10`
-/// non-failure rows do: two separate budgets, checked in the same statement
+/// rows exist in the last minute AND, when it carries a source, fewer than `@p11`
+/// of them came from that same source (so one flooding source cannot use up the
+/// whole failure budget and hide other sources' failures; docs/security-events.md
+/// section 5). A success event is inserted only while fewer than `@p10`
+/// non-failure rows exist: separate budgets, checked in the same statement
 /// (multi-instance safe; under a race a budget can be overshot by the number of
 /// concurrent writers, never unboundedly). `RETURNING` tells the caller whether a
 /// row was written. Exposed so the offline suite pins the shape.
@@ -94,7 +97,9 @@ pub func insertSql(): String {
     "source_xff_unverified, user_agent) " +
     "SELECT NULLIF(@p0, ''), @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8 " +
     "WHERE (@p4::text = 'failure' AND (SELECT count(*) FROM security_events WHERE outcome = 'failure' " +
-    "AND occurred_at > now() - interval '1 minute') < @p9::int) " +
+    "AND occurred_at > now() - interval '1 minute') < @p9::int " +
+    "AND (@p7::text = '' OR (SELECT count(*) FROM security_events WHERE outcome = 'failure' " +
+    "AND source_xff_unverified = @p7::text AND occurred_at > now() - interval '1 minute') < @p11::int)) " +
     "OR (@p4::text <> 'failure' AND (SELECT count(*) FROM security_events WHERE outcome <> 'failure' " +
     "AND occurred_at > now() - interval '1 minute') < @p10::int) " +
     "RETURNING id::text AS id"
@@ -105,6 +110,13 @@ pub func insertSql(): String {
 /// `CloudAgents.Audit.failureEventsPerMinute()` / `successEventsPerMinute()` in production.
 pub func insertEvent(
   e: in CloudAgents.Audit.SecurityEvent, failureCap: in Int, successCap: in Int
+): Result[Bool, CloudAgents.Db.DbError] {
+  return insertEventWithSourceCap(e, failureCap, successCap, CloudAgents.Audit.failureEventsPerSourcePerMinute())
+}
+
+/// `insertEvent` with an explicit per-source failure budget (the live suite drives it small).
+pub func insertEventWithSourceCap(
+  e: in CloudAgents.Audit.SecurityEvent, failureCap: in Int, successCap: in Int, sourceCap: in Int
 ): Result[Bool, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
@@ -121,7 +133,8 @@ pub func insertEvent(
     e.source,
     e.userAgent,
     toString(failureCap),
-    toString(successCap)
+    toString(successCap),
+    toString(sourceCap)
   ]
   val rows = CloudAgents.PgStore.q(u, insertSql(), params)?
   CloudAgents.PgStore.commit(u)?

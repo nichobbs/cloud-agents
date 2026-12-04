@@ -354,6 +354,56 @@ test "failure events are capped per minute, successes are not, and the cap is da
   assertEqual(under, "stored", "a success under any cap is stored")
 }
 
+test "one flooding source cannot use up the failure budget other sources need" {
+  if not live() {
+    return
+  }
+  val before = match CloudAgents.PgStore.SecurityEvents.recentFailureCount() {
+    case Ok(n) -> n
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val tag = "src-" + uid()
+  val flooder = "10." + tag
+  val honest = "11." + tag
+  // Global room for 5 more rows; per-source cap of 2.
+  val globalCap = before + 5
+  var stored = 0
+  var i = 0
+  while i < 6 {
+    val r = CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCap(ev("", tag, ActAuthFailure, "f" + toString(i), OutFailure, flooder), globalCap, 1000000, 2)
+    val ok = match r {
+      case Ok(b) -> b
+      case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
+    }
+    if ok {
+      stored = stored + 1
+    }
+    i = i + 1
+  }
+  assertEqualInt(stored, 2, "the flooding source stops at its own cap, not the global one")
+  val other = CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCap(ev("", tag, ActAuthFailure, "honest", OutFailure, honest), globalCap, 1000000, 2)
+  val otherOk = match other {
+    case Ok(b) -> b
+    case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
+  }
+  assertTrue(otherOk, "another source's failure is still recorded")
+  // An event with no source is charged to the global budget only.
+  var noSource = 0
+  var j = 0
+  while j < 3 {
+    val r = CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCap(ev("", tag, ActAuthFailure, "n" + toString(j), OutFailure, ""), globalCap, 1000000, 2)
+    val ok = match r {
+      case Ok(b) -> b
+      case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
+    }
+    if ok {
+      noSource = noSource + 1
+    }
+    j = j + 1
+  }
+  assertEqualInt(noSource, 2, "sourceless events are limited only by the 5-row global room (3 used so far)")
+}
+
 // ─── Reads: authorisation matrix and isolation ──────────────────────────────
 test "an org owner reads only their own org's events, however the request is shaped" {
   if not live() {

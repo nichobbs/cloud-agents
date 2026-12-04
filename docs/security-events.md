@@ -146,11 +146,18 @@ the trail, and every request of an already-seen (mechanism, actor, source).
   is printed per budget per minute. Under a race a budget can be overshot by the
   number of concurrent writers, never unboundedly. Tested with small budgets in
   `tests/security_events_store_tests.l`.
-- **The failure budget can be exhausted.** An unauthenticated caller can send
-  enough failures to fill it, after which failure rows are **not guaranteed**
-  for the rest of that minute. The stdout line is written for every event
-  regardless and is the complete copy; ship it. No `rate_capped` row is
-  written (that would be another insert an attacker could trigger).
+- **One source cannot exhaust the failure budget.** Inside the 600-row failure
+  budget each source (the unverified `X-Forwarded-For` entry) may write at most
+  **60 failure rows** a minute (`failureEventsPerSourcePerMinute`), checked in the
+  same `INSERT`, so a single flooding source stops at 60 and the other sources'
+  failed authentications are still recorded. An event with no source is charged
+  to the global budget only.
+- **The failure budget can still be exhausted by many sources.** A flood spread
+  over 10 or more distinct sources (or a deployment where the source header is
+  forgeable, section 6) can fill the global budget, after which failure rows are
+  **not guaranteed** for the rest of that minute. The stdout line is written for
+  every event regardless and is the complete copy; ship it. No `rate_capped` row
+  is written (that would be another insert an attacker could trigger).
 
 ## 6. Source address honesty
 

@@ -322,7 +322,7 @@ graph-ingest-token changes, and the kill switch's `freeze`/`unfreeze`, with a
 one-line `AUDIT security_event ...` stdout copy. The service role holds `INSERT`
 and `SELECT` only (the startup self-check enforces it), writes go through
 `CloudAgents.SecurityEvents` (best-effort, own unit, never changes a response;
-failure rows are capped at 600 a minute), and every string is sanitised
+failure rows are capped at 600 a minute, 60 a minute per source), and every string is sanitised
 (`CloudAgents.Audit.sanitize`). The source is the unverified `X-Forwarded-For`.
 Add an action by extending `CloudAgents.Audit.Action`, its name and `allActions`,
 and call a `record*` function after the real action; never record a value, a

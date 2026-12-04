@@ -179,6 +179,8 @@ test "the failure cap admits below the limit and refuses at it" {
   assertFalse(capAdmits(600, 600), "at the cap")
   assertFalse(capAdmits(5000, 600), "over the cap")
   assertEqualInt(failureEventsPerMinute(), 600, "the documented default")
+  assertEqualInt(failureEventsPerSourcePerMinute(), 60, "the documented per-source default")
+  assertTrue(failureEventsPerSourcePerMinute() < failureEventsPerMinute(), "one source is a fraction of the global budget")
 }
 
 test "failures and successes are charged to separate budgets" {

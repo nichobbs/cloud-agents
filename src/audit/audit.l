@@ -378,6 +378,14 @@ pub func failureEventsPerMinute(): Int {
   return 600
 }
 
+/// Failure rows ONE source may write per rolling minute (within the global
+/// `failureEventsPerMinute`), so a single flooding source cannot exhaust the whole
+/// budget and hide other sources' failed authentications. Events with no source
+/// are charged to the global budget only.
+pub func failureEventsPerSourcePerMinute(): Int {
+  return 60
+}
+
 /// Success rows written per rolling minute before further ones are logged to
 /// stdout only: a SEPARATE budget from failures, so neither flood can starve the
 /// other. Successful authentication is also de-duplicated (below), so this is a
