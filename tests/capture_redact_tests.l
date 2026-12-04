@@ -102,7 +102,7 @@ test "a clean line is returned byte for byte, escapes and all" {
   val line = "{\"type\":\"assistant\",\"text\":\"caf\\u00e9 <b>\\/path\\\\ \\\"q\\\" \\t tab\"}"
   val r = redactLine(line)
   assertEqual(r.line, line, "unchanged")
-  assertEqual(r.kinds.length.toInt(), 0, "no kinds")
+  assertEqualInt(r.kinds.length.toInt(), 0, "no kinds")
 }
 
 test "signature and id strings are exempt from the entropy rule only" {
@@ -133,7 +133,7 @@ test "an oversize line fails closed with a placeholder and the chain continues" 
   assertTrue(r.failed, "failed")
   assertEqual(r.line, failedPlaceholder(), "placeholder")
   val b = parseStreamJson(big + "\n" + toolResult("ok"), 0.toLong(), "")
-  assertEqual(b.events.length.toInt(), 2, "both lines are events")
+  assertEqualInt(b.events.length.toInt(), 2, "both lines are events")
   assertTrue(verifyChain(b.events, ""), "chain verifies")
   assertEqual(b.detections[0].kind, "redaction-failed", "reported")
 }
@@ -141,12 +141,12 @@ test "an oversize line fails closed with a placeholder and the chain continues" 
 test "the chain is over the redacted payload, persists in order, and verifies" {
   val ndjson = toolResult("A=" + ghp) + "\n" + toolResult("clean") + "\n" + toolResult("GITHUB_TOKEN=abcd1234efgh") + "\n"
   val b = parseStreamJson(ndjson, 0.toLong(), "")
-  assertEqual(b.events.length.toInt(), 3, "three events")
+  assertEqualInt(b.events.length.toInt(), 3, "three events")
   assertTrue(verifyChain(b.events, ""), "verifies")
   assertTrue(not b.events[0].payload.contains(ghp), "payload is redacted")
-  assertEqual(b.detections.length.toInt(), 2, "events 0 and 2 have hits")
-  assertEqual(b.detections[0].seq.toInt(), 0, "first seq")
-  assertEqual(b.detections[1].seq.toInt(), 2, "second seq")
+  assertEqualInt(b.detections.length.toInt(), 2, "events 0 and 2 have hits")
+  assertEqualInt(b.detections[0].seq.toInt(), 0, "first seq")
+  assertEqualInt(b.detections[1].seq.toInt(), 2, "second seq")
   // chunked == whole, with detections
   val first = parseStreamJson(toolResult("A=" + ghp) + "\n", 0.toLong(), "")
   val rest = parseStreamJson(toolResult("clean") + "\n" + toolResult("GITHUB_TOKEN=abcd1234efgh") + "\n", first.nextSeq, first.lastHash)
@@ -158,8 +158,9 @@ test "display text carries the marker, not the secret, and the terminal result i
   val d = renderLogDelta(ndjson, 0, 0.toLong(), "", true)
   assertTrue(not d.displayText.contains(ghp), "no token in the visible text")
   assertTrue(d.displayText.contains("[redacted:github-token]"), "marker in the visible text")
-  assertTrue(d.displayText.contains("done MY_TOKEN=[redacted:secret]"), "result line survives with the marker")
-  assertEqual(d.detections.length.toInt(), 2, "both reported")
+  assertEqual(d.events[1].eventType, "result", "the terminal result line is still typed")
+  assertTrue(d.events[1].payload.contains("done MY_TOKEN=[redacted:secret]"), "result line survives with the marker")
+  assertEqualInt(d.detections.length.toInt(), 2, "both reported")
 }
 
 test "the three checked-in fixtures are byte-identical with zero detections" {
@@ -174,9 +175,9 @@ test "the three checked-in fixtures are byte-identical with zero detections" {
     assertTrue(text.length.toInt() > 0, "fixture loads: " + paths[i])
     val red = parseStreamJson(text, 0.toLong(), "")
     val raw = parseStreamJsonVerbatim(text, 0.toLong(), "")
-    assertEqual(red.detections.length.toInt(), 0, "no detections: " + paths[i])
+    assertEqualInt(red.detections.length.toInt(), 0, "no detections: " + paths[i])
     assertEqual(red.lastHash, raw.lastHash, "same chain: " + paths[i])
-    assertEqual(red.events.length.toInt(), raw.events.length.toInt(), "same events: " + paths[i])
+    assertEqualInt(red.events.length.toInt(), raw.events.length.toInt(), "same events: " + paths[i])
     i = i + 1
   }
 }
