@@ -102,14 +102,14 @@ pub func hostOfUrl(url: in String): String {
     rest = rest.substring(schemeAt + 3, rest.length - schemeAt - 3)
   }
   // The authority ends at the first `/`, `?` or `#` (so `http://host?x=1` is `host`).
-  var end = rest.length
+  var authEnd = rest.length
   for delim in ["/", "?", "#"] {
     val found = rest.indexOf(delim)
-    if found >= 0 and found < end {
-      end = found
+    if found >= 0 and found < authEnd {
+      authEnd = found
     }
   }
-  rest = rest.substring(0, end)
+  rest = rest.substring(0, authEnd)
   val at = rest.indexOf("@")
   if at >= 0 {
     rest = rest.substring(at + 1, rest.length - at - 1)
