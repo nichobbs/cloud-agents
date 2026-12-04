@@ -388,3 +388,21 @@ pub func detections(v: in CloudAgents.Audit.Visibility, raw: in CloudAgents.Audi
   }
   return Ok(value = Detections(firstSeenSources = first, failedAuthBursts = bursts, operatorNewSources = operatorNew))
 }
+
+// ─── Retention ───────────────────────────────────────────────────────────────
+/// Delete up to `limit` (at most 10000) of the OLDEST events older than
+/// `retentionDays` (never younger than 30 days, whatever is passed) through the
+/// owner's `prune_security_events` function, the only way the service role can
+/// remove a row. Returns the rows deleted.
+pub func pruneOlderThan(retentionDays: in Int, limit: in Int): Result[Int, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT public.prune_security_events(@p0::integer, @p1::integer)::text AS n", [toString(retentionDays), toString(limit)])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length.toInt() == 0 {
+    return Ok(value = 0)
+  }
+  return Ok(value = parseCount(col(rows[0], "n")))
+}

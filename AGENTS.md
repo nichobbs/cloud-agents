@@ -327,7 +327,11 @@ failure rows are capped at 600 a minute, 60 a minute per source), and every stri
 Add an action by extending `CloudAgents.Audit.Action`, its name and `allActions`,
 and call a `record*` function after the real action; never record a value, a
 bearer or a body. Read it at `GET /api/security-events` (operator: all; org
-owner or admin: their org) and `/api/security-events/detections`.
+owner or admin: their org) and `/api/security-events/detections`. Retention: the
+operator-polled `POST /api/maintenance/prune-security-events` calls the owner-owned
+`SECURITY DEFINER` function `prune_security_events` (migration `0015`; never younger than
+30 days, 10000 rows a call) with `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` (default 400,
+`0` or invalid = keep everything); the service role itself still cannot delete.
 
 **Feature spaces** (`docs/spaces.md`): a shared workspace for several sessions around one
 plan, contract and decision queue (`/api/spaces`, `CloudAgents.PgStore.Spaces`,

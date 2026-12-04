@@ -2630,6 +2630,15 @@ impl Web.Handler for RouteDrainGraphIngestOutbox {
   }
 }
 
+record RoutePruneSecurityEvents {
+}
+
+impl Web.Handler for RoutePruneSecurityEvents {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.SecurityEvents.pruneHandler())
+  }
+}
+
 record RouteScheduleJobCallback {
 }
 
@@ -3407,6 +3416,7 @@ pub func main(): Unit {
   // GitHub organisation memberships older than an hour are re-checked
   // (docs/phase11-postgres-tenancy.md §6.2); operator-polled like the rest.
   router = Web.addPost(router, "/api/maintenance/membership-sync", RouteMembershipSync())
+  router = Web.addPost(router, "/api/maintenance/prune-security-events", RoutePruneSecurityEvents())
 
   // Session highlights: the summarizer-extracted notable items feed
   // (CloudAgents.Highlights) — list + user-triggered refresh.

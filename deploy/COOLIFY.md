@@ -132,6 +132,7 @@ below), reaching the API directly at `http://api:8080`:
 | `/api/maintenance/observe` | `MAINTENANCE_OBSERVE_SECONDS` (60) | `MAINTENANCE_OBSERVE_TIMEOUT_SECONDS` (10800) | runs queued ledger observer passes |
 | `/api/maintenance/ledger-sync` | `MAINTENANCE_LEDGER_SYNC_SECONDS` (300) | `MAINTENANCE_LEDGER_SYNC_TIMEOUT_SECONDS` (3600) | reconciles ledger items with GitHub |
 | `/api/maintenance/membership-sync` | `MAINTENANCE_MEMBERSHIP_SYNC_SECONDS` (300) | `MAINTENANCE_MEMBERSHIP_SYNC_TIMEOUT_SECONDS` (1800) | re-checks GitHub organisation memberships over an hour old, so a member removed on GitHub loses access within the hour |
+| `/api/maintenance/prune-security-events` | `MAINTENANCE_PRUNE_SECURITY_EVENTS_SECONDS` (3600) | `MAINTENANCE_PRUNE_SECURITY_EVENTS_TIMEOUT_SECONDS` (1800) | deletes security audit events older than `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` (default 400, minimum 30; `0` or an invalid value keeps everything), at most 100000 rows a call |
 
 Set an interval to `0` to disable that endpoint. Each endpoint has its own
 loop, so a long call (`trigger-jobs` runs due jobs inline) never delays the

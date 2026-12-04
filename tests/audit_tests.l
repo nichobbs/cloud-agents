@@ -254,3 +254,19 @@ test "detection parameters have documented defaults and hard ranges" {
   assertEqualInt(wild.burstMinutes, 1440, "minutes cap")
   assertEqualInt(wild.horizonHours, 1, "horizon floor")
 }
+
+// ─── Retention window ────────────────────────────────────────────────────────
+test "the retention window defaults, can be switched off, and an invalid value deletes nothing" {
+  assertEqualInt(retentionDaysFrom(""), 400, "unset is the documented default")
+  assertEqualInt(retentionDaysFrom("  "), 400, "blank is unset")
+  assertEqualInt(retentionDaysFrom("90"), 90, "a number of days")
+  assertEqualInt(retentionDaysFrom(" 365 "), 365, "surrounding space is ignored")
+  assertEqualInt(retentionDaysFrom("30"), 30, "the floor itself is allowed")
+  assertEqualInt(retentionDaysFrom("0"), 0, "0 is the explicit opt-out")
+  assertEqualInt(retentionDaysFrom("29"), 0, "below the floor is invalid, not clamped up")
+  assertEqualInt(retentionDaysFrom("-90"), 0, "a sign is invalid")
+  assertEqualInt(retentionDaysFrom("90d"), 0, "text is invalid")
+  assertEqualInt(retentionDaysFrom("1.5"), 0, "a decimal is invalid")
+  assertEqualInt(retentionDaysFrom("999999999999"), 0, "an absurd number is invalid")
+  assertEqualInt(minRetentionDays(), 30, "the floor matches the database function")
+}

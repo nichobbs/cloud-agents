@@ -544,3 +544,45 @@ pub func clampDetectionParams(p: in DetectionParams): DetectionParams {
     horizonHours = clampInt(p.horizonHours, 1, 720)
   )
 }
+
+// ─── Retention ───────────────────────────────────────────────────────────────
+/// Rows younger than this are never pruned: the database function enforces the
+/// same floor (migration 0015), so a smaller configured window cannot go below it.
+pub func minRetentionDays(): Int {
+  return 30
+}
+
+/// The window used when `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` is unset.
+pub func defaultRetentionDays(): Int {
+  return 400
+}
+
+/// The retention window in days for the configured text, `0` meaning "do not
+/// delete anything". Unset or blank is the documented default (400 days); `0` is the
+/// explicit opt-out; anything else that is not a whole number of at least
+/// `minRetentionDays()` (text, a sign, a decimal, a number too large to be
+/// sensible) is INVALID and deletes nothing, so a typo can never shorten the
+/// window or purge the trail.
+pub func retentionDaysFrom(raw: in String): Int {
+  val t = raw.trim()
+  if t.length.toInt() == 0 {
+    return defaultRetentionDays()
+  }
+  if t.length.toInt() > 5 {
+    return 0
+  }
+  var n = 0
+  var i = 0
+  while i < t.length.toInt() {
+    val c = t.codeUnitAt(i)
+    if c < 48 or c > 57 {
+      return 0
+    }
+    n = n * 10 + (c - 48)
+    i = i + 1
+  }
+  if n < minRetentionDays() {
+    return 0
+  }
+  return n
+}

@@ -13,6 +13,7 @@
 package CloudAgents.SecurityEvents
 
 import Std.Core
+import Std.Environment
 import Std.Parse
 import Web
 import CloudAgents.Audit
@@ -586,4 +587,42 @@ pub func detectionsHandler(q: in DetectionsQuery): Result[String, Web.ApiError] 
       commaJoin(operatorNew) +
       "]}"
   )
+}
+
+// ─── Retention ───────────────────────────────────────────────────────────────
+/// Rows deleted per database call (the function caps a call at 10000) and the most
+/// calls one request makes, so one poll removes at most 100000 rows.
+val pruneBatch = 10000
+val pruneMaxBatches = 10
+
+/// `POST /api/maintenance/prune-security-events` (operator only): delete audit
+/// events older than the retention window (`CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS`,
+/// default 400, `0` or an invalid value deletes nothing; docs/security-events.md
+/// section 10). Returns `{"retention_days":N,"pruned":P}`.
+pub func pruneHandler(): Result[String, Web.ApiError] {
+  if CloudAgents.Auth.currentUserId() != CloudAgents.Auth.operatorUserId() {
+    return Err(Web.unauthorized("the security-event retention job may only be triggered by the operator identity"))
+  }
+  val raw = Std.Environment.getVarOrDefault("CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS", "")
+  val days = CloudAgents.Audit.retentionDaysFrom(raw)
+  if days == 0 {
+    println("NOTE: security-event retention is off (CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS is 0 or invalid); nothing deleted")
+    return Ok(value = "{\"retention_days\":0,\"pruned\":0}")
+  }
+  var total = 0
+  var batches = 0
+  var more = true
+  while more and batches < pruneMaxBatches {
+    val n = match CloudAgents.PgStore.SecurityEvents.pruneOlderThan(days, pruneBatch) {
+      case Ok(n) -> n
+      case Err(e) -> return Err(Web.internalError("security-event retention failed: " + CloudAgents.Db.dbErrorMessage(e)))
+    }
+    total = total + n
+    batches = batches + 1
+    more = n >= pruneBatch
+  }
+  if total > 0 {
+    println("AUDIT security_events_pruned older_than_days=\"" + toString(days) + "\" rows=\"" + toString(total) + "\"")
+  }
+  return Ok(value = "{\"retention_days\":" + toString(days) + ",\"pruned\":" + toString(total) + "}")
 }
