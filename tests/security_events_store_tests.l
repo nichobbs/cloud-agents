@@ -909,7 +909,9 @@ test "the prune function is hardened and the service role still cannot delete di
   defer {
     conn.close()
   }
-  val rows = match conn.query(LyricDb.sql("SELECT (p.prosecdef AND pg_get_userbyid(p.proowner) = 'cloudagents_owner' " + "AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp'] " + "AND NOT EXISTS (SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee = 0) " + "AND has_function_privilege('cloudagents_app', p.oid, 'EXECUTE') " + "AND NOT has_table_privilege('cloudagents_app', 'public.security_events', 'DELETE'))::text AS v " + "FROM pg_proc p WHERE p.proname = 'prune_security_events'"), []) {
+  val noParams: slice[String] = []
+  // Catalog query: the `@>` array operator is not a placeholder, which Db.sql rejects, so raw text (fixed, no parameters).
+  val rows = match conn.query(LyricDb.unsafeRawSql("SELECT (p.prosecdef AND pg_get_userbyid(p.proowner) = 'cloudagents_owner' " + "AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp'] " + "AND NOT EXISTS (SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee = 0) " + "AND has_function_privilege('cloudagents_app', p.oid, 'EXECUTE') " + "AND NOT has_table_privilege('cloudagents_app', 'public.security_events', 'DELETE'))::text AS v " + "FROM pg_proc p WHERE p.proname = 'prune_security_events'"), noParams) {
     case Ok(r) -> r
     case Err(e) -> panic("hardening query failed: " + e.message)
   }
