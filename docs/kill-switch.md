@@ -224,7 +224,7 @@ refusing a credential.
   `skipped` and the response says so.
 - At most 5000 sessions are handled per call. The store is asked for one more than
   that: if it returns it, the response has `"truncated": true`. Sessions the freeze
-  has already marked (cancel marker set) sort **last**, so calling again reaches the
+  has already marked (cancel marker set, which a WARM session holding a container gets too, cleared by its next run) sort **last**, so calling again reaches the
   ones not yet handled instead of re-listing the same first 5000. Both `truncated`
   and `skipped` above zero mean: **call freeze again**.
 

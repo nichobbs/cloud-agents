@@ -409,9 +409,13 @@ pub func invalidateCallbackToken(
 /// Ask whatever run is in progress on one of the caller's sessions to stop: sets
 /// the cancel marker the run's start path checks. False when no run is in progress.
 /// For a sweep that means to stop every run (a freeze); a cancel aimed at ONE run
-/// uses `requestCancelRun`.
+/// uses `requestCancelRun`. A WARM session that holds a container is marked too:
+/// the freeze sweep lists those next to the RUNNING ones and orders by this marker
+/// ("handled" sorts last), so without it a repeated sweep would keep re-handling the
+/// same WARM sessions and never reach the RUNNING ones behind them. Harmless there:
+/// `tryBeginRun` clears the marker when the session next runs.
 pub func requestCancel(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
-  val n = updateOwnedWhen(sc, "cancel_requested = true", " AND status = 'RUNNING'", [sessionId, sc.userId])?
+  val n = updateOwnedWhen(sc, "cancel_requested = true", " AND (status = 'RUNNING' OR (status = 'WARM' AND container_id <> ''))", [sessionId, sc.userId])?
   return Ok(value = n > 0)
 }
 
