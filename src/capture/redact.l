@@ -108,7 +108,7 @@ func isSpaceCode(c: in Int): Bool {
 }
 
 // ─── Partial decode / encode of one string's content ─────────────────────────
-/// `\"` `\n` `\t` `\r` `\/` decoded; every other escape (`\\`, `\uXXXX`, `\b`, `\f`) kept as written.
+/// `\"` `\n` `\t` `\r` `\/` and `\u00XX` for printable ASCII decoded; every other escape (`\\`, other `\uXXXX`, `\b`, `\f`) kept as written.
 func decodeLight(content: in String): String {
   if not content.contains("\\") {
     return content
@@ -124,7 +124,14 @@ func decodeLight(content: in String): String {
       } else {
         val e = content.codeUnitAt(i + 1)
         var rep = ""
-        if e == 34 {
+        var width = 2
+        if e == 117 {
+          val ch = printableEscape(content, i)
+          if ch != "" {
+            rep = ch
+            width = 6
+          }
+        } else if e == 34 {
           rep = "\""
         } else if e == 110 {
           rep = "\n"
@@ -137,15 +144,48 @@ func decodeLight(content: in String): String {
         }
         if rep != "" {
           acc = acc + content.substring(copyFrom, i - copyFrom) + rep
-          copyFrom = i + 2
+          copyFrom = i + width
         }
-        i = i + 2
+        i = i + width
       }
     } else {
       i = i + 1
     }
   }
   return acc + content.substring(copyFrom, n - copyFrom)
+}
+
+val asciiPrintable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+
+func hexValue(c: in Int): Int {
+  if c >= 48 and c <= 57 {
+    return c - 48
+  }
+  if c >= 97 and c <= 102 {
+    return c - 87
+  }
+  if c >= 65 and c <= 70 {
+    return c - 55
+  }
+  return -1
+}
+
+/// The character of a `\u00XX` escape at `i` when it is printable ASCII other than `"` and `\`, else "".
+/// A token written with such escapes would otherwise hide from every rule (docs/capture-redaction.md §7).
+func printableEscape(content: in String, i: in Int): String {
+  if i + 6 > content.length.toInt() or content.codeUnitAt(i + 2) != 48 or content.codeUnitAt(i + 3) != 48 {
+    return ""
+  }
+  val hi = hexValue(content.codeUnitAt(i + 4))
+  val lo = hexValue(content.codeUnitAt(i + 5))
+  if hi < 0 or lo < 0 {
+    return ""
+  }
+  val code = hi * 16 + lo
+  if code < 32 or code > 126 or code == 34 or code == 92 {
+    return ""
+  }
+  return asciiPrintable.substring(code - 32, 1)
 }
 
 /// The inverse of `decodeLight` on its own output: `"`, newline, tab and carriage
@@ -205,6 +245,8 @@ func redactJson(line: in String): JsonPass {
   var lastKey = ""
   var keyIsSecret = false
   var secretNamePending = false
+  // Depth inside an object or array that is the value of a secret-named key: every string in it is redacted whole.
+  var secretDepth = 0
   var i = 0
   while i < n {
     val c = line.codeUnitAt(i)
@@ -238,7 +280,7 @@ func redactJson(line: in String): JsonPass {
         lastKey = decoded
         keyIsSecret = isSecretKeyName(decoded)
       } else {
-        val wholeValue = keyIsSecret or (secretNamePending and lastKey == "value")
+        val wholeValue = keyIsSecret or secretDepth > 0 or (secretNamePending and lastKey == "value")
         if wholeValue and decoded.length.toInt() >= 4 and not isPlaceholder(decoded) {
           replaced = "[redacted:secret]"
           kinds = kinds.append("secret")
@@ -261,6 +303,15 @@ func redactJson(line: in String): JsonPass {
       }
       i = j + 1
     } else {
+      if c == 123 or c == 91 {
+        if secretDepth > 0 {
+          secretDepth = secretDepth + 1
+        } else if keyIsSecret {
+          secretDepth = 1
+        }
+      } else if (c == 125 or c == 93) and secretDepth > 0 {
+        secretDepth = secretDepth - 1
+      }
       if c == 123 or c == 125 {
         secretNamePending = false
         lastKey = ""
