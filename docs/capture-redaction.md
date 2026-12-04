@@ -213,6 +213,8 @@ fails before the change.
 - A secret split across two events (streamed text deltas) is not seen by a per-event detector.
   The runner does not request partial messages today.
 - Pure-hex secrets and lower-case-only tokens outside a secret-named key remain accepted gaps.
+- A `value` string that appears before its `name` in an object is not paired with the secret-looking name; only name-then-value order is covered.
+- `\u00XX` escapes are decoded for letters, digits, space and `_-.=:` so a token written with them is still seen; other `\uXXXX` escapes stay as written and are not matched.
 - Not a boundary against a hostile agent (see the top).
 
 ## 8. Existing data
