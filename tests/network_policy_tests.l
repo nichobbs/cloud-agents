@@ -415,6 +415,29 @@ test "hostOfUrl and noProxyList build the direct-connection list" {
   assertEqual(noProxyList("", "", " a , ,b"), "localhost,127.0.0.1,a,b", "extras trimmed, blanks dropped")
 }
 
+test "hostOfUrl edge cases: userinfo with an IPv6 host, missing scheme, empty, trailing dot, query and fragment" {
+  assertEqual(hostOfUrl("https://user:pw@[2001:db8::1]:8443/p"), "2001:db8::1", "userinfo then a bracketed IPv6 host and port")
+  assertEqual(hostOfUrl("http://u@[::1]"), "::1", "userinfo and a bare bracketed IPv6 host")
+  assertEqual(hostOfUrl("http://[::1"), "", "an unclosed bracket has no host")
+  assertEqual(hostOfUrl("http://[]:80/"), "", "an empty bracket has no host")
+  assertEqual(hostOfUrl("api:8080/x"), "api", "no scheme, with port and path")
+  assertEqual(hostOfUrl("api/x"), "api", "no scheme, with path")
+  assertEqual(hostOfUrl("//api:8080/x"), "", "a scheme-relative URL has no host here (it is not a callback URL form)")
+  assertEqual(hostOfUrl("http://"), "", "a scheme and nothing else")
+  assertEqual(hostOfUrl("http:///path"), "", "an empty authority")
+  assertEqual(hostOfUrl("   "), "   ", "blank text is returned as given, and noProxyList's callers pass operator-set URLs")
+  assertEqual(hostOfUrl("http://api.:8080/x"), "api.", "a trailing dot is kept as written")
+  assertEqual(hostOfUrl("http://host.example.:80"), "host.example.", "a trailing-dot FQDN with a port")
+  assertEqual(hostOfUrl("http://api?next=a/b"), "api", "a query with no path")
+  assertEqual(hostOfUrl("http://api#frag/x"), "api", "a fragment with no path")
+  assertEqual(hostOfUrl("http://api:8080?x=1"), "api", "port then query")
+  assertEqual(hostOfUrl("http://host/p@q"), "host", "an @ in the path is not userinfo")
+  assertEqual(hostOfUrl("http://a@b@host/"), "b@host", "only the first @ ends the userinfo")
+  assertEqual(hostOfUrl("::1"), "", "a bare IPv6 text with no brackets has no usable host")
+  assertEqual(noProxyList("http://[::1]:8080", "", ""), "::1,localhost,127.0.0.1", "a bracketed IPv6 callback host is added bare")
+  assertEqual(noProxyList("http://api.:8080", "http://egress-proxy:3128", "x"), "api.,egress-proxy,localhost,127.0.0.1,x", "a trailing-dot host passes through")
+}
+
 test "callbackUnreachableWarning fires only for a restricted session with callbacks on and no callback URL" {
   Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
   assertTrue(callbackUnreachableWarning("restricted", true, "").length > 0, "restricted + callbacks + no URL warns")
