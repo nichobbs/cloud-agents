@@ -59,7 +59,7 @@ pub record Detection {
 
 /// One `Detection` per distinct kind in `kinds`, in first-seen order.
 pub func detectionsFor(seq: in Long, kinds: in slice[String]): slice[Detection] {
-  val out: List[Detection] = newList()
+  val found: List[Detection] = newList()
   var seen: slice[String] = []
   var i = 0
   while i < kinds.length.toInt() {
@@ -81,11 +81,11 @@ pub func detectionsFor(seq: in Long, kinds: in slice[String]): slice[Detection] 
         }
         j = j + 1
       }
-      out.add(Detection(seq = seq, kind = kinds[i], count = count))
+      found.add(Detection(seq = seq, kind = kinds[i], count = count))
     }
     i = i + 1
   }
-  return out.toArray()
+  return found.toArray()
 }
 
 /// The `eventType` given to a line that is not valid JSON, or is JSON with no
