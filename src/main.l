@@ -134,14 +134,16 @@ pub func retryAfterValue(status: in Int, stamped: in String): String {
   return "60"
 }
 
-/// The refusal for a failed authentication from `mechanism`. Only credential GUESSING
-/// (`guess`: a bad, unknown or revoked credential, see `SourceThrottle.isGuessFailure`)
-/// is counted against the request's source and answered 429 once that source has used
-/// its failed-attempt budget; a missing bearer, a policy refusal of a valid identity
-/// or an unconfigured deployment is only recorded and answered 401. Otherwise 401
-/// with `unauthorizedMessage`; the 429 (and recorded once per
-/// minute as `auth_throttled`). The failure event itself is recorded only on the 401 path,
-/// so a hammering source writes one row a minute, not one per request.
+/// The refusal for a failed authentication from `mechanism`.
+///
+/// Credential GUESSING (`guess`: a bad, unknown or revoked credential, see
+/// `SourceThrottle.isGuessFailure`) is charged to the request's source and answered
+/// 429 once that source is over its failed-attempt budget; that refusal is recorded as
+/// `auth_throttled`, at most once per source per minute, and writes no failure event.
+/// Everything else (a guess still within budget, a missing bearer, a policy refusal of
+/// a valid identity, an unconfigured deployment) is recorded as a failure event and
+/// answered 401 with `unauthorizedMessage`. So a hammering source writes one row a
+/// minute, not one per request.
 func failedAuthRefusal(
   mechanism: in CloudAgents.Audit.Mechanism,
   reason: in CloudAgents.Audit.Reason,
