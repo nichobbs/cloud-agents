@@ -345,6 +345,21 @@ test "Maintenance route predicate" {
   assertFalse(isMaintenanceRoute("/api/health"), "health")
 }
 
+// #1351: the public Caddy listener answers 404 for /api/maintenance* with a
+// CASE-INSENSITIVE, slash-normalising matcher (scripts/check-caddy-guard.sh proves
+// it live). The app-side predicate is an exact, case-sensitive prefix match on the
+// path the router sees: pin that, so a change to either side is a deliberate one.
+// A differently-cased path is not a maintenance route here, so it never gets the
+// maintenance token's scoped treatment (and no route is registered under it).
+test "Maintenance route predicate is an exact case-sensitive prefix" {
+  assertFalse(isMaintenanceRoute("/API/MAINTENANCE/x"), "upper case")
+  assertFalse(isMaintenanceRoute("/Api/Maintenance/x"), "mixed case")
+  assertFalse(isMaintenanceRoute("//api/maintenance/x"), "leading double slash")
+  assertFalse(isMaintenanceRoute("/api//maintenance/x"), "inner double slash")
+  assertFalse(isMaintenanceRoute("/x/api/maintenance"), "not a prefix")
+  assertTrue(isMaintenanceRoute("/api/maintenancex"), "look-alike gets the strict check")
+}
+
 test "Maintenance token usability is fail closed" {
   val good = "m-0123456789abcdef0123456789abcdef"
   assertTrue(maintenanceTokenUsable(good, "operator-token"), "long distinct token is usable")
