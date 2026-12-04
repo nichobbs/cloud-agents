@@ -267,6 +267,22 @@ everything its home volume holds**: a login file an earlier run wrote there pers
   run's own end path then revokes it too; but a token whose run ended in another process, or
   across an API restart, is **not** revoked: it simply expires within the hour. An unusable
   mint response (a token that is not restricted, or with a bad expiry) is revoked immediately.
+- **A run token lives about an hour and is not renewed (#1368).** The installation token is
+  minted once, in `createRunnerContainer`, and injected as `GITHUB_TOKEN`; the git credential
+  helper reads that same variable. A run that lasts longer than the token's `expires_at`
+  (recorded as `app_token_expires_at` in the grant row) starts getting `401`/"Bad credentials"
+  from `git push`, `git fetch` and the GitHub API. Operator-visible symptom: a long run whose
+  GitHub calls all fail at once, about an hour after its container started, while model calls
+  still work. The credential helper now prints `cloud-agents: GitHub rejected the token of this run ...`
+  to stderr when git reports the credential rejected (git's `erase` action), so the run log says
+  why. The remedy is to send a new message: each message is a new run with a freshly minted token.
+  There is deliberately no renewal path: one would be a new credential path (a callback endpoint
+  that mints a token inside a running container), which must go through
+  `RunnerCredentials.selectCredentials`, be recorded in `run_credential_grants`, pass the freeze
+  `gate` and be re-scoped to the session's repositories; it is a design decision, not a fix.
+  Overlapping runs of one session each keep their own token: the in-memory table that lets a
+  run's end revoke its token is keyed per run, and logs a warning (no token) if its 2000-entry
+  cap is hit, in which case that token is not revoked early and simply expires.
 - **The model login persists on the home volume.** `~/.claude/.credentials.json` (a refresh
   token, from `CLAUDE_CREDENTIALS_JSON`) and the delegation caches live on the per-user,
   per-harness home volume and **outlive the run that was granted them**. A later `default` or

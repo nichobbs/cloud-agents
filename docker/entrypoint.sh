@@ -467,7 +467,7 @@ if [ -n "${GITHUB_TOKEN:-}" ]; then
     # token to ANY https host git contacts that answers 401. The unset also clears an unscoped
     # helper an older run left in the persisted home volume's ~/.gitconfig.
     git config --global --unset-all credential.helper || true
-    git config --global credential.https://github.com.helper '!f() { cat >/dev/null; if [ "$1" = "get" ]; then echo "username=x-access-token"; echo "password=${GITHUB_TOKEN}"; fi; }; f'
+    git config --global credential.https://github.com.helper '!f() { cat >/dev/null; if [ "$1" = "get" ]; then echo "username=x-access-token"; echo "password=${GITHUB_TOKEN}"; elif [ "$1" = "erase" ]; then echo "cloud-agents: GitHub rejected the token of this run. A GitHub App run token lasts about an hour and is not renewed, so a long run fails with 401 here; start a new message to get a fresh one (docs/runner-credentials.md)." >&2; fi; }; f'
     git config --global push.autoSetupRemote true
 fi
 
