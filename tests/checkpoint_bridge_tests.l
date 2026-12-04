@@ -529,3 +529,10 @@ test "objectsToIngestJson still succeeds for a normal-sized body under the cap" 
     case Err(e) -> assertTrue(false, "small body must not hit the cap: " + bridgeErrorMessage(e))
   }
 }
+
+test "runnerContext redacts a secret in the prompt before it becomes a step" {
+  val ctx = runnerContext("agent:claude", "claude", "/workspace", "2026-01-01T00:00:00Z", "deploy with ghp_abcdefghijklmnopqrstuvwxyz0123 please", "m", "auto", None)
+  assertEqual(ctx.promptText, "deploy with [redacted:github-token] please", "prompt is redacted")
+  val clean = runnerContext("agent:claude", "claude", "/workspace", "2026-01-01T00:00:00Z", "fix the bug in src/main.l", "m", "auto", None)
+  assertEqual(clean.promptText, "fix the bug in src/main.l", "a clean prompt is unchanged")
+}

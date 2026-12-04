@@ -53,6 +53,7 @@ test "extra rules: sk_live_, Authorization token, curl -u, --password" {
   assertEqual(redactText("mysql --password hunter22x db"), "mysql --password [redacted:secret] db", "--password value")
   assertEqual(redactText("mysql --password=hunter22x db"), "mysql --password=[redacted:secret] db", "--password=value")
   assertEqual(redactText("curl -u alice https://x"), "curl -u alice https://x", "no password part")
+  assertEqual(redactText("docker run -u 1000:1000 img"), "docker run -u 1000:1000 img", "uid:gid is not a credential")
 }
 
 test "a PEM block cut off before its END line is redacted to the end" {
@@ -71,4 +72,14 @@ test "redaction is idempotent and linear on a large input" {
   val once = redactText(big)
   assertEqual(redactText(once), once, "idempotent")
   assertEqualInt(redactTextHits(big).kinds.length.toInt(), 6000, "two hits per line")
+}
+
+test "redactTextHitsNoEntropy skips only the entropy rule" {
+  val run = "x Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae end"
+  val r = redactTextHitsNoEntropy(run)
+  assertEqual(r.text, run, "a long mixed run is kept")
+  assertEqualInt(r.kinds.length.toInt(), 0, "no hits")
+  val tok = redactTextHitsNoEntropy("a ghp_abcdefghijklmnopqrstuvwxyz0123 b")
+  assertEqual(tok.text, "a [redacted:github-token] b", "other rules apply")
+  assertEqualInt(tok.kinds.length.toInt(), 1, "one hit")
 }
