@@ -183,33 +183,31 @@ test "the three checked-in fixtures are byte-identical with zero detections" {
 }
 
 // ── Only src/capture/ may call the verbatim parse (docs/capture-redaction.md §2.2, §9.9) ──
+@externStatic
+@externTarget("System.IO.Directory.GetFiles")
+func dirFiles(path: in String, pattern: in String): slice[String] = []
+
+@externStatic
+@externTarget("System.IO.Directory.GetDirectories")
+func dirDirs(path: in String): slice[String] = []
+
 func filesUnder(dir: in String, depth: in Int): slice[String] {
-  var found: slice[String] = []
+  var found = dirFiles(dir, "*.l")
   if depth > 6 {
     return found
   }
-  match Std.File.listDir(dir) {
-    case Err(_) -> return found
-    case Ok(entries) -> {
-      var i = 0
-      while i < entries.length.toInt() {
-        val name = entries[i]
-        val path = if name.startsWith(dir) { name } else { dir + "/" + name }
-        if path.endsWith(".l") {
-          found = found.append(path)
-        } else {
-          val inner = filesUnder(path, depth + 1)
-          var k = 0
-          while k < inner.length.toInt() {
-            found = found.append(inner[k])
-            k = k + 1
-          }
-        }
-        i = i + 1
-      }
-      return found
+  val subs = dirDirs(dir)
+  var i = 0
+  while i < subs.length.toInt() {
+    val inner = filesUnder(subs[i], depth + 1)
+    var k = 0
+    while k < inner.length.toInt() {
+      found = found.append(inner[k])
+      k = k + 1
     }
+    i = i + 1
   }
+  return found
 }
 
 test "nothing outside src/capture calls the verbatim parse" {
@@ -220,13 +218,9 @@ test "nothing outside src/capture calls the verbatim parse" {
   while i < files.length.toInt() {
     val path = files[i]
     if not path.contains("src/capture/") {
-      match Std.File.read(path) {
-        case Ok(text) -> {
-          if text.contains("parseStreamJsonVerbatim") {
-            offenders = offenders + " " + path
-          }
-        }
-        case Err(_) -> ()
+      val text = readFixture(path)
+      if text.contains("parseStreamJsonVerbatim") {
+        offenders = offenders + " " + path
       }
     }
     i = i + 1
