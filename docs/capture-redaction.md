@@ -1,199 +1,253 @@
 # Spec: Secret redaction on the capture path (redact, then chain)
 
-Status: **Proposed.** Tracks testamur#368. Platform-side contract: testamur ADR-0040.
+Status: **Proposed (revision 2, after an adversarial review).** Tracks testamur#368.
+Platform-side contract: testamur ADR-0040.
+
+**What this is and is not.** Best-effort scrubbing of credentials that appear in an agent's
+output by accident (a `cat .env`, a pasted token, an env dump). It is **not** a boundary
+against a hostile agent: spacing, splitting, encoding or paraphrasing defeat any detector.
+It limits the blast radius of the ordinary case and tells the operator to rotate.
 
 ## 1. Problem
 
-The runner's container log is NDJSON from `claude -p --output-format stream-json`. Every
-line is stored and handed off **verbatim**:
+The runner's container log is NDJSON from `claude -p --output-format stream-json`. Lines are
+stored and handed off verbatim. Exactly which fields carry text (this decides what to test):
 
-| Surface | Where | What leaks today |
+| Surface | Where | Verbatim today |
 |---|---|---|
-| `session_events.payload` | `appendSessionEvents` (migration 0030), served by `GET /api/sessions/{id}/events` | the raw line, including tool results (env dumps, `cat .env`, pasted tokens) |
-| Graph handoff body | `emitRunnerCheckpoint` re-parses the RAW log from seq 0, `objectsToIngestJson` builds the body, `graph_ingest_outbox` stores it, `POST /api/ingest` ships it | transcript text in session and step objects, the CLI prompt |
-| Read-back | `getRunOutput` / `getRunOutputFrom` render the log | assistant text that quotes a secret |
-| Checkpoint prompt | `runnerContext(..., prompt, ...)` | the user's prompt, verbatim |
-| Workspace diff | `emitFromCaptureWithDiff` | paths only (hunk ranges, no content); a path can still carry a token |
+| `session_events.payload` | `appendSessionEvents`, served by `GET /api/sessions/{id}/events`, also read by `handlers/observer.l`, `ledger/observer.l`, `ledger/service.l` | the whole raw line |
+| Graph handoff body | `emitRunnerCheckpoint` -> `emitFromRunnerCapture` -> `objectsToIngestJson` -> `graph_ingest_outbox` -> `POST /api/ingest` | the vendored mapper hashes tool input, tool output and response text, so the body carries mainly: the **prompt** (`PromptBody`), note texts (`label`, block types, `toolUseId`, tool name) and diff **paths** |
+| Read-back and live display | `renderLogDelta` / `renderFullLog` (poll loop, final flush, `getRunOutput`, `getRunOutputFrom`, `handlers/sessions.l` ~1821, ~1832, ~2126) | assistant text, terminal `result` text |
+| Checkpoint prompt | `prompt` = `nextRunPromptPrefix(...) + promptWithAttachments(...)` (`handlers/sessions.l` ~1459): ledger text, feedback, attachment manifest, the user's text | verbatim |
 
-A secret that reaches the platform graph is stored in a second, longer-lived system, in an
-append-only, content-addressed form that cannot be edited afterwards without breaking the
-chain. So the scrub has to happen **before** hashing.
+A secret that reaches the platform graph sits in a second, longer-lived, append-only,
+content-addressed store. So the scrub must happen before hashing.
 
-`CloudAgents.Ledger.Redact` already detects secrets for ledger text (PEM blocks, URL
-credentials, prefixed tokens, `Bearer`/`Basic`, secret-named assignments, high-entropy runs).
-It has one known gap (cloud-agents#1335, section 6).
+**Out of scope here, listed so they are not forgotten (follow-up tickets):** the user's text in
+`messages` (`addMessage`), `recordRunStart`, the search index, `session_highlights`, ledger
+entries and observer output derived from historic rows; the raw container log on the Docker host
+until the container is removed (the runner container is removed at run end,
+`cleanupRunnerContainer`); and rows written before this change (section 8).
 
 ## 2. Design: redact, then chain
 
-Redaction happens per NDJSON line, inside the parse, **before** `eventTypeOf` and
-`chainHash`. The hash chain is therefore computed over the redacted payload. Consequences:
+Redaction runs per NDJSON line, inside the parse, **before** `eventTypeOf` and `chainHash`.
+The chain is computed over the redacted payload, so `verifyChain` passes on both sides with no
+special case, and the stored events, served events, handed-off objects and read-back text all
+derive from the same redacted line.
 
-- `verifyChain` passes on both sides (runner store and platform) with no special case: the
-  chain never saw the secret.
-- The stored event, the served event, the handed-off object and the read-back text are all
-  derived from the same redacted line, so they cannot disagree.
-- Nothing downstream needs a "was this redacted" branch to be safe. Redaction is the default
-  of the parse, not an opt-in at a call site.
+### 2.1 One structure-aware pass (`CloudAgents.Capture.Redact`, pure)
 
-### 2.1 New package `CloudAgents.Capture.Redact` (pure)
+The first draft ran `redactText` over the raw JSON text and again over decoded strings. That is
+wrong: `Ledger.Redact`'s unquoted-value rule stops only at whitespace and `,;}&)`, so
+`"content":"MY_TOKEN=abcd1234"` redacts through the closing quote and yields invalid JSON, the
+event is typed `malformed`, its display text vanishes, and the vendored mapper loses the
+tool_use/tool_result pairing. The word-boundary rule also fails after a JSON escape
+(`\nAKIA...`: the `n` is a run character). **`redactText` is never run over raw JSON text.**
 
 ```
-pub record Detection {
-  pub seq: Long          // the event the hit is in
-  pub kind: String       // the Ledger.Redact marker kind
-  pub count: Int         // hits of this kind in this event
-}
-
 pub record RedactedLine {
-  pub line: String             // the line to chain (equals the input when nothing matched)
-  pub kinds: slice[String]     // one entry per hit, e.g. "github_token" (the caller folds to kind:count)
-  pub originalSha256: String   // "" when nothing was redacted
+  pub line: String          // what to chain; equals the input when nothing matched
+  pub kinds: slice[String]  // one entry per hit, the Ledger.Redact marker kind ("github-token")
+  pub failed: Bool          // true when the fail-closed placeholder was substituted
 }
-
 pub func redactLine(line: in String): RedactedLine
 ```
 
-`redactLine` is total, pure and idempotent (redacting its own output changes nothing, same as
-`Ledger.Redact`). It reuses the `Ledger.Redact` detectors; it does not fork them.
+Algorithm:
 
-**JSON awareness.** A line is first redacted as raw text with `redactText` (this keeps
-`"password": "..."` and `API_KEY=...` working, because key and value are both visible). Then
-every JSON string literal is decoded, redacted and re-encoded, because a secret can span
-what the raw text hides behind escapes (a PEM block is one string with `\n` escapes, so the
-multi-line pre-pass cannot see it on the raw line). Structure is never altered: the marker
-`[redacted:<kind>]` contains no quote, backslash or control character, so a redacted line
-that parsed before still parses, and `type` is read from the redacted line. A line that is
-not valid JSON is redacted as raw text and still captured (the existing malformed-line rule).
+1. A small tokenizer finds string-literal spans in the line, honouring `\"` and `\\`, and
+   tracks key versus value position and the JSON path.
+2. Each string span is **decoded**, `Ledger.Redact` is applied to the decoded text, and only if
+   the text changed is it **re-encoded and spliced into the original bytes**. Every unchanged
+   byte stays as written, so a clean line is byte-identical (no `<` versus `<`, `\/`, hex
+   case, or surrogate-pair changes). A re-encoded string escapes `"`, `\`, control characters
+   and U+0000 (`\u0000`, so no NUL ever reaches Postgres text).
+3. **Key awareness.** When an object key satisfies `isSecretKeyName`, the whole sibling string
+   value is redacted (kind `secret`). The `{"name":"DB_PASSWORD","value":"..."}` pair shape is
+   covered the same way (a `name`/`key` value that is a secret name redacts its `value`).
+   Keys themselves are never rewritten unless the key text matches a secret-token rule, so
+   distinct keys cannot collapse into duplicates.
+4. **Entropy exemptions, by JSON path, for the entropy rule only** (every other rule still
+   applies): `signature` (thinking blocks), `data` of `redacted_thinking`, `source.data` of
+   image blocks, and `uuid`, `session_id`, `tool_use_id`, `id`. The checked-in fixtures
+   (`live-edit-turn.ndjson`, `tool-use-turn.ndjson`) carry hundreds of characters of mixed-case
+   base64 in `signature`; without this, every run with extended thinking would raise a false
+   `secret_detected` and change content addresses.
+5. A line that is not valid JSON (truncated by the log cap, or a stderr line such as a git
+   clone error) is redacted as raw text with `redactText`; an unterminated PEM block (BEGIN with
+   no END) is redacted to the end of the line.
+6. **Fail closed.** Any failure (a lone surrogate that makes `getString` throw, a throw in a
+   rule, a line over the size cap) never stores the raw line. The line is replaced by the fixed
+   payload `{"type":"redaction_failed"}`, the chain continues, `failed = true`, and a
+   detection of kind `redaction-failed` is recorded.
+7. **Size and cost.** A line over 1 MiB is not scanned: it becomes the fail-closed placeholder.
+   `Ledger.Redact` is made linear: `lowerAscii` is hoisted out of `authScheme` (today it
+   lowercases the whole string at every word start, O(n squared)) and output is built with a
+   builder, not per-character concatenation. The poll loop is single-threaded (SSE and the run
+   heartbeat share it), so this is an availability requirement, not an optimisation.
 
-**Marker and original hash.** A redacted line is not byte-for-byte what the harness wrote, and
-the platform must be able to tell. Each redacted event records `redacted = true` and
-`original_sha256` (SHA-256 of the line before redaction) in a sidecar, not in the chained
-fields (section 3). The hash lets an operator who still has the raw container log prove which
-original a stored event came from, without the platform holding it. Caveat, accepted: a hash
-of a line that is almost all one short secret is a guessing oracle for that secret. Lines carry
-surrounding JSON and other content, so this is a weak oracle in practice; it is stated here
-and in the ADR rather than hidden. If this proves unacceptable the field becomes an HMAC under
-a deployment key (a column-compatible change).
+`redactLine` is total, pure and idempotent. The marker placeholder check in `Ledger.Redact`
+(`isPlaceholderValue`) is tightened to the exact form `[redacted:<kind>]` including the closing
+bracket; today any value starting `[redacted:` is skipped, so `PASSWORD=[redacted:x]realvalue`
+leaks.
+
+`Ledger.Redact` gains `redactTextHits(s): RedactResult{text, kinds}` (the existing `redactText`
+becomes a wrapper), because a marker scan would miscount input that already contains literal
+markers (an agent quoting `[redacted:x]`).
 
 ### 2.2 Where it slots in
 
-`parseStreamJson(ndjson, startSeq, prevHash)` keeps its signature and now applies `redactLine`
-to each line before typing and hashing. It returns the detections in `CaptureBatch`
-(`detections: slice[Detection]`). The earlier verbatim behaviour survives only as
-`parseStreamJsonVerbatim`, `pub` solely so `tests/capture_tests.l` can keep pinning the
-fidelity of the parse itself; a test greps `src/` and fails if anything outside `src/capture/`
-calls it.
+`parseStreamJson(ndjson, startSeq, prevHash)` keeps its signature, applies `redactLine` to each
+line before typing and hashing, and returns `detections` in `CaptureBatch` (seq plus kind and
+count). The verbatim parse survives only as `parseStreamJsonVerbatim`, `pub` solely so
+`tests/capture_tests.l` can pin the parse's own fidelity; a test fails if anything outside
+`src/capture/` and `tests/` references it.
 
 | Consumer | Change |
 |---|---|
-| `Render.renderLogDelta` / `renderFullLog` | none beyond the new `CaptureBatch` field (offsets are over the RAW log, redaction is per line after the split, so `consumed` is unchanged); `RenderedDelta` carries `detections` |
-| `docker_manager.l` poll tick and final flush | persist detections (section 3) next to the events |
-| `emitRunnerCheckpoint` -> `emitFromRunnerCapture` | calls the redacting `parseStreamJson`, so the re-parse from seq 0 yields exactly the stored chain |
-| `runnerContext(prompt)` | prompt passes through `redactText` first |
-| diff file paths | `redactPath` on each path |
-| `getRunOutput` / `getRunOutputFrom` | through `renderFullLog`, so redacted |
-| `objectsToIngestJson` / outbox | built from redacted objects, so the queued body is clean; rows queued before this change are cleaned by the one-off in section 7 |
+| `renderLogDelta` / `renderFullLog` | `RenderedDelta` carries `detections`. Offsets are over the RAW log and redaction is per line after the split, so `consumed` is unchanged |
+| The three other `renderLogDelta` sites in `handlers/sessions.l` | detections are dropped explicitly (read-back must not record signals) |
+| `runOutputDeltaJson` (`sessions.l` ~2100, pub, returns an unrendered log chunk) | removed if unused, otherwise routed through the redactor, with a test |
+| Poll loop and final flush (`docker_manager.l`) | persist events with the sidecar (section 3), record signals (section 4) |
+| `emitRunnerCheckpoint` | uses the redacting parse. It still re-parses from seq 0, so for a session's second and later runs its hashes differ from the stored (resumed-cursor) chain; that is existing behaviour and is not changed here. Preferred follow-up: emit from the events already redacted and stored this run |
+| `runnerContext(prompt)` | `redactText` on the prompt, which includes ledger and feedback text and the attachment manifest |
+| Diff paths | `redactPath` applied after `parseUnifiedDiff`, before the mapper (a hook in `emitFromCaptureWithDiff`). A redacted path no longer joins to a PR hunk's real path, so Q4 does not answer for that file; this is the intended cost of not storing a token-bearing path |
+| `last_error` on `graph_ingest_outbox` and `WARNING:` printlns | checked by test to never include payload text |
 
 ## 3. Persistence
 
-Migration `0015_capture_redaction`:
+Migration `0015_capture_redaction` (after `0014_spaces`; `latestVersion()` and any test that
+pins it change):
 
 ```
 ALTER TABLE session_events
   ADD COLUMN redacted boolean NOT NULL DEFAULT false,
-  ADD COLUMN redacted_kinds text NOT NULL DEFAULT '',   -- "github_token:1,bearer:2"
-  ADD COLUMN original_sha256 text NOT NULL DEFAULT '';
+  ADD COLUMN redacted_kinds text NOT NULL DEFAULT '',     -- "github-token:1,bearer:2"
+  ADD COLUMN redaction_version integer NOT NULL DEFAULT 0; -- 0 = written before redaction
 ```
 
-`payload`, `event_type`, `prev_hash` and `hash` keep their meaning and stay the chained
-fields. `GET /api/sessions/{id}/events` adds `redacted` (a boolean) to each event and returns
-neither `redacted_kinds` nor `original_sha256`; both stay in the database for the owner's
-audit. The sidecar is outside the hash on
-purpose: the platform's capture re-verification (`CaptureFetch`) recomputes the chain from
-`seq`, `eventType` and `payload` only, so the envelope shape it verifies does not change and
-older clients keep working.
+- **No hash of the original is stored.** The first draft stored `original_sha256`. The
+  redacted payload sits beside it, so the whole line is known except the secret, and a
+  low-entropy secret (the secret-named-assignment rule's main target) falls to offline
+  SHA-256 guessing in seconds. Its stated use needed the raw log, which is deleted at run end.
+  If an original-line fingerprint is ever needed it is an HMAC under a deployment key with a
+  key id and an entry in `docs/secret-rotation.md`, as a separate change.
+- **API.** `CaptureEvent` is shared with the vendored bridge, `eventCols` and the endpoint, so it
+  gains no fields. `appendSessionEventsRedacted(sessionId, scope, events, sidecar)` is added
+  next to `appendSessionEvents` (which stays for existing callers and writes version 0).
+  `redacted` is returned by `GET /api/sessions/{id}/events` through a separate query/type, as
+  an additive field (testamur's `CaptureFetch` decodes named fields only); `redacted_kinds` and
+  `redaction_version` are not returned.
+- **Idempotent re-append.** `ON CONFLICT DO NOTHING` plus the payload/hash comparison stays. A
+  re-append after a ruleset change (a mid-run deploy) produces a different redacted payload and
+  the batch is rejected as a conflict (today a logged WARNING). `REDACTION_VERSION` is a
+  constant bumped with any rule change; on a conflict where the stored row's version is lower,
+  the stored row wins and the attempt is logged once.
+- **Deploy order:** migrate first, then deploy. An old binary writing during the window inserts
+  rows with the defaults (`redacted=false`, version 0), which is accurate. No new grant is
+  needed (the app role has table-level DML on `session_events`).
 
 ## 4. `secret_detected` signals
 
-Each event with a hit records one security event (`docs/security-events.md`):
-`Audit.Action` gains `SecretDetected` (name `secret_detected`, added to `allActions`).
-The detail carries the session id, event `seq`, and `kind:count` pairs. **Never the value,
-never the line, never `original_sha256`.** Recording is best-effort, in its own unit, and
-never changes a run (the `CloudAgents.SecurityEvents` contract). A hit also puts a one-line
-`AUDIT security_event ...` copy on stdout like the other actions.
+`Audit.Action` gains `SecretDetected` (`secret_detected`, in `allActions`). Detail: session id,
+the seq range, and aggregated `kind:count` pairs. **Never the value, the line, or any
+fingerprint of either.**
 
-Why a signal and not only a scrub: a redaction means a credential was present in the agent's
-workspace or output. The operator should rotate it, and the owner should see which session.
-The signal is the trigger for that; the scrub only limits the blast radius.
+- **Aggregated:** one record per poll tick (and one at the final flush), not one per event,
+  and capped (default 20 per session per run; beyond that a single `suppressed=N` summary), so
+  an env-dump run cannot flood the audit table.
+- **Deduped:** recorded only for seqs newly persisted in this call. The poll loop re-parses
+  the same delta when a write fails (#491), so detections for a failed append are held and
+  recorded when the retry persists, or at final flush if it never does (events lost, signal
+  kept: the secret was still present).
+- Best-effort, own unit, never changes a run (the `CloudAgents.SecurityEvents` contract);
+  `redaction-failed` detections use the same path.
+- The signal is the point: a hit means a credential was in the agent's output. The scrub only
+  limits the damage; the operator rotates.
 
 ## 5. Platform side (testamur ADR-0040)
 
-- The producer redacts before it chains. The platform never receives pre-redaction bytes, so
-  the content addresses it computes (steps, checkpoints) are over redacted text. For a clean
-  transcript nothing changes: the bytes are identical, so the vendored contract's content
-  addresses and the cross-repo drift guard are untouched.
-- `[redacted:<kind>]` is a producer convention, not a schema field. The checkpoint format
-  carries no redaction flag; the marker is visible in the verbatim text.
-- Attestations bind redacted content. They say nothing about the original, by design.
+- The producer redacts before it chains, so data from a redacting producer never reaches the
+  platform unredacted. The platform cannot tell a redacting producer from another one, and
+  historic data is not redacted (ADR-0040 records both).
+- For a transcript with no hit the bytes are identical, so content addresses and the
+  cross-repo drift guard do not move. **This is asserted on all three checked-in fixtures**,
+  not assumed; if a pinned id moves it is a finding, fixed in the detector or re-pinned
+  deliberately in both repos.
+- `[redacted:<kind>]` is a producer convention, not a schema field.
+- Attestations and checkpoint ids over redacted content differ from ids over the same session's
+  historic, unredacted content. Re-ingesting a session therefore creates new addresses.
 
-## 6. Detector fix: cloud-agents#1335
+## 6. Detector fixes (cloud-agents#1335 and review findings)
 
-`looksLikePath`/`isPathWord`/`extensionAt` let slash-containing base64 secrets through. Three
-cases, each with a test:
+All in `Ledger.Redact`; ledger callers get them too, which is intended. Each item has a test that
+fails before the change.
 
-1. **Sentence-ending period.** A secret followed by `.` and a space is not a file extension;
-   `extensionAt` must require an alphanumeric after the dot AND that the alphanumeric tail is a
-   short extension-shaped token (1 to 5 characters) ending at a boundary, not just any letter.
-2. **Short lower-case segment.** `isPathWord` treats any 3+ lower-case segment as a path word,
-   so one accidental `abc` between slashes in a base64 secret exempts the whole run. A run is a
-   path only when path-word segments make up the majority of its segments, or it also has a
-   leading `/`, `./`, `../` or a known root (`src`, `docs`, `tests`, `node_modules`, `usr`,
-   `home`).
-3. **`docs/<secret>`.** The "starts right after `/`" skip must not apply when the run is the
-   whole remainder of a token, only when the character before the `/` is itself part of a
-   path-shaped prefix (same test as 2).
+1. **The #1335 input.** The first test is the exact reproduction from cloud-agents#1335 (a
+   slash-containing base64 secret that today escapes via the path heuristics). It must be
+   written and shown failing before any heuristic is changed. The earlier draft's claim about a
+   sentence-ending period is dropped: `extensionAt` already requires an alphanumeric after the
+   dot, so `secret. Next` is not exempted today.
+2. **Path decision judges the run itself.** A run containing `/` is a path only when path-word
+   segments are the majority of its segments, or it has a leading `/`, `./`, `../`, or ends in
+   a real extension. One accidental lower-case segment inside a base64 secret no longer exempts
+   the run.
+3. **No blanket "starts right after `/`" skip.** URL-path secrets (a Discord webhook token,
+   `/api/webhooks/<id>/<token>`) are caught: the skip applies only when the run is itself
+   path-shaped per item 2.
+4. **Known roots do not exempt a secret.** A known root (`src`, `docs`, `usr`, `home`) exempts a
+   run only when the remaining segments are mostly path words. Explicit negative tests:
+   `docs/<base64 secret>` and `src/<secret>` redact.
+5. **Small additions:** `sk_live_` / `sk_test_` prefixes, `Authorization: <scheme> <token>`
+   (not only Bearer/Basic), and a command-line rule for `curl -u user:pass` and
+   `--password <value>`.
+6. The three-class gate, pure-hex skip and `session_`/`cse_` skips are unchanged.
 
-The change stays inside `highEntropy`'s path decision; the three character-class gate, the pure-hex
-skip and the `session_`/`cse_` skips are unchanged. Ledger callers get the same fix, which
-is intended.
+## 7. Known limits (stated, not hidden)
 
-## 7. Existing data
+- A secret split across two events (streamed text deltas) is not seen by a per-event detector.
+  The runner does not request partial messages today.
+- Pure-hex secrets and lower-case-only tokens outside a secret-named key remain accepted gaps.
+- Not a boundary against a hostile agent (see the top).
 
-Rows written before the migration are not rewritten in place (the chain is over their
-payload, so editing one breaks verification for every later event). Instead:
-`dotnet bin/CloudAgents.dll --scrub-capture [--dry-run]` re-chains each session from seq 0
-through the redacting parse, in one transaction per session, and rebuilds the affected
-`graph_ingest_outbox` bodies; platform-side copies are the operator's to purge (ADR-0040
-describes the graph side). Only sessions with at least one detection are touched.
+## 8. Existing data
 
-## 8. Known limits (stated, not hidden)
-
-- A secret split across two events (streamed text deltas) is not seen by a per-event
-  detector. The runner does not request partial messages today; if it starts to, this needs a
-  windowed pass.
-- Detection is the `Ledger.Redact` rule set: prefixed tokens, structured credentials,
-  secret-named assignments and high-entropy runs. Pure-hex secrets and lower-case-only
-  tokens outside a secret-named key remain accepted gaps.
-- The raw container log still exists on the Docker host until the container is removed;
-  this spec covers what the platform stores and hands off, not host-side logs.
+Rows written before the migration (version 0) are **not** rewritten here. An in-place re-chain
+of an append-only table would need a per-session lock against a live run's cursor, cannot
+rebuild outbox bodies (the prompt, diff and tree hash are not retained), and does not reach
+`messages`, the search index, ledger entries, observer output or rows already in the graph.
+Those readers (`handlers/observer.l`, `ledger/observer.l`, `ledger/service.l`) keep reading
+historic payloads, and the observer sends payload windows to a model. A separate ticket
+specifies a delete-by-session purge (here and in the graph, ADR-0040) for sessions an
+operator decides to remove; until then historic rows are the known exposure.
 
 ## 9. Acceptance
 
-1. A fixture transcript (`tests/fixtures/stream-json/`) with a planted GitHub token, a
-   PEM block inside a tool result, and a `Bearer` header is run through the runner's real
-   calls: `renderLogDelta` per tick plus the final flush, then `emitFromRunnerCapture`,
-   then `objectsToIngestJson`.
-2. The persisted events, the handed-off body and the read-back text contain no planted value
-   (asserted by searching for the value and for fragments of it).
-3. `verifyChain` passes on the stored events AND on the events the platform re-derives from
-   the handed-off body; the two chains are equal hash for hash.
-4. A clean fixture's chain, content addresses and the drift-guard ids are byte-identical to
-   before.
-5. One `secret_detected` per hit event with kind and count, and no value anywhere in the
-   security event, its stdout line, or the logs.
-6. Idempotence: `redactLine(redactLine(x).line)` equals `redactLine(x)`.
-7. The three #1335 cases redact; the existing false-positive tests (paths, hashes,
+1. A planted-token fixture (a GitHub token as an env-dump line, a PEM block inside a tool
+   result, a `Bearer` header, `MY_TOKEN=...` ending a string, a `\n`-prefixed `AKIA` key id,
+   a `\"` inside a secret-named value, a lone surrogate, a `\u0000`) is run through the real
+   calls: `renderLogDelta` per tick plus the final flush, then `emitFromRunnerCapture`, then
+   `objectsToIngestJson`.
+2. The persisted events, the handed-off body, the read-back text, the security event, its
+   stdout line, `last_error` and the `WARNING:` lines contain none of the planted values or
+   fragments of them.
+3. Every redacted line still parses as JSON with an **unchanged `type`**, and renders the same
+   display text apart from the marker. The stored events verify from their stored genesis
+   (`verifyChain`), fetch through `GET /events` into testamur's `CaptureFetch`, and re-verify
+   there; the objects built from the same redacted lines have equal ids on both sides. (The
+   handed-off body is the objects form, so there is no events re-derivation from it.)
+4. **All three checked-in fixtures** (including the two with `signature` strings) produce
+   byte-identical events, chains and content addresses, and zero detections.
+5. One aggregated `secret_detected` per tick with kinds and counts; a retried write does not
+   record it twice; a failed write still records it at final flush.
+6. Idempotence: `redactLine(redactLine(x).line).line == redactLine(x).line`.
+7. Fail closed: a lone surrogate, an over-cap line and a thrown rule each yield
+   `{"type":"redaction_failed"}`, a continuing chain and a `redaction-failed` detection, never
+   the raw line.
+8. Section 6 items 1 to 5 redact; the existing false-positive tests (paths, hashes,
    `session_` ids) still pass.
-8. The grep test: no caller of `parseStreamJsonVerbatim` outside `src/capture/` and tests.
+9. No caller of `parseStreamJsonVerbatim` outside `src/capture/` and `tests/`.
+10. A 4 MiB tool_result line redacts in bounded time (a timing guard, not a benchmark).
 
 Live behaviour with a real container and harness stays the documented manual step.
