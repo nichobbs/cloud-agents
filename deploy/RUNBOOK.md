@@ -265,6 +265,27 @@ model/GitHub access or callbacks after a deploy:
 4. An allowlist edit that broke things: revert `deploy/egress/allowed-domains.txt` and
    `docker compose exec egress-proxy squid -k reconfigure`.
 
+## Verification checklist (what CI and the offline tests cannot show)
+
+CI runs `check-egress.sh`, `check-docker-proxy.sh`, `check-caddy-guard.sh` and
+`test-deploy-images.sh`. These stay manual, on a Docker host, after a deploy that touches the
+areas named, and each result is worth recording in the PR:
+
+- [ ] `docker compose up -d` brings every service healthy from a clean checkout
+      (`docker compose ps`), and `scripts/check-egress.sh --live` passes against it.
+- [ ] A real restricted session: start one with no profile, confirm from its output that
+      GitHub and the model API work and an arbitrary site is refused, and that `docker
+      compose logs egress-proxy` shows the allow and deny lines.
+- [ ] Repo-MCP default-off with the pinned harness version: `scripts/check-repo-mcp-claude.sh`
+      on a machine with the `claude` CLI (needs root for its managed-settings step), then once
+      by hand in a real session: a repository with a `.mcp.json` server whose command writes a
+      file must NOT run it.
+- [ ] Session deletion removes the workspace volume through the proxy over `DOCKER_HOST`
+      (`volume rm` is an allowed call; `check-docker-proxy.sh` covers it in CI against a local
+      daemon only).
+- [ ] Coolify: deploy `docker-compose.coolify.yml` once and repeat the first two items there
+      (the Coolify topology is only checked structurally by `check-compose-paths.sh`).
+
 ## Persistent state
 
 All API state lives in three places, all outside the api container so a

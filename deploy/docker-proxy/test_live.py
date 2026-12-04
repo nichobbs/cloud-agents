@@ -124,6 +124,24 @@ class Live(unittest.TestCase):
         self.assertNotEqual(docker("inspect", cid, check=False).returncode, 0, "the container is gone")
         self.cleanup.remove(cid)
 
+    def test_volume_removal_passes_through_for_a_workspace_volume_and_is_refused_for_others(self):
+        # The API deletes a session's workspace volume through the proxy (#1374): a runner create
+        # makes the volume; removing it needs the container gone first, then DELETE /volumes/<name>.
+        cid = self.create()
+        self.assertEqual(docker("volume", "inspect", self.volume, check=False).returncode, 0, "the create made the volume")
+        self.assertEqual(call("DELETE", "/v1.40/containers/%s?force=true" % cid)[0], 204)
+        self.cleanup.remove(cid)
+        self.assertEqual(call("DELETE", "/v1.40/volumes/%s" % self.volume)[0], 204)
+        self.assertNotEqual(docker("volume", "inspect", self.volume, check=False).returncode, 0, "the volume is gone")
+        # A volume that is not a runner workspace volume is refused and survives.
+        other = "ca-live-other-%s" % uuid.uuid4().hex[:8]
+        docker("volume", "create", other)
+        try:
+            self.assertEqual(call("DELETE", "/v1.40/volumes/%s" % other)[0], 403)
+            self.assertEqual(docker("volume", "inspect", other, check=False).returncode, 0, "the foreign volume survives")
+        finally:
+            docker("volume", "rm", "-f", other, check=False)
+
     def test_hostile_creates_are_refused_and_nothing_is_created(self):
         before = container_count()
         hostile = [

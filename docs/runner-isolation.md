@@ -289,7 +289,8 @@ the credentials they are handed (`docs/runner-credentials.md`), not trust prompt
   overwrites `/workspace/.claude/settings.json` each run (so a committed one is replaced), but
   does not delete a committed `settings.local.json`, which has higher precedence. Residual for
   claude; the managed `enableAllProjectMcpServers: false` still holds because managed settings
-  outrank it. Hooks in a committed `settings.local.json` are not blocked.
+  outrank it (measured), but it does NOT veto an `enabledMcpjsonServers` entry in that file, so
+  the entrypoint rewrites `settings.local.json` after the clone. Hooks in a committed `settings.local.json` are not blocked.
 - **devcontainer** (`.devcontainer`): never read; the runner does not use it.
 - **`AGENTS.md`/`CLAUDE.md` and other instruction files**: prompt content, not code; a
   prompt-injection surface, not an execution one, and out of scope here.
@@ -371,8 +372,28 @@ the credentials they are handed (`docs/runner-credentials.md`), not trust prompt
 ## Not verified without a real deployment
 
 - The proxy against a long-lived real daemon under load, and `wait` for runs of hours.
-- That Claude Code honours `enableAllProjectMcpServers` in managed settings exactly as
-  documented in every version; the shell logic is tested, the CLI's behaviour is not.
+- That Claude Code honours `enableAllProjectMcpServers` in managed settings in every
+  version. It WAS run against Claude Code 2.1.336 (`scripts/check-repo-mcp-claude.sh`, which
+  launches the real `claude mcp list` and watches whether a repo `.mcp.json` server starts):
+  a trusted repo starts (control); with the policy applied it does not, including against
+  hostile pre-seeded `settings.local.json`, `~/.claude/settings.json` and `~/.claude.json`
+  approvals; and a managed `enableAllProjectMcpServers: false` overrides a repo `true`.
+  Measured limits of that version: a managed `false` does **not** stop a server the repo
+  lists in `enabledMcpjsonServers` (so the entrypoint's removal of every enabled list is
+  load-bearing, not redundant), and `disabledMcpjsonServers` beats `enabledMcpjsonServers`.
+  Re-run the script when the pinned Claude Code version changes (manual step: it needs the
+  `claude` CLI, which CI does not install).
+- **Open decision (#1374), not changed here:** both compose files ship
+  `DOCKER_PROXY_ALLOWED_NETWORKS=default,none,<restricted>[,<callback>]`, so a runner whose
+  profile says `full` (`networkModeForPolicy` returns "" for it) lands on the shared
+  default bridge and can reach other containers on it. Dropping `default` from the allowlist
+  and giving `full` sessions a dedicated runner network would close that, but `full` sessions
+  need real internet, so that network would be a plain (non-internal) bridge the API must be
+  told about, and any deployment whose API still creates a runner on `default` would then
+  fail every `full` run until it is updated. That is a behaviour change for operators, so it
+  is left for an explicit decision; the residual stays listed in the threat table above.
+- `docker compose up` end to end, Coolify, and `volume rm` over `DOCKER_HOST`: see the
+  manual checklist in `deploy/RUNBOOK.md` ("Verification checklist").
 - The Coolify topology end to end (the compose file is checked structurally only).
 - The capability set on arm64 hosts and on rootless Docker.
 
