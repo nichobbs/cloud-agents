@@ -438,7 +438,7 @@ pub func isSecretKeyName(name: in String): Bool {
 
 func isPlaceholderValue(v: in String): Bool {
   val l = lowerAscii(v)
-  return l == "true" or l == "false" or l == "null" or l == "none" or l == "undefined" or l == "bearer" or l == "basic" or isMarkerAt(v, 0) and v.endsWith("]") and indexFrom(v, "]", 0) == v.length.toInt() - 1
+  return l == "true" or l == "false" or l == "null" or l == "none" or l == "undefined" or l == "bearer" or l == "basic" or l == "token" or isMarkerAt(v, 0) and v.endsWith("]") and indexFrom(v, "]", 0) == v.length.toInt() - 1
 }
 
 /// `KEY=value`, `key: value`, `"key": "value"`: the value of a secret-named key.

@@ -189,17 +189,21 @@ fails before the change.
    written and shown failing before any heuristic is changed. The earlier draft's claim about a
    sentence-ending period is dropped: `extensionAt` already requires an alphanumeric after the
    dot, so `secret. Next` is not exempted today.
-2. **Path decision judges the run itself.** A run containing `/` is a path only when path-word
-   segments are the majority of its segments, or it has a leading `/`, `./`, `../`, or ends in
-   a real extension. One accidental lower-case segment inside a base64 secret no longer exempts
-   the run.
-3. **No blanket "starts right after `/`" skip.** URL-path secrets (a Discord webhook token,
-   `/api/webhooks/<id>/<token>`) are caught: the skip applies only when the run is itself
-   path-shaped per item 2.
-4. **Known roots do not exempt a secret.** A known root (`src`, `docs`, `usr`, `home`) exempts a
-   run only when the remaining segments are mostly path words. Explicit negative tests:
-   `docs/<base64 secret>` and `src/<secret>` redact.
-5. **Small additions:** `sk_live_` / `sk_test_` prefixes, `Authorization: <scheme> <token>`
+2. **The run is judged without its path or host framing.** A run containing `/` first sheds
+   leading and trailing components that are plainly path or host (three or more lower-case
+   letters, fewer than three characters, or a number); only the remainder is judged and only
+   it is replaced, so `https://example.com/api/webhooks/123/<token>` becomes
+   `.../123/[redacted:high-entropy]` and `docs/<secret>` becomes `docs/[redacted:high-entropy]`.
+   A run that ends in `/`, has an empty segment, is followed by a file extension, or sheds to
+   nothing is a path and is left alone. One accidental lower-case segment inside a base64
+   secret no longer exempts it (it is interior, not shed).
+3. **No blanket "starts right after `/`" skip.** Inner segments of a judged run are not judged
+   again (the scan resumes after the run for the entropy rule only; every other rule still
+   applies inside it).
+4. **Accepted consequences, pinned in tests:** a long mixed-case-and-digit segment inside a
+   path (`docs/<38 chars>/notes`) is judged on its own and redacted; a secret that is the first
+   segment of a directory listing (`<secret>/`) is not.
+5. **Small additions:** `sk_live_` / `sk_test_` prefixes, `Authorization: token <value>`
    (not only Bearer/Basic), and a command-line rule for `curl -u user:pass` and
    `--password <value>`.
 6. The three-class gate, pure-hex skip and `session_`/`cse_` skips are unchanged.
