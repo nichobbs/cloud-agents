@@ -88,6 +88,7 @@ jobs:
             docker/delegate-task.sh \
             scripts/test-inspect-tree-fallback.sh \
             scripts/test-entrypoint-session-resume.sh \
+            scripts/test-entrypoint-clone.sh \
             scripts/test-entrypoint-privsep.sh \
             scripts/test-lyric-version-resolution.sh \
             scripts/write-build-info.sh \
@@ -220,6 +221,9 @@ jobs:
       # Docker, no real `claude`/`runuser` needed.
       - name: Test entrypoint.sh session-resume logic
         run: ./scripts/test-entrypoint-session-resume.sh
+
+      - name: Test entrypoint.sh clone into a workspace with stray files
+        run: ./scripts/test-entrypoint-clone.sh
 
       # The mediating Docker proxy (docs/runner-isolation.md): policy, endpoint allowlist and the proxy end
       # to end against a fake daemon. Standard library only; the live checks against a real dockerd are the
