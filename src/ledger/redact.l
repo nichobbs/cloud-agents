@@ -679,3 +679,10 @@ func redactTokens(s: in String, entropy: in Bool): RedactResult {
   acc = acc + s.substring(copyFrom, n - copyFrom)
   return RedactResult(text = acc, kinds = kinds)
 }
+
+/// Whether `v` is a value that stands for no secret (`true`, `null`, an exact
+/// `[redacted:<kind>]` marker, ...). Exposed for structure-aware callers that
+/// redact a whole value by its key (CloudAgents.Capture.Redact).
+pub func isPlaceholder(v: in String): Bool {
+  return isPlaceholderValue(v)
+}

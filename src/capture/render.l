@@ -311,6 +311,13 @@ pub record RenderedDelta {
   pub consumed: Int
   pub nextSeq: Long
   pub lastHash: String
+  /// What redaction replaced in the consumed lines (kinds and counts, never values).
+  pub detections: slice[Detection]
+}
+
+func emptyDetections(): slice[Detection] {
+  val e: List[Detection] = newList()
+  return e.toArray()
 }
 
 func emptyEvents(): slice[CaptureEvent] {
@@ -356,7 +363,7 @@ pub func renderLogDelta(fullLog: in String, offset: in Int, startSeq: in Long, p
   val total = fullLog.length.toInt()
   val safeOffset = if offset > total { total } else { offset }
   if safeOffset >= total {
-    return RenderedDelta(displayText = "", events = emptyEvents(), consumed = 0, nextSeq = startSeq, lastHash = prevHash)
+    return RenderedDelta(displayText = "", events = emptyEvents(), consumed = 0, nextSeq = startSeq, lastHash = prevHash, detections = emptyDetections())
   }
   val delta = fullLog.substring(safeOffset, total - safeOffset)
   // How much of the delta is safe to consume (see `atEnd` above).
@@ -367,7 +374,7 @@ pub func renderLogDelta(fullLog: in String, offset: in Int, startSeq: in Long, p
     if lastNl < 0 { -1 } else { lastNl + 1 }
   }
   if completeLen <= 0 {
-    return RenderedDelta(displayText = "", events = emptyEvents(), consumed = 0, nextSeq = startSeq, lastHash = prevHash)
+    return RenderedDelta(displayText = "", events = emptyEvents(), consumed = 0, nextSeq = startSeq, lastHash = prevHash, detections = emptyDetections())
   }
   val complete = delta.substring(0, completeLen)
   val batch = parseStreamJson(complete, startSeq, prevHash)
@@ -377,7 +384,8 @@ pub func renderLogDelta(fullLog: in String, offset: in Int, startSeq: in Long, p
     events = batch.events,
     consumed = completeLen,
     nextSeq = batch.nextSeq,
-    lastHash = batch.lastHash
+    lastHash = batch.lastHash,
+    detections = batch.detections
   )
 }
 
