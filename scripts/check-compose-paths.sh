@@ -143,6 +143,32 @@ if [ -z "$default_std" ] || [ "$default_std" != "$default_coolify" ]; then
 else
   echo "ok: both compose files default the proxy image to $default_std"
 fi
+# The proxy image is a beta tag, and tags are mutable: it must also carry a digest (#1362).
+case "$default_std" in
+  *@sha256:????????????????????????????????????????????????????????????????) echo "ok: the proxy image default is pinned by digest" ;;
+  *) echo "the proxy image default '$default_std' is not pinned by @sha256 digest" >&2; FAIL=1 ;;
+esac
+
+# The network the API puts a no-profile session on (CLOUD_AGENTS_RESTRICTED_NETWORK, which
+# CloudAgents.NetworkPolicy.networkModeForPolicy returns for the default `restricted` policy;
+# unit-tested in tests/network_policy_tests.l) must be the internal agent network the compose
+# file creates, or every default session joins a network that does not exist (#1362).
+for entry in "docker-compose.yml:$json_std" "docker-compose.coolify.yml:$json_coolify"; do
+  label="${entry%%:*}"; json="${entry#*:}"
+  if ! python3 - "$label" "$json" <<'PYEOF'
+import json, sys
+label, cfg = sys.argv[1], json.loads(sys.argv[2])
+env = cfg["services"]["api"].get("environment") or {}
+if isinstance(env, list):
+    env = dict(e.split("=", 1) for e in env if "=" in e)
+api_net = env.get("CLOUD_AGENTS_RESTRICTED_NETWORK")
+net = cfg["networks"]["agent_egress"]
+if not api_net or api_net != net.get("name") or net.get("internal") is not True:
+    print(f"BAD ({label}): api CLOUD_AGENTS_RESTRICTED_NETWORK={api_net!r} vs agent_egress name={net.get('name')!r} internal={net.get('internal')!r}", file=sys.stderr); sys.exit(1)
+print(f"ok ({label}): api restricted network {api_net!r} is the internal agent_egress network")
+PYEOF
+  then FAIL=1; fi
+done
 
 # Docker topology (docs/runner-isolation.md): the API holds no Docker socket and does not run as
 # root; the mediating proxy is the only service with the socket; the control network holds the

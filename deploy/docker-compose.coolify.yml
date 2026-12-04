@@ -465,10 +465,10 @@ services:
   # `docker compose exec egress-proxy squid -k reconfigure` reloads it. Squid is
   # used because it is a stock image (no custom build), supports CONNECT
   # allowlisting by domain, and writes the per-request access log required for
-  # egress recording. The image tag is pinned: bump it deliberately.
+  # egress recording. The image is pinned by tag AND digest (the tag is a beta, and tags are mutable): bump both together, re-run scripts/check-egress.sh, and see deploy/RUNBOOK.md "Egress proxy rollback".
   egress-proxy:
-    # The tag is pinned here; scripts/check-egress.sh reads the default from this file.
-    image: ${CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-ubuntu/squid:6.6-24.04_beta}
+    # The tag@digest is pinned here; scripts/check-egress.sh reads the default from this file.
+    image: ${CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-ubuntu/squid:6.6-24.04_beta@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029}
     # squid drops to the unprivileged `proxy` user, which cannot open the container's
     # stdout pipe: hand the pipe to it first, then run squid in the foreground. The
     # access log goes to stdout (docker compose logs egress-proxy).

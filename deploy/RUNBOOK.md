@@ -240,6 +240,31 @@ rolling back is rolling back the checkout, then rebuilding. Runner container
 images (`claude-code:base`, etc.) are unaffected by an API/frontend rollback
 and don't need rebuilding unless the rollback also reverts `docker/`.
 
+## Egress proxy rollback
+
+Sessions with no profile are `restricted`: they join the internal `cloud-agents-egress`
+network and reach the internet only through the `egress-proxy` (squid) container. The proxy
+image is `ubuntu/squid:6.6-24.04_beta@sha256:...` (a beta tag, pinned by digest so a re-push
+of the tag cannot change what runs). If the proxy fails to start, or sessions lose their
+model/GitHub access or callbacks after a deploy:
+
+1. Look first: `docker compose ps egress-proxy callback-gateway`, then
+   `docker compose logs egress-proxy` (every allow and deny is one line) and
+   `scripts/check-egress.sh --live` on the host.
+2. **Quick relief, no image change:** `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=full` in `.env`, then
+   `docker compose up -d api`. Sessions with no profile get the default bridge again (the
+   pre-#360 behaviour); profiles that say `restricted` or `none` keep their policy. Egress is
+   no longer default-deny while this is set: revert it once the proxy is healthy.
+   `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=none` instead isolates default sessions completely
+   (no internet, no callbacks unless opted in), which is safer but breaks most work.
+3. **Roll the proxy image back:** set `CLOUD_AGENTS_EGRESS_PROXY_IMAGE` in `.env` to the previous
+   `tag@digest` and `docker compose up -d egress-proxy`. To move forward, pull the new tag,
+   take its index digest from `docker buildx imagetools inspect <tag>`, change BOTH compose
+   files' default together (`scripts/check-compose-paths.sh` fails if they differ or lose
+   the digest), and run `scripts/check-egress.sh` before merging.
+4. An allowlist edit that broke things: revert `deploy/egress/allowed-domains.txt` and
+   `docker compose exec egress-proxy squid -k reconfigure`.
+
 ## Persistent state
 
 All API state lives in three places, all outside the api container so a
