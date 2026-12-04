@@ -181,3 +181,71 @@ test "the three checked-in fixtures are byte-identical with zero detections" {
     i = i + 1
   }
 }
+
+// ── Only src/capture/ may call the verbatim parse (docs/capture-redaction.md §2.2, §9.9) ──
+@externStatic
+@externTarget("System.IO.Directory.GetFiles")
+func dirFiles(path: in String, pattern: in String): slice[String] = []
+
+@externStatic
+@externTarget("System.IO.Directory.GetDirectories")
+func dirDirs(path: in String): slice[String] = []
+
+func filesUnder(dir: in String, depth: in Int): slice[String] {
+  var found = dirFiles(dir, "*.l")
+  if depth > 6 {
+    return found
+  }
+  val subs = dirDirs(dir)
+  var i = 0
+  while i < subs.length.toInt() {
+    val inner = filesUnder(subs[i], depth + 1)
+    var k = 0
+    while k < inner.length.toInt() {
+      found = found.append(inner[k])
+      k = k + 1
+    }
+    i = i + 1
+  }
+  return found
+}
+
+test "nothing outside src/capture calls the verbatim parse" {
+  val files = filesUnder("src", 0)
+  assertTrue(files.length.toInt() > 50, "the source tree is listed")
+  var offenders = ""
+  var i = 0
+  while i < files.length.toInt() {
+    val path = files[i]
+    if not path.contains("src/capture/") {
+      val text = readFixture(path)
+      if text.contains("parseStreamJsonVerbatim") {
+        offenders = offenders + " " + path
+      }
+    }
+    i = i + 1
+  }
+  assertEqual(offenders, "", "files calling parseStreamJsonVerbatim")
+}
+
+test "a secret-named key redacts every string in an array or object value" {
+  val a = redactLine("{\"type\":\"system\",\"tokens\":[\"plain\"],\"api_token\":[\"first-secret-1\",\"second-secret-2\"],\"after\":\"fine\"}")
+  assertTrue(not a.line.contains("first-secret-1"), "first element")
+  assertTrue(not a.line.contains("second-secret-2"), "second element")
+  assertTrue(a.line.contains("\"after\":\"fine\""), "the key after the container is untouched")
+  assertTrue(a.line.contains("\"tokens\":[\"plain\"]"), "a non-secret key keeps its array")
+  val o = redactLine("{\"type\":\"system\",\"credentials\":{\"user\":\"alice\",\"pass\":\"hunter22secret\"},\"x\":\"y\"}")
+  assertTrue(not o.line.contains("hunter22secret"), "nested object value")
+  assertTrue(o.line.contains("\"x\":\"y\""), "sibling after the object")
+  assertEqual(typeOfPayload(o.line), "system", "still typed")
+}
+
+test "a token written with printable-ASCII unicode escapes is still caught" {
+  val line = "{\"type\":\"assistant\",\"text\":\"k=\\u0067hp_Zq3Xk9Lm2Vb7Nc4Rt8Yw1Hd6Fs5Gj0Pa2Ue and \\u00e9\"}"
+  val r = redactLine(line)
+  assertTrue(not r.line.contains("Zq3Xk9Lm2Vb7Nc4Rt8Yw1Hd6Fs5Gj0Pa2Ue"), "the token is gone")
+  assertTrue(r.line.contains("\\u00e9"), "a non-ASCII escape is left as written")
+  assertEqual(typeOfPayload(r.line), "assistant", "still typed")
+  val clean = "{\"type\":\"assistant\",\"text\":\"a\\u0041b \\u0022q\\u0022\"}"
+  assertEqual(redactLine(clean).line, clean, "a clean line with escapes is byte-identical")
+}
