@@ -374,6 +374,18 @@ func isMarkerAt(s: in String, i: in Int): Bool {
   return j > kindStart and j < s.length.toInt() and charAt(s, j) == "]"
 }
 
+func allDigitsOrColon(v: in String): Bool {
+  var k = 0
+  while k < v.length.toInt() {
+    val c = charAt(v, k)
+    if not (isDigit(c) or c == ":") {
+      return false
+    }
+    k = k + 1
+  }
+  return true
+}
+
 /// Command-line credentials: `-u user:pass` / `--user user:pass` (the password
 /// part), `--password value` / `--password=value` (the value).
 func cliCredentials(s: in String, i: in Int): Match {
@@ -410,6 +422,10 @@ func cliCredentials(s: in String, i: in Int): Match {
   if needsColon {
     val colon = indexFrom(value, ":", 0)
     if colon < 0 or colon + 1 >= value.length.toInt() or isPlaceholderValue(value.substring(colon + 1, value.length.toInt() - colon - 1)) {
+      return noMatch()
+    }
+    // `docker run -u 1000:1000` / `sudo -u 0:0`: numeric uid:gid, not a credential.
+    if allDigitsOrColon(value) {
       return noMatch()
     }
     return hit(stop, s.substring(i, p - i) + value.substring(0, colon + 1) + marker + "credentials]")
@@ -658,7 +674,7 @@ func redactTokens(s: in String, entropy: in Bool): RedactResult {
   val n = s.length.toInt()
   while i < n {
     val boundary = i == 0 or not isRunChar(charAt(s, i - 1))
-    // A word starts here, or `-` starts a command-line option (`-u`, `--password`).
+    // A word (or a `-` option such as `-u`, `--password`) starts here.
     if boundary and (isRunChar(charAt(s, i))) and not startsAt(s, i - 1, marker) {
       val m = firstMatch(s, i, entropy and i >= entropyFrom)
       if m.stop >= 0 {
