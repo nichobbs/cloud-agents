@@ -155,7 +155,9 @@ func decodeLight(content: in String): String {
   return acc + content.substring(copyFrom, n - copyFrom)
 }
 
-val asciiPrintable = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+val digitChars: String = "0123456789"
+val upperChars: String = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+val lowerChars: String = "abcdefghijklmnopqrstuvwxyz"
 
 func hexValue(c: in Int): Int {
   if c >= 48 and c <= 57 {
@@ -170,7 +172,7 @@ func hexValue(c: in Int): Int {
   return -1
 }
 
-/// The character of a `\u00XX` escape at `i` when it is printable ASCII other than `"` and `\`, else "".
+/// The character of a `\u00XX` escape at `i` when it is a letter, digit, space or one of `_-.=:`, else "".
 /// A token written with such escapes would otherwise hide from every rule (docs/capture-redaction.md §7).
 func printableEscape(content: in String, i: in Int): String {
   if i + 6 > content.length.toInt() or content.codeUnitAt(i + 2) != 48 or content.codeUnitAt(i + 3) != 48 {
@@ -185,7 +187,34 @@ func printableEscape(content: in String, i: in Int): String {
   if code < 32 or code > 126 or code == 34 or code == 92 {
     return ""
   }
-  return asciiPrintable.substring(code - 32, 1)
+  if code >= 48 and code <= 57 {
+    return digitChars.substring(code - 48, 1)
+  }
+  if code >= 65 and code <= 90 {
+    return upperChars.substring(code - 65, 1)
+  }
+  if code >= 97 and code <= 122 {
+    return lowerChars.substring(code - 97, 1)
+  }
+  if code == 95 {
+    return "_"
+  }
+  if code == 45 {
+    return "-"
+  }
+  if code == 46 {
+    return "."
+  }
+  if code == 61 {
+    return "="
+  }
+  if code == 58 {
+    return ":"
+  }
+  if code == 32 {
+    return " "
+  }
+  return ""
 }
 
 /// The inverse of `decodeLight` on its own output: `"`, newline, tab and carriage

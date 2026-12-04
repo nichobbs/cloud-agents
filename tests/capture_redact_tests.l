@@ -241,9 +241,9 @@ test "a secret-named key redacts every string in an array or object value" {
 }
 
 test "a token written with printable-ASCII unicode escapes is still caught" {
-  val line = "{\"type\":\"assistant\",\"text\":\"k=\\u0067hp_abcdefghijklmnopqrstuvwxyz0123 and \\u00e9\"}"
+  val line = "{\"type\":\"assistant\",\"text\":\"k=\\u0067hp_Zq3Xk9Lm2Vb7Nc4Rt8Yw1Hd6Fs5Gj0Pa2Ue and \\u00e9\"}"
   val r = redactLine(line)
-  assertTrue(not r.line.contains("abcdefghijklmnopqrstuvwxyz0123"), "the token is gone")
+  assertTrue(not r.line.contains("Zq3Xk9Lm2Vb7Nc4Rt8Yw1Hd6Fs5Gj0Pa2Ue"), "the token is gone")
   assertTrue(r.line.contains("\\u00e9"), "a non-ASCII escape is left as written")
   assertEqual(typeOfPayload(r.line), "assistant", "still typed")
   val clean = "{\"type\":\"assistant\",\"text\":\"a\\u0041b \\u0022q\\u0022\"}"
