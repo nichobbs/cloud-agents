@@ -13,7 +13,7 @@ val secretB64 = "Zk9QmT3v/Lp7Rw2Xy5Bn8+Cd1Fg4Hj6Ks0Ae"
 test "the hits API reports one kind per replacement" {
   val r = redactTextHits("a ghp_abcdefghijklmnopqrstuvwxyz0123 b GITHUB_TOKEN=abcd1234efgh c AKIAABCDEFGHIJKLMNOP")
   assertEqual(r.text, "a [redacted:github-token] b GITHUB_TOKEN=[redacted:secret] c [redacted:aws-key-id]", "text")
-  assertEqual(r.kinds.length.toInt(), 3, "three hits")
+  assertEqualInt(r.kinds.length.toInt(), 3, "three hits")
   assertEqual(r.kinds[0], "github-token", "first kind")
   assertEqual(r.kinds[1], "secret", "second kind")
   assertEqual(r.kinds[2], "aws-key-id", "third kind")
@@ -21,7 +21,7 @@ test "the hits API reports one kind per replacement" {
 
 test "a literal marker in the input is not a hit and does not hide a value" {
   val quoted = redactTextHits("the tool printed [redacted:secret] earlier")
-  assertEqual(quoted.kinds.length.toInt(), 0, "quoted marker is not a hit")
+  assertEqualInt(quoted.kinds.length.toInt(), 0, "quoted marker is not a hit")
   assertEqual(redactText("PASSWORD=[redacted:x]realvalue"), "PASSWORD=[redacted:secret]", "marker prefix does not bypass")
   assertEqual(redactText("PASSWORD=[redacted:secret]"), "PASSWORD=[redacted:secret]", "an exact marker stays")
 }
@@ -29,15 +29,18 @@ test "a literal marker in the input is not a hit and does not hide a value" {
 test "cloud-agents#1335: a slash-containing base64 secret with one lower-case segment is caught" {
   assertEqual(redactText("key Zk9QmT3v/abc/Lp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae end"), "key [redacted:high-entropy] end", "an accidental /abc/ segment")
   assertEqual(redactText("key " + secretB64 + "."), "key [redacted:high-entropy].", "sentence-ending period")
-  assertEqual(redactText("see docs/" + secretB64 + " now"), "see [redacted:high-entropy] now", "docs/<secret>")
-  assertEqual(redactText("see src/" + secretB64 + " now"), "see [redacted:high-entropy] now", "src/<secret>")
+  assertEqual(redactText("see docs/" + secretB64 + " now"), "see docs/[redacted:high-entropy] now", "docs/<secret>")
+  assertEqual(redactText("see src/" + secretB64 + " now"), "see src/[redacted:high-entropy] now", "src/<secret>")
 }
 
 test "a URL-path token is caught, real paths are not" {
   val hook = "https://discord.com/api/webhooks/1234567890/Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae_-xyz"
   assertEqual(redactText(hook), "https://discord.com/api/webhooks/1234567890/[redacted:high-entropy]", "webhook token")
-  val path = "see src/lib/Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0AeQq/index"
-  assertEqual(redactText(path), path, "a long mixed segment in a lower-case path")
+  assertEqual(redactText("see src/lib/Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0AeQq/index"), "see src/lib/[redacted:high-entropy]/index", "a long mixed segment is judged, the path around it stays")
+  val dir = "ls src/lib/Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0AeQq/"
+  assertEqual(redactText(dir), dir, "a directory path ending in / is a path")
+  val plain = "see src/handlers/sessions/interactions/events/stream/render/helpers"
+  assertEqual(redactText(plain), plain, "an ordinary deep path")
   val ext = "open Zk9QmT3v/Lp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae.md now"
   assertEqual(redactText(ext), ext, "an extension still marks a path")
 }
@@ -67,5 +70,5 @@ test "redaction is idempotent and linear on a large input" {
   }
   val once = redactText(big)
   assertEqual(redactText(once), once, "idempotent")
-  assertEqual(redactTextHits(big).kinds.length.toInt(), 6000, "two hits per line")
+  assertEqualInt(redactTextHits(big).kinds.length.toInt(), 6000, "two hits per line")
 }

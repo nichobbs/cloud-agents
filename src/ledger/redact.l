@@ -517,49 +517,28 @@ func extensionAt(s: in String, stop: in Int): Bool {
   return stop + 1 < s.length.toInt() and charAt(s, stop) == "." and isAlnum(charAt(s, stop + 1))
 }
 
-/// Whether a run containing `/` is a path rather than a standard-base64
-/// secret: it ends in `/`, has an empty segment, is followed by a file
-/// extension, or MOST of its segments read like path components. One accidental
-/// lower-case segment inside a base64 secret (`.../abc/...`) does not make a path.
-func looksLikePath(s: in String, run: in String, stop: in Int): Bool {
-  if run.endsWith("/") or run.contains("//") or extensionAt(s, stop) {
+/// A path or host component that is never part of a secret: three or more
+/// lower-case letters (`docs`, `api`, `com`), a segment shorter than three
+/// characters, or a number.
+func trivialSegment(seg: in String): Bool {
+  if seg.length.toInt() < 3 or isPathWord(seg) {
     return true
   }
-  val segs = run.split("/")
-  var words = 0
   var k = 0
-  while k < segs.length.toInt() {
-    if isPathWord(segs[k]) {
-      words = words + 1
+  while k < seg.length.toInt() {
+    if not isDigit(charAt(seg, k)) {
+      return false
     }
     k = k + 1
   }
-  return words * 2 > segs.length.toInt()
+  return true
 }
 
-/// A long run mixing upper case, lower case and digits. The run is made of
-/// base64 characters including `/`, so a standard-base64 secret is judged
-/// whole; a run that looks like a path is left alone (a long mixed-case segment
-/// of a URL path is judged like any other run, so webhook-style URL tokens are caught). Accepted gaps, kept deliberately:
-/// pure hex of any length (commit SHAs and content hashes are common in
-/// evidence; a hex secret after a secret-named key is still caught by
-/// `secretAssignment`), and runs without all three character classes (for
-/// example lower-case base32 tokens).
-func highEntropy(s: in String, i: in Int): Match {
-  var stop = i
-  while stop < s.length.toInt() and (isRunChar(charAt(s, stop)) or charAt(s, stop) == "/") {
-    stop = stop + 1
-  }
-  if stop - i < 32 {
-    return noMatch()
-  }
-  val run = s.substring(i, stop - i)
-  if run.contains("/") and looksLikePath(s, run, stop) {
-    // A path: its inner segments are not runs of their own.
-    return Match(stop = -1, replacement = "", skip = stop)
-  }
-  if isAllHex(run) or run.startsWith("session_") or run.startsWith("cse_") {
-    return noMatch()
+/// Whether a candidate run is a long mix of upper case, lower case and digits,
+/// and not pure hex or a known id.
+func entropyClass(run: in String): Bool {
+  if run.length.toInt() < 32 or isAllHex(run) or run.startsWith("session_") or run.startsWith("cse_") {
+    return false
   }
   var upper = false
   var lower = false
@@ -572,10 +551,75 @@ func highEntropy(s: in String, i: in Int): Match {
     digit = digit or isDigit(c)
     k = k + 1
   }
-  if upper and lower and digit {
-    return hit(stop, marker + "high-entropy]")
+  return upper and lower and digit
+}
+
+/// A long run mixing upper case, lower case and digits. The run is made of
+/// base64 characters including `/`, so a standard-base64 secret is judged
+/// whole. A run with `/` first sheds the leading and trailing components that
+/// are plainly path or host (`https://example.com/api/webhooks/123/` before a
+/// webhook token, `docs/` before a pasted key): only what remains is judged, and
+/// only that is replaced, so the surrounding path survives. A run that ends in
+/// `/`, has an empty segment, is followed by a file extension, or sheds to
+/// nothing is a path and is left alone. Accepted gaps, kept deliberately: pure
+/// hex of any length (commit SHAs and content hashes are common in evidence; a
+/// hex secret after a secret-named key is still caught by `secretAssignment`),
+/// runs without all three character classes (for example lower-case base32
+/// tokens), and a secret that is the first path segment of a directory listing
+/// (`<secret>/`).
+func highEntropy(s: in String, i: in Int): Match {
+  var stop = i
+  while stop < s.length.toInt() and (isRunChar(charAt(s, stop)) or charAt(s, stop) == "/") {
+    stop = stop + 1
   }
-  return noMatch()
+  if stop - i < 32 {
+    return noMatch()
+  }
+  val run = s.substring(i, stop - i)
+  if not run.contains("/") {
+    if entropyClass(run) {
+      return hit(stop, marker + "high-entropy]")
+    }
+    return noMatch()
+  }
+  // A path: its inner segments are not runs of their own.
+  val isPath = Match(stop = -1, replacement = "", skip = stop)
+  if run.endsWith("/") or run.contains("//") or extensionAt(s, stop) {
+    return isPath
+  }
+  val segs = run.split("/")
+  var lo = 0
+  while lo < segs.length.toInt() and trivialSegment(segs[lo]) {
+    lo = lo + 1
+  }
+  var hi = segs.length.toInt()
+  while hi > lo and trivialSegment(segs[hi - 1]) {
+    hi = hi - 1
+  }
+  if lo >= hi {
+    return isPath
+  }
+  var prefixLen = 0
+  var k = 0
+  while k < lo {
+    prefixLen = prefixLen + segs[k].length.toInt() + 1
+    k = k + 1
+  }
+  var midLen = 0
+  k = lo
+  while k < hi {
+    midLen = midLen + segs[k].length.toInt()
+    if k > lo {
+      midLen = midLen + 1
+    }
+    k = k + 1
+  }
+  val mid = run.substring(prefixLen, midLen)
+  if not entropyClass(mid) {
+    return isPath
+  }
+  val suffixStart = prefixLen + midLen
+  return hit(stop, run.substring(0, prefixLen) + marker + "high-entropy]" + run.substring(suffixStart, run.length.toInt() - suffixStart))
 }
 
 func firstMatch(s: in String, i: in Int, entropy: in Bool): Match {
