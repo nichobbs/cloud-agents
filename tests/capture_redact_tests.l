@@ -181,3 +181,55 @@ test "the three checked-in fixtures are byte-identical with zero detections" {
     i = i + 1
   }
 }
+
+// ── Only src/capture/ may call the verbatim parse (docs/capture-redaction.md §2.2, §9.9) ──
+func filesUnder(dir: in String, depth: in Int): slice[String] {
+  var found: slice[String] = []
+  if depth > 6 {
+    return found
+  }
+  match Std.File.listDir(dir) {
+    case Err(_) -> return found
+    case Ok(entries) -> {
+      var i = 0
+      while i < entries.length.toInt() {
+        val name = entries[i]
+        val path = if name.startsWith(dir) { name } else { dir + "/" + name }
+        if path.endsWith(".l") {
+          found = found.append(path)
+        } else {
+          val inner = filesUnder(path, depth + 1)
+          var k = 0
+          while k < inner.length.toInt() {
+            found = found.append(inner[k])
+            k = k + 1
+          }
+        }
+        i = i + 1
+      }
+      return found
+    }
+  }
+}
+
+test "nothing outside src/capture calls the verbatim parse" {
+  val files = filesUnder("src", 0)
+  assertTrue(files.length.toInt() > 50, "the source tree is listed")
+  var offenders = ""
+  var i = 0
+  while i < files.length.toInt() {
+    val path = files[i]
+    if not path.contains("src/capture/") {
+      match Std.File.read(path) {
+        case Ok(text) -> {
+          if text.contains("parseStreamJsonVerbatim") {
+            offenders = offenders + " " + path
+          }
+        }
+        case Err(_) -> ()
+      }
+    }
+    i = i + 1
+  }
+  assertEqual(offenders, "", "files calling parseStreamJsonVerbatim")
+}

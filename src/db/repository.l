@@ -2210,6 +2210,17 @@ pub func appendSessionEvents(
   return CloudAgents.PgStore.SessionEvents.appendSessionEvents(sessionId, sc, events)
 }
 
+/// `appendSessionEvents` for events that went through redaction: also records, per event, whether
+/// it was redacted, the kinds and counts and the redaction version (docs/capture-redaction.md §3).
+pub func appendSessionEventsRedacted(
+  sessionId: in String,
+  sc: in CloudAgents.Pg.TenantScope,
+  events: in slice[CloudAgents.Capture.CaptureEvent],
+  detections: in slice[CloudAgents.Capture.Detection],
+): Result[Int, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.SessionEvents.appendSessionEventsRedacted(sessionId, sc, events, detections)
+}
+
 /// A session's captured events with seq strictly greater than `afterSeq`,
 /// oldest first — decoded back into CaptureEvents so a reader can
 /// `CloudAgents.Capture.verifyChain` them. Pass "" for "from the beginning":

@@ -134,16 +134,17 @@ ALTER TABLE session_events
   If an original-line fingerprint is ever needed it is an HMAC under a deployment key with a
   key id and an entry in `docs/secret-rotation.md`, as a separate change.
 - **API.** `CaptureEvent` is shared with the vendored bridge, `eventCols` and the endpoint, so it
-  gains no fields. `appendSessionEventsRedacted(sessionId, scope, events, sidecar)` is added
-  next to `appendSessionEvents` (which stays for existing callers and writes version 0).
-  `redacted` is returned by `GET /api/sessions/{id}/events` through a separate query/type, as
-  an additive field (testamur's `CaptureFetch` decodes named fields only); `redacted_kinds` and
-  `redaction_version` are not returned.
-- **Idempotent re-append.** `ON CONFLICT DO NOTHING` plus the payload/hash comparison stays. A
-  re-append after a ruleset change (a mid-run deploy) produces a different redacted payload and
-  the batch is rejected as a conflict (today a logged WARNING). `REDACTION_VERSION` is a
-  constant bumped with any rule change; on a conflict where the stored row's version is lower,
-  the stored row wins and the attempt is logged once.
+  gains no fields. `appendSessionEventsRedacted(sessionId, scope, events, detections)` is added next
+  to `appendSessionEvents` (which stays for existing callers and writes version 0); the store derives
+  each event's `redacted` and `redacted_kinds` from the detections. **The `redacted` field on
+  `GET /api/sessions/{id}/events` is deferred** (a follow-up): the marker is visible in the payload,
+  and no consumer needs the flag yet. `redacted_kinds` and `redaction_version` are never returned.
+- **Idempotent re-append.** Unchanged: `ON CONFLICT DO NOTHING` plus the payload/hash comparison, so
+  a retry of the same redacted batch is a no-op and a divergent payload rejects the batch (#965).
+  `redactionVersion()` is a constant bumped with any rule change; it is recorded per row so a later
+  tool can tell which ruleset produced a payload. A re-append across a ruleset change (a deploy in
+  the middle of a run) can only happen for already-consumed lines, which the poll loop does not
+  re-parse, so no special policy is needed.
 - **Deploy order:** migrate first, then deploy. An old binary writing during the window inserts
   rows with the defaults (`redacted=false`, version 0), which is accurate. No new grant is
   needed (the app role has table-level DML on `session_events`).
@@ -154,13 +155,12 @@ ALTER TABLE session_events
 the seq range, and aggregated `kind:count` pairs. **Never the value, the line, or any
 fingerprint of either.**
 
-- **Aggregated:** one record per poll tick (and one at the final flush), not one per event,
-  and capped (default 20 per session per run; beyond that a single `suppressed=N` summary), so
-  an env-dump run cannot flood the audit table.
-- **Deduped:** recorded only for seqs newly persisted in this call. The poll loop re-parses
-  the same delta when a write fails (#491), so detections for a failed append are held and
-  recorded when the retry persists, or at final flush if it never does (events lost, signal
-  kept: the secret was still present).
+- **Aggregated and capped:** one event per consumed batch (a poll tick, or the final flush), not
+  one per event, and at most 20 per run; past that the run logs one warning and counts silently.
+  The target is `session:<id>;seq:<lo>-<hi>;kinds:<kind>:<count>,...`.
+- **Recorded when the batch is consumed**, which is when the poll loop stops re-parsing it, so a
+  retried stream write cannot record it twice, and a failed `appendSessionEventsRedacted` still
+  records it (the credential was present even if the event was lost).
 - Best-effort, own unit, never changes a run (the `CloudAgents.SecurityEvents` contract);
   `redaction-failed` detections use the same path.
 - The signal is the point: a hit means a credential was in the agent's output. The scrub only

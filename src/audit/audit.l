@@ -54,6 +54,7 @@ pub enum Action {
   case ActWebSessionRevoke
   case ActRunnerCredentials
   case ActRepoMcpTrustChange
+  case ActSecretDetected
 }
 
 pub func actionName(a: in Action): String {
@@ -86,6 +87,7 @@ pub func actionName(a: in Action): String {
     case ActWebSessionRevoke -> "web_session_revoke"
     case ActRunnerCredentials -> "runner_credentials"
     case ActRepoMcpTrustChange -> "repo_mcp_trust_change"
+    case ActSecretDetected -> "secret_detected"
   }
 }
 
@@ -118,7 +120,8 @@ pub func allActions(): slice[Action] {
     ActWebSessionLogout,
     ActWebSessionRevoke,
     ActRunnerCredentials,
-    ActRepoMcpTrustChange
+    ActRepoMcpTrustChange,
+    ActSecretDetected
   ]
 }
 
