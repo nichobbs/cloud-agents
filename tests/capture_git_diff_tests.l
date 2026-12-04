@@ -186,3 +186,10 @@ test "parseUnifiedDiff on an empty or non-diff input yields no files" {
   assertEqualInt(parseUnifiedDiff("").count, 0, "empty diff -> no files")
   assertEqualInt(parseUnifiedDiff("not a diff at all\njust text\n").count, 0, "non-diff text -> no files")
 }
+
+test "a token in a changed file's path is redacted before it becomes a file_change path" {
+  val diff = "diff --git a/notes/ghp_abcdefghijklmnopqrstuvwxyz0123.txt b/notes/ghp_abcdefghijklmnopqrstuvwxyz0123.txt\n--- a/notes/ghp_abcdefghijklmnopqrstuvwxyz0123.txt\n+++ b/notes/ghp_abcdefghijklmnopqrstuvwxyz0123.txt\n@@ -1,1 +1,2 @@\n a\n+b\n"
+  val files = parseUnifiedDiff(diff)
+  assertEqualInt(files.count.toInt(), 1, "one file")
+  assertEqual(files[0].path, "notes/[redacted:github-token].txt", "path is redacted")
+}

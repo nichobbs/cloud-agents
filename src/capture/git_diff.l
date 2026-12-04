@@ -29,6 +29,7 @@ package CloudAgents.Capture.GitDiff
 import Std.Core
 import Std.Collections
 import CloudAgents.Text
+import CloudAgents.Ledger.Redact
 import Testamur.CheckpointFormat.Model
 
 // Decimal value of a one-char string, or -1 when not an ASCII digit. String
@@ -161,7 +162,7 @@ pub func parseUnifiedDiff(diff: in String): List[FileDelta] {
     val line = lines[i]
     if line.startsWith("diff --git ") {
       if haveFile {
-        files.add(FileDelta(path = curPath, beforeSha256 = None, afterSha256 = None, hunks = curHunks))
+        files.add(FileDelta(path = redactPath(curPath), beforeSha256 = None, afterSha256 = None, hunks = curHunks))
       }
       curPath = pathFromDiffGit(line)
       curHunks = newList()
@@ -198,7 +199,7 @@ pub func parseUnifiedDiff(diff: in String): List[FileDelta] {
     i = i + 1
   }
   if haveFile {
-    files.add(FileDelta(path = curPath, beforeSha256 = None, afterSha256 = None, hunks = curHunks))
+    files.add(FileDelta(path = redactPath(curPath), beforeSha256 = None, afterSha256 = None, hunks = curHunks))
   }
   return files
 }
