@@ -471,6 +471,33 @@ if [ -n "${GITHUB_TOKEN:-}" ]; then
     git config --global push.autoSetupRemote true
 fi
 
+# clone_into_workspace URL BRANCH DIR: `git clone` into DIR, tolerating DIR already holding stray
+# non-git files (#1345: a core dump baked into an earlier image seeded volumes with a lone `core`, and
+# a plain clone refuses "destination path already exists and is not an empty directory"). An empty or
+# missing DIR gets a plain clone. Otherwise clone beside the strays (inside DIR, removed afterwards),
+# move only the `.git` directory in, and `reset --hard` to populate the tree: stray files are kept,
+# except that a tracked file of the same name is replaced by the repository's copy.
+# (scripts/test-entrypoint-clone.sh extracts and runs this function.)
+# BEGIN clone_into_workspace
+clone_into_workspace() {
+    local url="$1" branch="$2" dest="$3"
+    if [ ! -d "$dest" ] || [ -z "$(ls -A "$dest" 2>/dev/null)" ]; then
+        git clone "$url" --branch "$branch" "$dest"
+        return
+    fi
+    echo "entrypoint: ${dest} is not empty and has no .git; cloning beside the existing files" >&2
+    local tmp
+    tmp="$(mktemp -d "${dest}/.clone-tmp.XXXXXX")" || return 1
+    if ! git clone "$url" --branch "$branch" "${tmp}/repo"; then
+        rm -rf "$tmp"
+        return 1
+    fi
+    mv "${tmp}/repo/.git" "${dest}/.git"
+    rm -rf "$tmp"
+    git -C "$dest" reset --hard -q
+}
+# END clone_into_workspace
+
 # Clone the repository on first run; reuse the volume afterwards.
 if [ ! -d /workspace/.git ]; then
     if [ "${CLOUD_AGENTS_OBSERVER:-0}" = "1" ]; then
@@ -485,7 +512,7 @@ if [ ! -d /workspace/.git ]; then
             exit 64
         fi
         echo "entrypoint: cloning ${REPO_URL} (${BRANCH})" >&2
-        git clone "${REPO_URL}" --branch "${BRANCH}" /workspace
+        clone_into_workspace "${REPO_URL}" "${BRANCH}" /workspace
     fi
 fi
 

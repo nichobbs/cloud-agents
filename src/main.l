@@ -193,9 +193,6 @@ func headerOf(req: in Web.Request, name: in String): String {
   }
 }
 
-/// `admitRequest` with the request's cookie, Origin and CSRF facts. A request with no
-/// `Authorization` bearer and a browser-session cookie is authenticated by the session
-/// (docs/browser-sessions.md); every request that carries a bearer is exactly as it was.
 /// An environment variable's value, or "" when unset.
 func envText(name: in String): String {
   val v = Env.GetEnvironmentVariable(name)
@@ -205,6 +202,9 @@ func envText(name: in String): String {
   return v
 }
 
+/// `admitRequest` with the request's cookie, Origin and CSRF facts. A request with no
+/// `Authorization` bearer and a browser-session cookie is authenticated by the session
+/// (docs/browser-sessions.md); every request that carries a bearer is exactly as it was.
 pub func admitRequestFull(
   method: in String,
   path: in String,
