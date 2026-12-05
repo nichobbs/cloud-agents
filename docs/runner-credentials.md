@@ -549,3 +549,8 @@ no-profile run's environment contains no credential it was not granted.
   (GitHub's docs show `token`/`Bearer`; only the fake was exercised).
 - The Docker-package call site (a `@test_module` cannot reach `CloudAgents.Docker`): the
   decision logic is in tested packages; the wiring is verified by reading and a build.
+
+**Per-tenant Apps and renewal.** A renewal mints through the same candidates as the start of the run, in the
+same order: the organisation's own App (`tenant_github_apps`), then the platform App. Only a coverage failure
+(`no_installation`, `not_covered`) moves on to the next; any other failure stops there (`502 mint_failed`), and
+an organisation App that cannot be read refuses the renewal (`500 unavailable`) rather than using the platform App.

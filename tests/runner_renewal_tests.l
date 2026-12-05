@@ -240,8 +240,12 @@ func world(source: in String, running: in Bool): World {
   return w
 }
 
+func noTenantApp(): Option[TenantApp] {
+  return None
+}
+
 func renew(w: in World, now: in Long): RenewOutcome {
-  return renewRunTokenWith(FakePort(), app(), w.sessionId, w.sc, now)
+  return renewRunTokenWith(FakePort(), noTenantApp(), app(), w.sessionId, w.sc, now)
 }
 
 func grants(w: in World): slice[CloudAgents.PgStore.CredentialGrants.StoredGrant] {
@@ -515,9 +519,24 @@ test "no configured App: 409 and nothing minted" {
   }
   val w = world("app_token", true)
   val none: Option[AppConfig] = None
-  val res = renewRunTokenWith(FakePort(), none, w.sessionId, w.sc, nearExpiry)
+  val res = renewRunTokenWith(FakePort(), noTenantApp(), none, w.sessionId, w.sc, nearExpiry)
   assertEqual(refusedCode(res), "app_not_configured", "the code")
   assertEqualInt(refusedStatus(res), 409, "the status")
+}
+
+test "an organisation's own App renews a run when the platform has none" {
+  if not live() {
+    return
+  }
+  val w = world("app_token", true)
+  val none: Option[AppConfig] = None
+  val tenant: Option[TenantApp] = Some(value = TenantApp(cfg = AppConfig(appId = "777", keyPem = testKey), requireTokens = false))
+  val res = renewRunTokenWith(FakePort(), tenant, none, w.sessionId, w.sc, nearExpiry)
+  match res {
+    case Renewed(token, _) -> assertEqual(token, "ghs_RENEWED_1", "minted through the organisation's App")
+    case _ -> assertTrue(false, "expected a renewal, got " + refusedCode(res))
+  }
+  assertEqualInt(mintCount(), 1, "one mint")
 }
 
 test "a renewal row is never the base grant request_secret reads" {
@@ -564,7 +583,7 @@ test "the callback handler authenticates the bearer and answers a vault run 409"
 /// blocking calls would run inline inside `spawn`, one caller after another, and never overlap.
 async func renewAsync(sessionId: in String, sc: in CloudAgents.Pg.TenantScope, now: in Long): String {
   await Std.Task.delay(20)
-  return refusedCode(renewRunTokenWith(FakePort(), app(), sessionId, sc, now))
+  return refusedCode(renewRunTokenWith(FakePort(), noTenantApp(), app(), sessionId, sc, now))
 }
 
 func countOf(codes: in slice[String], code: in String): Int {

@@ -490,6 +490,7 @@ func recordRenewalEvent(
 /// read of the run's grant rows, the decision, the mint and the recording happen under it.
 func renewHeld(
   port: in CloudAgents.GitHubApp.GitHubPort,
+  tenantApp: in Option[TenantApp],
   app: in Option[CloudAgents.GitHubApp.AppConfig],
   sessionId: in String,
   sc: in CloudAgents.Pg.TenantScope,
@@ -550,13 +551,43 @@ func renewHeld(
     }
     return RenewRefused(status = decision.status, code = decision.code, message = decision.message, retryAfter = decision.retryAfterSeconds)
   }
-  val cfg = match app {
-    case Some(c) -> c
-    case None -> return refusedRenewal(409, "app_not_configured", "the GitHub App is not configured on this server, so the run's token cannot be renewed")
+  // The same candidates, in the same order, as the start of the run: the organisation's own App,
+  // then the platform App. Only a coverage failure moves on; any other failure stops there.
+  var cands: slice[CloudAgents.GitHubApp.AppConfig] = []
+  match tenantApp {
+    case Some(t) -> {
+      cands = cands.append(t.cfg)
+    }
+    case None -> ()
+  }
+  match app {
+    case Some(c) -> {
+      cands = cands.append(c)
+    }
+    case None -> ()
+  }
+  if cands.length == 0 {
+    return refusedRenewal(409, "app_not_configured", "no GitHub App is configured for this run, so its token cannot be renewed")
   }
   val refs = CloudAgents.RunnerCredentials.namesFromJsonArray(grant.appRepos)
   val plan = CloudAgents.RunnerCredentials.planFromRefs(refs)
-  val minted = CloudAgents.GitHubApp.mintForRepos(port, cfg, plan, nowSeconds)
+  var minted = CloudAgents.GitHubApp.mintForRepos(port, cands[0], plan, nowSeconds)
+  var ci = 1
+  while ci < cands.length {
+    match minted {
+      case MintFailed(kind, _) -> {
+        if kind == "no_installation" or kind == "not_covered" {
+          minted = CloudAgents.GitHubApp.mintForRepos(port, cands[ci], plan, nowSeconds)
+        } else {
+          ci = cands.length
+        }
+      }
+      case _ -> {
+        ci = cands.length
+      }
+    }
+    ci = ci + 1
+  }
   match minted {
     case MintFailed(_, message) -> {
       recordRenewalEvent(sc.tenantId, sc.userId, sessionId, runSeq, "mint_failed", CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsNone)
@@ -637,6 +668,7 @@ func takeRenewalLease(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): 
 /// lease in the same transaction, and no database connection is held across the mint.
 pub func renewRunTokenWith(
   port: in CloudAgents.GitHubApp.GitHubPort,
+  tenantApp: in Option[TenantApp],
   app: in Option[CloudAgents.GitHubApp.AppConfig],
   sessionId: in String,
   sc: in CloudAgents.Pg.TenantScope,
@@ -661,7 +693,7 @@ pub func renewRunTokenWith(
       retryAfter = renewalInProgressRetrySeconds
     )
   }
-  val outcome = renewHeld(port, app, sessionId, sc, nowSeconds, token)
+  val outcome = renewHeld(port, tenantApp, app, sessionId, sc, nowSeconds, token)
   // Already consumed on a recorded renewal (then a no-op); otherwise freed now so the next
   // legitimate renewal is not blocked until the lease expires. A failure here only delays that.
   match CloudAgents.PgStore.CredentialGrants.releaseRenewalLease(sessionId, sc, token) {
@@ -680,7 +712,19 @@ pub func renewRunToken(sessionId: in String, sc: in CloudAgents.Pg.TenantScope):
       None
     }
   }
+  // The organisation's own App, if it set one; one that cannot be read refuses the renewal
+  // rather than falling back to the platform App.
+  val tenantRow = match CloudAgents.Repository.tenantGithubApp(sc) {
+    case Ok(v) -> v
+    case Err(e) -> return refusedRenewal(500, "unavailable", "the organisation's GitHub App configuration could not be read")
+  }
+  val tenantApp = match tenantRow {
+    case Some(t) -> Some(value = TenantApp(
+      cfg = CloudAgents.GitHubApp.AppConfig(appId = t.appId, keyPem = t.keyPem), requireTokens = t.requireTokens
+    ))
+    case None -> None
+  }
   return renewRunTokenWith(
-    CloudAgents.GitHubApp.RealGitHubPort(), app, sessionId, sc, CloudAgents.Repository.nowMillisLong() / 1000.toLong()
+    CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, app, sessionId, sc, CloudAgents.Repository.nowMillisLong() / 1000.toLong()
   )
 }
