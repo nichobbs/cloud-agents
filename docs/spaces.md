@@ -120,7 +120,14 @@ new text in `proposedBody` (required for `plan_change` and `contract_change`,
 see `validateProposal`).
 
 - The owner decides with `decision` `approved` or `rejected` and a **required,
-  non-blank reason**, stored with the decision and returned.
+  non-blank reason**, stored with the decision and returned. An **approval must
+  also quote `reviewedHash`**, the proposal's `contentHash` (SHA-256 over its kind,
+  title, detail, options, recommendation and proposed body, derived on read and
+  never stored). A client can only learn it by fetching the proposal, so no
+  approval is made unseen; a missing or stale hash is **409**, an unknown
+  proposal 404. A rejection needs no hash. It is an acknowledgement of content,
+  not proof that a person read it (a GET cannot record a view: no GET route may
+  change state).
 - Deciding is serialised: the space row is locked `FOR UPDATE` and the update is
   `WHERE status = 'open'`, so a proposal is decided at most once and the loser
   gets **409 "Proposal is not open"**. Withdrawn proposals are also 409.
@@ -238,7 +245,7 @@ conflict, 400 a bad request.
 | `GET /api/spaces/{id}/plan` | member | 200 `{approved, latest, versions}` | 404 |
 | `GET /api/spaces/{id}/contract` | member | 200 `{latest, versions}` | 404 |
 | `GET /api/spaces/{id}/proposals?status=` | member | 200 `{proposals:[...]}` | 404, 400 unknown status |
-| `POST /api/spaces/{id}/proposals/{pid}/decide` `{decision, reason}` | owner | 200 decided proposal | 404, 403, 400 (decision, blank reason), 409 not open |
+| `POST /api/spaces/{id}/proposals/{pid}/decide` `{decision, reason, reviewedHash}` | owner | 200 decided proposal | 404, 403, 400 (decision, blank reason), 400 (body without `reviewedHash`), 409 (not open, or an approval without the current `contentHash`), 404 (approving an unknown proposal) |
 | `POST /api/spaces/{id}/proposals/{pid}/withdraw` | owner | 200 `{status:"withdrawn"}` | 404, 403, 409 not open |
 | `GET /api/spaces/{id}/needs-you` | member | 200 `{items:[...]}` | 404 |
 | `GET /api/spaces/{id}/sessions/{sid}/messages` | member | 200 `{messages:[...]}` | 404 (non-member, other space, unknown) |

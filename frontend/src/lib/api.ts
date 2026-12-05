@@ -742,11 +742,13 @@ export const api = {
     return body.proposals ?? [];
   },
 
-  decideProposal: async (id: string, pid: string, decision: 'approved' | 'rejected', reason: string): Promise<Proposal> => {
+  decideProposal: async (
+    id: string, pid: string, decision: 'approved' | 'rejected', reason: string, reviewedHash: string,
+  ): Promise<Proposal> => {
     const res = await apiFetch(`${BASE}/api/spaces/${encodeURIComponent(id)}/proposals/${encodeURIComponent(pid)}/decide`, {
       method: 'POST',
       headers: { ...authHeaders(), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ decision, reason }),
+      body: JSON.stringify({ decision, reason, reviewedHash }),
     });
     if (!res.ok) throw new ApiError(res.status, await errorMessage(res));
     return (await res.json()) as Proposal;

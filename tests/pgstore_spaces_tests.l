@@ -448,7 +448,7 @@ func proposal(spaceId: in String, kind: in String, body: in String, sc: in Cloud
   return CloudAgents.Spaces.Model.Proposal(
     id = "", spaceId = spaceId, kind = kind, status = "", title = "T " + kind, detail = "d",
     optionsJson = "[]", recommendation = "", proposedBody = body, raisedBySession = "sess-1",
-    raisedByUser = sc.userId, decision = "", decidedBy = "", reason = "", createdAt = "", decidedAt = ""
+    raisedByUser = sc.userId, decision = "", decidedBy = "", reason = "", createdAt = "", decidedAt = "", contentHash = ""
   )
 }
 

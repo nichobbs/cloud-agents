@@ -17,7 +17,7 @@ const item = (over: Partial<NeedsYouItem>): NeedsYouItem => ({
 const prop = (over: Partial<Proposal>): Proposal => ({
   id: 'p1', spaceId: 'sp', kind: 'plan_change', status: 'open', title: 'Use Postgres', detail: 'Because of joins',
   optionsJson: '', recommendation: 'Go with Postgres', proposedBody: 'NEW BODY TEXT', raisedBySession: 's1', raisedByUser: '',
-  decision: '', decidedBy: '', reason: '', createdAt: '1', decidedAt: '', ...over,
+  decision: '', decidedBy: '', reason: '', createdAt: '1', decidedAt: '', contentHash: 'hash-' + (over.id ?? 'p1'), ...over,
 });
 
 function renderPanel(
