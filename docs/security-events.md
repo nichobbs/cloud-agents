@@ -267,10 +267,11 @@ through one narrow door instead (migration `0015_security_events_retention`):
   `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` and calls the function up to 10
   times a request (at most 100000 rows), answering `{"retention_days":N,"pruned":P}`
   and printing `AUDIT security_events_pruned ...` when it deleted anything.
-- **The window**: unset or blank is **400 days**. `0` switches pruning off. Any
-  other value must be a whole number of at least 30; text, a sign, a decimal,
-  a number below 30 or an absurdly large one is invalid and **deletes nothing**
-  (a note is logged), so a typo can never shorten the window.
+- **The window**: pruning is **opt-in**. Unset or blank means off (nothing is
+  deleted, so a deploy never destroys audit data); `0` is off too. To turn it on
+  set a whole number of at least 30 (400 days is a sensible start). Text, a sign,
+  a decimal, a number below 30 or an absurdly large one is invalid and **deletes
+  nothing** (a note is logged), so a typo can never shorten the window.
 
 The startup self-check needs no change: it asserts the service role holds no
 table-level `UPDATE`/`DELETE`/`TRUNCATE`, which stays true; a function the role

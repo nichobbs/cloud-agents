@@ -14,6 +14,7 @@ import Std.Environment
 import Std.Testing
 import Std.Uuid
 import Web
+import CloudAgents
 import CloudAgents.Audit
 import CloudAgents.Auth
 import CloudAgents.Db
@@ -24,6 +25,7 @@ import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.SecurityEvents
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.SecurityEvents
+import extern System.Environment as Env
 
 func live(): Bool {
   val ok = CloudAgents.Pg.serviceConfigured() and
@@ -919,7 +921,25 @@ test "the prune function is hardened and the service role still cannot delete di
   assertEqual(LyricDb.dbGetString(rows[0], "v"), "true", "definer, owner-owned, fixed search_path, no PUBLIC execute, service role cannot DELETE")
 }
 
-test "the retention endpoint is operator-only and prunes with the default window" {
+func pruneEnv(value: in String): Unit {
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS", value)
+}
+
+func pruneClearEnv(): Unit {
+  pruneEnv("")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN", "")
+}
+
+func pruneBody(): String {
+  return match CloudAgents.SecurityEvents.pruneHandler() {
+    case Ok(b) -> b
+    case Err(_) -> panic("the operator may run the retention job")
+  }
+}
+
+test "the retention endpoint is operator-only; with a window set it prunes, with none set it deletes nothing" {
   if not live() {
     return
   }
@@ -927,16 +947,71 @@ test "the retention endpoint is operator-only and prunes with the default window
   seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(500))
   seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(100))
   actAs(newUser("plain"), "", "github_oauth")
+  pruneEnv("400")
   match CloudAgents.SecurityEvents.pruneHandler() {
     case Ok(_) -> panic("a non-operator must not run the retention job")
     case Err(_) -> ()
   }
   assertEqualInt(markerRows(marker), 2, "nothing was deleted for a non-operator")
   CloudAgents.Auth.setCurrentUserId(CloudAgents.Auth.operatorUserId())
-  val body = match CloudAgents.SecurityEvents.pruneHandler() {
-    case Ok(b) -> b
-    case Err(_) -> panic("the operator may run the retention job")
-  }
-  assertTrue(body.contains("\"retention_days\":400"), "the documented default window: " + body)
+  // Opt-in: with no window configured (unset, blank, 0, invalid, below the floor) nothing is deleted.
+  pruneEnv("")
+  assertTrue(pruneBody().contains("\"retention_days\":0,\"pruned\":0"), "unset: pruning is off")
+  pruneEnv("   ")
+  assertTrue(pruneBody().contains("\"retention_days\":0,\"pruned\":0"), "blank: pruning is off")
+  pruneEnv("0")
+  assertTrue(pruneBody().contains("\"pruned\":0"), "0: pruning is off")
+  pruneEnv("abc")
+  assertTrue(pruneBody().contains("\"pruned\":0"), "invalid: nothing deleted")
+  pruneEnv("29")
+  assertTrue(pruneBody().contains("\"pruned\":0"), "below the floor: nothing deleted")
+  assertEqualInt(markerRows(marker), 2, "no row was deleted while pruning was off")
+  pruneEnv("400")
+  val body = pruneBody()
+  pruneClearEnv()
+  assertTrue(body.contains("\"retention_days\":400"), "the configured window: " + body)
   assertEqualInt(markerRows(marker), 1, "the 500-day row went, the 100-day row stayed")
+}
+
+test "POST /api/maintenance/prune-security-events: admission by credential, then the handler's answer" {
+  if not live() {
+    return
+  }
+  val path = "/api/maintenance/prune-security-events"
+  val maintToken = "MAINT-TOKEN-FIXTURE-0123456789-" + uid()
+  val opToken = "OP-FIXTURE-" + uid()
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", opToken)
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN", maintToken)
+  val src = "203.0.113.230-" + uid().substring(0, 8)
+  // Anonymous and wrong credentials are refused before the handler runs.
+  assertEqualInt(refusedStatus(CloudAgents.admitRequest("POST", path, "", "", src, "poller/1")), 401, "anonymous refused")
+  assertEqualInt(refusedStatus(CloudAgents.admitRequest("POST", path, "Bearer WRONG-FIXTURE", "", src, "poller/1")), 401, "wrong bearer refused")
+  // With the scoped token set, the operator token is not accepted on maintenance routes.
+  assertEqualInt(refusedStatus(CloudAgents.admitRequest("POST", path, "Bearer " + opToken, "", src, "poller/1")), 401, "operator token refused while a maintenance token is set")
+  // The maintenance token (the poller's only credential) is admitted and acts as the operator identity.
+  val marker = "ret4-" + uid()
+  seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(500))
+  assertEqualInt(refusedStatus(CloudAgents.admitRequest("POST", path, "Bearer " + maintToken, "", src, "poller/1")), 0, "the maintenance token is admitted")
+  assertEqual(CloudAgents.Auth.currentUserId(), CloudAgents.Auth.operatorUserId(), "and acts as the operator identity")
+  pruneEnv("")
+  assertEqual(pruneBody(), "{\"retention_days\":0,\"pruned\":0}", "pruning off: the documented answer")
+  assertEqualInt(markerRows(marker), 1, "pruning off deleted nothing")
+  pruneEnv("400")
+  val on = pruneBody()
+  pruneClearEnv()
+  assertTrue(on.startsWith("{\"retention_days\":400,\"pruned\":"), "pruning on: the documented shape: " + on)
+  assertEqualInt(markerRows(marker), 0, "the 500-day row was pruned")
+  // An ordinary identity reaching the handler is refused (a non-operator cannot prune).
+  actAs(newUser("plain2"), "", "github_oauth")
+  match CloudAgents.SecurityEvents.pruneHandler() {
+    case Ok(_) -> panic("a non-operator must not prune")
+    case Err(e) -> assertEqualInt(e.status, 401, "a non-operator identity is refused")
+  }
+}
+
+func refusedStatus(r: in Option[Web.ApiError]): Int {
+  return match r {
+    case None -> 0
+    case Some(e) -> e.status
+  }
 }

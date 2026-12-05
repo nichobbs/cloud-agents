@@ -552,21 +552,16 @@ pub func minRetentionDays(): Int {
   return 30
 }
 
-/// The window used when `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` is unset.
-pub func defaultRetentionDays(): Int {
-  return 400
-}
-
 /// The retention window in days for the configured text, `0` meaning "do not
-/// delete anything". Unset or blank is the documented default (400 days); `0` is the
-/// explicit opt-out; anything else that is not a whole number of at least
-/// `minRetentionDays()` (text, a sign, a decimal, a number too large to be
-/// sensible) is INVALID and deletes nothing, so a typo can never shorten the
-/// window or purge the trail.
+/// delete anything". Pruning is OPT-IN for an append-only audit trail: unset or
+/// blank is `0` (keep everything), as is an explicit `0`. Only a whole number of
+/// at least `minRetentionDays()` turns pruning on; anything else (text, a sign,
+/// a decimal, a number below the floor or too large to be sensible) is INVALID
+/// and deletes nothing, so a typo can never shorten the window or purge the trail.
 pub func retentionDaysFrom(raw: in String): Int {
   val t = raw.trim()
   if t.length.toInt() == 0 {
-    return defaultRetentionDays()
+    return 0
   }
   if t.length.toInt() > 5 {
     return 0

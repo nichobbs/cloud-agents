@@ -330,8 +330,8 @@ bearer or a body. Read it at `GET /api/security-events` (operator: all; org
 owner or admin: their org) and `/api/security-events/detections`. Retention: the
 operator-polled `POST /api/maintenance/prune-security-events` calls the owner-owned
 `SECURITY DEFINER` function `prune_security_events` (migration `0015`; never younger than
-30 days, 10000 rows a call) with `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` (default 400,
-`0` or invalid = keep everything); the service role itself still cannot delete.
+30 days, 10000 rows a call) with `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` (opt-in: unset,
+blank, `0` or invalid = keep everything; set e.g. 400 to turn it on); the service role itself still cannot delete.
 
 **Feature spaces** (`docs/spaces.md`): a shared workspace for several sessions around one
 plan, contract and decision queue (`/api/spaces`, `CloudAgents.PgStore.Spaces`,

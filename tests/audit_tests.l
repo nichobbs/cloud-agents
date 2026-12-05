@@ -256,9 +256,9 @@ test "detection parameters have documented defaults and hard ranges" {
 }
 
 // ─── Retention window ────────────────────────────────────────────────────────
-test "the retention window defaults, can be switched off, and an invalid value deletes nothing" {
-  assertEqualInt(retentionDaysFrom(""), 400, "unset is the documented default")
-  assertEqualInt(retentionDaysFrom("  "), 400, "blank is unset")
+test "the retention window is opt-in, can be switched off, and an invalid value deletes nothing" {
+  assertEqualInt(retentionDaysFrom(""), 0, "unset is off: pruning is opt-in")
+  assertEqualInt(retentionDaysFrom("  "), 0, "blank is unset, so off")
   assertEqualInt(retentionDaysFrom("90"), 90, "a number of days")
   assertEqualInt(retentionDaysFrom(" 365 "), 365, "surrounding space is ignored")
   assertEqualInt(retentionDaysFrom("30"), 30, "the floor itself is allowed")
