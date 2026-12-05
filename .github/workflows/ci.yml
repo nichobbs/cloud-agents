@@ -99,6 +99,8 @@ jobs:
             scripts/test-register-callbacks-mcp.sh \
             scripts/test-repo-mcp-trust.sh \
             docker/repo-mcp-trust.sh \
+            docker/github-credential-helper.sh \
+            scripts/test-github-credential-helper.sh \
             scripts/check-docker-proxy.sh \
             scripts/check-git-credential-scope.sh \
             scripts/test-restore-claude-credentials.sh \
@@ -227,6 +229,11 @@ jobs:
       - name: Test the Docker proxy
         run: python3 -m unittest test_policy test_proxy
         working-directory: deploy/docker-proxy
+
+      # docker/github-credential-helper.sh (git's credential helper in every runner: renews the run's GitHub
+      # App token through the callback endpoint, falls back to GITHUB_TOKEN). Fake endpoint, no Docker.
+      - name: Test the GitHub credential helper
+        run: ./scripts/test-github-credential-helper.sh
 
       # docker/repo-mcp-trust.sh (a cloned repository's .mcp.json is not trusted unless the session says so).
       - name: Test repository MCP trust rendering
