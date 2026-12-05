@@ -1866,6 +1866,18 @@ impl Web.Handler for RouteReportProgress {
   }
 }
 
+record RouteGithubToken {
+}
+
+impl Web.Handler for RouteGithubToken {
+  func handle(req: in Web.Request): Web.Response {
+    return match CloudAgents.Callbacks.renewGithubTokenHandler(pparam(req, "id"), callbackAuthHeader(req)) {
+      case Ok(body) -> Web.withResponseHeader(jsonResp(200, body), "Cache-Control", "no-store")
+      case Err(e) -> refusalResponse(e)
+    }
+  }
+}
+
 // ─── Phase 6 §7 v2 tools: request_secret / report_artifact routes
 // (callbacks.l) ────────────────────────────────────────────────────────────────
 record RouteCreateSecretRequest {
@@ -3319,6 +3331,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/sessions/{id}/callbacks/question/{rid}", RouteGetUserQuestion())
   router = Web.addPost(router, "/api/sessions/{id}/callbacks/question/{rid}/answer", RouteAnswerUserQuestion())
   router = Web.addPost(router, "/api/sessions/{id}/callbacks/progress", RouteReportProgress())
+  // Runner GitHub token renewal: the git credential helper in the container asks for a fresh
+  // App installation token before the run's current one expires (docs/runner-credentials.md).
+  router = Web.addPost(router, "/api/sessions/{id}/callbacks/github-token", RouteGithubToken())
   router = Web.addGet(router, "/api/sessions/{id}/callbacks/pending", RouteListPendingCallbacks())
 
   // Phase 6 §7 v2 tools: request_secret (create/poll/answer), report_artifact

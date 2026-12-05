@@ -254,6 +254,24 @@ test "a full table reports the token was not kept instead of dropping it silentl
   }
 }
 
+test "a renewal swaps the session's newest stashed token and revokes the one it replaces" {
+  val gh = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204)
+  assertEqual(swapRunTokenWith(gh, "s-swap-none", "ghs_NEWER_TOKEN"), "untracked", "nothing stashed: nothing to revoke")
+  assertTrue(stashRunToken("s-swap", "run-a", secretToken), "stashed")
+  // The fake accepts a revoke only of secretToken, so "swapped" proves the OLD token was the one revoked.
+  assertEqual(swapRunTokenWith(gh, "s-swap", "ghs_NEWER_TOKEN"), "swapped", "the old token was revoked")
+  // The stash now holds the newer token: the fake refuses to revoke it, which the end path reports as failed.
+  assertEqual(revokeRunTokenWith(gh, "s-swap", "run-a"), "failed", "the run's end revokes the newer token, not the old one")
+  assertEqual(swapRunTokenWith(gh, "s-swap", "ghs_EVEN_NEWER"), "untracked", "after the run ends the session has nothing to swap")
+}
+
+test "a failed revoke of the replaced token is reported but the swap stands" {
+  val gh = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 500)
+  assertTrue(stashRunToken("s-swap-fail", "run-a", secretToken), "stashed")
+  assertEqual(swapRunTokenWith(gh, "s-swap-fail", "ghs_NEWER_TOKEN"), "swapped_revoke_failed", "the old token could not be revoked")
+  val _ = revokeRunTokenWith(gh, "s-swap-fail", "run-a")
+}
+
 test "the startup warns when a switch is set to something other than 1" {
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_APP_ID", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY", "")

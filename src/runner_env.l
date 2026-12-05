@@ -168,6 +168,17 @@ pub func withRepoToken(envs: in slice[String], appToken: in String): slice[Strin
   return envs
 }
 
+/// `CLOUD_AGENTS_GITHUB_TOKEN_EXPIRES_AT_EPOCH`: when the run's App token (`GITHUB_TOKEN`) stops
+/// working, in epoch seconds. Present only for an App token: it tells the runner's credential
+/// helper to renew near that time (docs/runner-credentials.md "Renewal"). A vault token has no
+/// expiry we know of, so no variable is set and the helper never asks for a renewal.
+pub func withRepoTokenExpiry(envs: in slice[String], expiresAtEpoch: in Long): slice[String] {
+  if expiresAtEpoch > 0.toLong() {
+    return envs.append("CLOUD_AGENTS_GITHUB_TOKEN_EXPIRES_AT_EPOCH=" + toString(expiresAtEpoch))
+  }
+  return envs
+}
+
 // ─── Repository MCP trust (docs/runner-isolation.md) ─────────────────────────
 /// Whether a session trusts the cloned repository's own `.mcp.json`. `setting` is the
 /// deployment's `CLOUD_AGENTS_REPO_MCP_TRUST`: `""` or `profile` (the default: the profile's

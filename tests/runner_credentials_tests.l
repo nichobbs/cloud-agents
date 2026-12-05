@@ -450,3 +450,89 @@ test "selectCredentials never injects a reserved name, even one the vault still 
   assertEqual(sel.names[1], "GITHUB_TOKEN", "second kept")
   assertEqual(sel.values[1], "d", "values stay parallel")
 }
+
+// ─── Renewal (docs/runner-credentials.md "Renewal") ──────────────────────────
+val renewNow: Long = 1700000000.toLong()
+
+func decide(source: in String, mode: in String, granted: in slice[String], expiresAt: in String, renewals: in Int, now: in Long): RenewalDecision {
+  return renewalDecision(source, mode, "claude", granted, expiresAt, renewals, now)
+}
+
+test "renewal is allowed for an App-token run whose token is inside the window" {
+  val granted: slice[String] = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]
+  // Expires in 600 s: inside the 900 s window.
+  val d = decide("app_token", "default", granted, "2023-11-14T22:23:20Z", 0, renewNow)
+  assertTrue(d.allowed, "allowed: " + d.message)
+  assertEqual(d.code, "ok", "ok")
+  // Already expired: allowed too (the token is gone, renewal is the remedy).
+  assertTrue(decide("app_token", "default", granted, "2023-11-14T22:00:00Z", 0, renewNow).allowed, "expired token renews")
+  // An unreadable expiry does not block (the count bound still applies).
+  assertTrue(decide("app_token", "default", granted, "", 0, renewNow).allowed, "unknown expiry renews")
+}
+
+test "renewal too early is 429 with the wait until the window opens" {
+  val granted: slice[String] = ["GITHUB_TOKEN"]
+  val d = decide("app_token", "default", granted, "2023-11-14T23:13:20Z", 0, renewNow)
+  assertFalse(d.allowed, "3600 s left: too early")
+  assertEqualInt(d.status, 429, "429")
+  assertEqual(d.code, "too_early", "code")
+  assertEqualInt(d.retryAfterSeconds, 3600 - renewalWindowSeconds, "retry after the window opens")
+  // Exactly at the window edge it is allowed.
+  assertTrue(decide("app_token", "default", granted, "2023-11-14T22:28:20Z", 0, renewNow).allowed, "900 s left: allowed")
+  assertFalse(decide("app_token", "default", granted, "2023-11-14T22:28:21Z", 0, renewNow).allowed, "901 s left: not yet")
+}
+
+test "renewal is bounded per run" {
+  val granted: slice[String] = ["GITHUB_TOKEN"]
+  assertTrue(decide("app_token", "default", granted, "", maxRenewalsPerRun - 1, renewNow).allowed, "the last one is allowed")
+  val d = decide("app_token", "default", granted, "", maxRenewalsPerRun, renewNow)
+  assertFalse(d.allowed, "past the cap")
+  assertEqualInt(d.status, 403, "403")
+  assertEqual(d.code, "limit_reached", "code")
+  assertEqualInt(maxRenewalsPerRun, 24, "the documented bound")
+  assertEqualInt(renewalWindowSeconds, 900, "the documented window")
+}
+
+test "a vault-token or no-token run is not renewable (409), whatever else is true" {
+  val granted: slice[String] = ["GITHUB_TOKEN"]
+  for source in ["vault", "none", "request_secret"] {
+    val d = decide(source, "default", granted, "", 0, renewNow)
+    assertFalse(d.allowed, source)
+    assertEqualInt(d.status, 409, source + " is 409")
+    assertEqual(d.code, "not_renewable", source + " code")
+    assertTrue(d.message.contains("vault GITHUB_TOKEN"), "the body tells the helper to keep its token: " + d.message)
+  }
+}
+
+test "renewal follows the credential policy: a profile that does not grant GITHUB_TOKEN is refused" {
+  val withIt: slice[String] = ["GITHUB_TOKEN", "OPENAI_API_KEY"]
+  val without: slice[String] = ["OPENAI_API_KEY"]
+  assertTrue(decide("app_token", "profile", withIt, "", 0, renewNow).allowed, "a profile that grants it renews")
+  val d = decide("app_token", "profile", without, "", 0, renewNow)
+  assertFalse(d.allowed, "a profile that does not grant it never renews")
+  assertEqualInt(d.status, 403, "403")
+  assertEqual(d.code, "not_permitted", "code")
+}
+
+test "a renewal's repositories are exactly the base grant's, and an unusable ref is not coverable" {
+  val refs: slice[String] = ["acme/web", "acme/api"]
+  val p = planFromRefs(refs)
+  assertTrue(p.coverable, "coverable")
+  assertEqual(p.owner, "acme", "owner")
+  assertEqual(p.refs[0], "acme/web", "first")
+  assertEqual(p.refs[1], "acme/api", "second")
+  val mixed: slice[String] = ["acme/web", "other/api"]
+  assertFalse(planFromRefs(mixed).coverable, "two owners")
+  val bad: slice[String] = ["not a repo"]
+  assertFalse(planFromRefs(bad).coverable, "garbage")
+  val none: slice[String] = []
+  assertFalse(planFromRefs(none).coverable, "empty")
+}
+
+test "the renewal response has the token, the RFC 3339 expiry and the epoch, and nothing else" {
+  assertEqual(
+    renewalResponseJson("ghs_x", "2023-11-14T23:13:20Z"),
+    "{\"token\":\"ghs_x\",\"expiresAt\":\"2023-11-14T23:13:20Z\",\"expiresAtEpoch\":1700003600}",
+    "the whole body"
+  )
+}

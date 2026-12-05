@@ -16,6 +16,10 @@ import CloudAgents.Db
 import CloudAgents.GitHubApp
 import CloudAgents.KeyCache
 import CloudAgents.PgStore.CredentialGrants
+import CloudAgents.PgStore.Freezes
+import CloudAgents.PgStore.Sessions
+import CloudAgents.Pg
+import CloudAgents.Repository
 import CloudAgents.RunnerCredentials
 import CloudAgents.SecurityEvents
 import Std.Uuid
@@ -239,18 +243,41 @@ pub func recordRunGrant(
 /// (or after a restart) is not revoked here; its token simply expires within the hour.
 protected type RunTokens {
   var table: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
+  /// session id -> the run key of its newest stashed run, so a renewal (which knows only the
+  /// session) finds the token to swap. Only the newest run of a session can renew: a new run
+  /// mints a new callback token, so an older run's container no longer authenticates.
+  var latest: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
   /// False when the table is full and the token was NOT kept (so it is never revoked early).
-  entry put(key: in String, token: in String): Bool {
+  entry put(key: in String, sessionId: in String, runKey: in String, token: in String): Bool {
     if CloudAgents.KeyCache.countIn(table) < 2000 {
       CloudAgents.KeyCache.putTextIn(table, key, token)
+      CloudAgents.KeyCache.putTextIn(latest, sessionId, runKey)
       return true
     }
     return false
   }
-  entry take(key: in String): String {
+  entry take(key: in String, sessionId: in String, runKey: in String): String {
     val t = CloudAgents.KeyCache.textIn(table, key)
     CloudAgents.KeyCache.forgetIn(table, key)
+    if CloudAgents.KeyCache.textIn(latest, sessionId) == runKey {
+      CloudAgents.KeyCache.forgetIn(latest, sessionId)
+    }
     return t
+  }
+  /// Replace the newest run's token of `sessionId` with `token`; returns the previous token
+  /// ("" when the session has no stashed run, e.g. after an API restart).
+  entry swapLatest(sessionId: in String, token: in String): String {
+    val runKey = CloudAgents.KeyCache.textIn(latest, sessionId)
+    if runKey.length == 0 {
+      return ""
+    }
+    val key = sessionId + "/" + runKey
+    val previous = CloudAgents.KeyCache.textIn(table, key)
+    if previous.length == 0 {
+      return ""
+    }
+    CloudAgents.KeyCache.putTextIn(table, key, token)
+    return previous
   }
 }
 
@@ -269,7 +296,7 @@ func runTokenKey(sessionId: in String, runKey: in String): String {
 /// revoke it. Returns false (after a log line without the token) when the table is full:
 /// that token is not revoked early, it expires on its own.
 pub func stashRunToken(sessionId: in String, runKey: in String, token: in String): Bool {
-  val kept = runTokens.put(runTokenKey(sessionId, runKey), token)
+  val kept = runTokens.put(runTokenKey(sessionId, runKey), sessionId, runKey, token)
   if not kept {
     println("WARNING: run-token table is full (2000); the GitHub App token of a run of session " + sessionId + " will not be revoked at its end (it expires on its own)")
   }
@@ -281,7 +308,7 @@ pub func stashRunToken(sessionId: in String, runKey: in String, token: in String
 pub func revokeRunTokenWith(
   port: in CloudAgents.GitHubApp.GitHubPort, sessionId: in String, runKey: in String
 ): String {
-  val token = runTokens.take(runTokenKey(sessionId, runKey))
+  val token = runTokens.take(runTokenKey(sessionId, runKey), sessionId, runKey)
   if token.length.toInt() == 0 {
     return "none"
   }
@@ -300,15 +327,15 @@ pub func revokeRunToken(sessionId: in String, runKey: in String): String {
 }
 
 // ─── request_secret ──────────────────────────────────────────────────────────
-/// The base grant of the run now in progress for `sessionId` (the latest row that is not a
-/// request_secret row), if any.
+/// The base grant of the run now in progress for `sessionId` (the latest row that is neither a
+/// request_secret nor a renewal row), if any.
 func currentRunGrant(
   sessionId: in String, tenantId: in String
 ): Result[Option[CloudAgents.PgStore.CredentialGrants.StoredGrant], CloudAgents.Db.DbError] {
   val rows = CloudAgents.PgStore.CredentialGrants.listForSession(sessionId, tenantId)?
   var found: Option[CloudAgents.PgStore.CredentialGrants.StoredGrant] = None
   for r in rows {
-    if r.repoSource != "request_secret" {
+    if r.repoSource != "request_secret" and r.repoSource != CloudAgents.RunnerCredentials.renewalGrantSource {
       found = Some(value = r)
     }
   }
@@ -370,4 +397,171 @@ pub func recordSecretGrant(sessionId: in String, tenantId: in String, userId: in
     case Ok(_) -> return Ok(value = ())
     case Err(e) -> return Err(error = "could not record the credential: " + CloudAgents.Db.dbErrorMessage(e))
   }
+}
+
+// ─── Renewal (docs/runner-credentials.md "Renewal") ──────────────────────────
+/// How a renewal ended. `Renewed` carries the new token (served to the caller, never logged
+/// or stored here beyond the in-memory stash); `RenewRefused` the HTTP status, a stable code
+/// and a message with no token in it; `retryAfter` is non-zero only for `too_early`.
+pub union RenewOutcome {
+  case Renewed(token: String, expiresAt: String)
+  case RenewRefused(status: Int, code: String, message: String, retryAfter: Int)
+}
+
+func refusedRenewal(status: in Int, code: in String, message: in String): RenewOutcome {
+  return RenewRefused(status = status, code = code, message = message, retryAfter = 0)
+}
+
+/// Put the new token of `sessionId`'s newest run in the stash and revoke the one it replaces
+/// (best effort, logged without either token). Returns `swapped`, `untracked` (nothing was
+/// stashed for the session, so there was nothing to revoke: the old token just expires) or
+/// `swapped_revoke_failed`.
+pub func swapRunTokenWith(port: in CloudAgents.GitHubApp.GitHubPort, sessionId: in String, newToken: in String): String {
+  val previous = runTokens.swapLatest(sessionId, newToken)
+  if previous.length == 0 {
+    return "untracked"
+  }
+  match CloudAgents.GitHubApp.revokeToken(port, previous) {
+    case Ok(_) -> return "swapped"
+    case Err(e) -> {
+      println("WARNING: could not revoke the replaced GitHub App token of a run of session " + sessionId + " (it expires on its own): " + e)
+      return "swapped_revoke_failed"
+    }
+  }
+}
+
+func renewalTarget(sessionId: in String, runSeq: in Int, code: in String): String {
+  return CloudAgents.Audit.sanitize("session:" + sessionId + ";run:" + toString(runSeq) + ";source:" + CloudAgents.RunnerCredentials.renewalGrantSource + ";" + code, 400)
+}
+
+func recordRenewalEvent(
+  tenantId: in String, userId: in String, sessionId: in String, runSeq: in Int, code: in String,
+  outcome: in CloudAgents.Audit.Outcome, reason: in CloudAgents.Audit.Reason
+): Unit {
+  val _ = CloudAgents.SecurityEvents.recordWithMechanism(
+    tenantId, userId, CloudAgents.Audit.ActRunnerCredentials, renewalTarget(sessionId, runSeq, code), outcome, reason,
+    CloudAgents.Audit.MechCallbackToken
+  )
+  return ()
+}
+
+/// Renew the repository token of the RUNNING run of `sessionId` (the one whose container
+/// holds the callback token; the caller has authenticated it). In order, each step failing
+/// closed: the kill switch / cancel marker (`Freezes.startRefusal`); the session must have a
+/// run in progress; the run's base grant says it uses an App token (a vault-token run is
+/// answered 409 `not_renewable`, and the runner keeps the token in its environment);
+/// `RunnerCredentials.renewalDecision` (policy through `selectCredentials`, at most
+/// `maxRenewalsPerRun`, only within `renewalWindowSeconds` of expiry); a new token restricted
+/// to exactly the grant's repositories; the append-only grant row for the renewal, written
+/// BEFORE the token is served (no row, no token: the new token is revoked and the call
+/// refused); then the stash swap, which revokes the previous token. Never logs a token.
+pub func renewRunTokenWith(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  app: in Option[CloudAgents.GitHubApp.AppConfig],
+  sessionId: in String,
+  sc: in CloudAgents.Pg.TenantScope,
+  nowSeconds: in Long
+): RenewOutcome {
+  val refusal = CloudAgents.PgStore.Freezes.startRefusal(sessionId, sc)
+  if refusal.length > 0 {
+    recordRenewalEvent(sc.tenantId, sc.userId, sessionId, -1, "refused", CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsFrozen)
+    return refusedRenewal(403, "refused", refusal)
+  }
+  val runSeq = match CloudAgents.PgStore.Sessions.currentRunSeq(sessionId, sc) {
+    case Ok(Some(n)) -> n
+    case Ok(None) -> {
+      recordRenewalEvent(sc.tenantId, sc.userId, sessionId, -1, "no_run", CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsNotAllowed)
+      return refusedRenewal(409, "no_run", "no run is in progress for this session, so its GitHub token is not renewed")
+    }
+    case Err(e) -> {
+      println("ERROR: could not read the run number for a GitHub token renewal: " + CloudAgents.Db.dbErrorMessage(e))
+      return refusedRenewal(500, "unavailable", "could not determine the run in progress")
+    }
+  }
+  val rows = match CloudAgents.PgStore.CredentialGrants.listForSession(sessionId, sc.tenantId) {
+    case Ok(r) -> r
+    case Err(e) -> {
+      println("ERROR: could not read the credential grants for a GitHub token renewal: " + CloudAgents.Db.dbErrorMessage(e))
+      return refusedRenewal(500, "unavailable", "the run's credential grant could not be read")
+    }
+  }
+  // The run's base grant (newest row of this run that is not a renewal or a request_secret),
+  // the expiry of the newest token served to it, and how many renewals it has had.
+  var base: Option[CloudAgents.PgStore.CredentialGrants.StoredGrant] = None
+  var currentExpiresAt = ""
+  var renewals = 0
+  for r in rows {
+    if r.runSeq == runSeq {
+      if r.repoSource == CloudAgents.RunnerCredentials.renewalGrantSource {
+        renewals = renewals + 1
+        currentExpiresAt = r.appTokenExpiresAt
+      } else if r.repoSource != "request_secret" {
+        base = Some(value = r)
+        currentExpiresAt = r.appTokenExpiresAt
+        renewals = 0
+      }
+    }
+  }
+  val grant = match base {
+    case Some(g) -> g
+    case None -> return refusedRenewal(409, "no_grant", "this run has no credential grant on record, so its GitHub token is not renewed")
+  }
+  val decision = CloudAgents.RunnerCredentials.renewalDecision(
+    grant.repoSource, grant.mode, grant.harness, CloudAgents.RunnerCredentials.namesFromJsonArray(grant.credentialNames),
+    currentExpiresAt, renewals, nowSeconds
+  )
+  if not decision.allowed {
+    if decision.code != "too_early" {
+      recordRenewalEvent(sc.tenantId, sc.userId, sessionId, runSeq, decision.code, CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsNotAllowed)
+    }
+    return RenewRefused(status = decision.status, code = decision.code, message = decision.message, retryAfter = decision.retryAfterSeconds)
+  }
+  val cfg = match app {
+    case Some(c) -> c
+    case None -> return refusedRenewal(409, "app_not_configured", "the GitHub App is not configured on this server, so the run's token cannot be renewed")
+  }
+  val refs = CloudAgents.RunnerCredentials.namesFromJsonArray(grant.appRepos)
+  val plan = CloudAgents.RunnerCredentials.planFromRefs(refs)
+  val minted = CloudAgents.GitHubApp.mintForRepos(port, cfg, plan, nowSeconds)
+  match minted {
+    case MintFailed(_, message) -> {
+      recordRenewalEvent(sc.tenantId, sc.userId, sessionId, runSeq, "mint_failed", CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsNone)
+      return refusedRenewal(502, "mint_failed", "could not mint a new GitHub token: " + message)
+    }
+    case Minted(token, expiresAt, installationId) -> {
+      val names: slice[String] = [CloudAgents.RunnerCredentials.repoCredentialName]
+      val g = CloudAgents.RunnerCredentials.GrantRecord(
+        sessionId = sessionId, runSeq = runSeq, tenantId = sc.tenantId, userId = sc.userId, harness = grant.harness,
+        mode = grant.mode, credentialNames = names, repoSource = CloudAgents.RunnerCredentials.renewalGrantSource,
+        appRepos = refs, appPermissions = CloudAgents.RunnerCredentials.permissionsJson(), appTokenExpiresAt = expiresAt,
+        installationId = installationId, appFallback = ""
+      )
+      match CloudAgents.PgStore.CredentialGrants.record(g) {
+        case Ok(_) -> ()
+        case Err(e) -> {
+          println("ERROR: could not record the GitHub token renewal of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+          // The token was minted but must not be served: revoke it rather than leave it live.
+          val _ = CloudAgents.GitHubApp.revokeToken(port, token)
+          return refusedRenewal(500, "grant_not_recorded", "could not record the renewal, so no token was served")
+        }
+      }
+      recordRenewalEvent(sc.tenantId, sc.userId, sessionId, runSeq, "renewed;digest:" + CloudAgents.RunnerCredentials.grantDigest(g).substring(0, 16), CloudAgents.Audit.OutSuccess, CloudAgents.Audit.RsNone)
+      val _swap = swapRunTokenWith(port, sessionId, token)
+      return Renewed(token = token, expiresAt = expiresAt)
+    }
+  }
+}
+
+/// `renewRunTokenWith` against GitHub with the configured App.
+pub func renewRunToken(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): RenewOutcome {
+  val app = match CloudAgents.GitHubApp.configFromEnv() {
+    case Ok(c) -> c
+    case Err(msg) -> {
+      println("WARNING: GitHub App configuration is unusable: " + msg)
+      None
+    }
+  }
+  return renewRunTokenWith(
+    CloudAgents.GitHubApp.RealGitHubPort(), app, sessionId, sc, CloudAgents.Repository.nowMillisLong() / 1000.toLong()
+  )
 }

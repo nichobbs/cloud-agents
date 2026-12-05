@@ -521,6 +521,115 @@ pub func tokenExpiryAcceptable(expiresAt: in String, nowSeconds: in Long): Bool 
   return t > nowSeconds and t <= nowSeconds + maxTokenLifetimeSeconds.toLong()
 }
 
+// ─── Renewal ─────────────────────────────────────────────────────────────────
+// A run's App installation token lives about an hour (docs/runner-credentials.md "Renewal").
+// The runner's git credential helper asks `POST /api/sessions/{id}/callbacks/github-token`
+// for a new one shortly before the old one expires. These are the pure rules of that call.
+
+/// The grant row source of a renewal (one append-only row per token served).
+pub val renewalGrantSource = "app_token_renewal"
+
+/// A renewal is served only when the current token has at most this long left. The runner
+/// asks 5 minutes before expiry, so there is ample room; a client that asks sooner (a loop,
+/// or an agent that found the callback token) is told to wait instead of minting tokens.
+pub val renewalWindowSeconds: Int = 900
+
+/// The most renewals one run may ever get. Tokens last an hour and are renewed at about
+/// 55 minutes, so 24 covers a run of about a day; a longer run stops renewing and its token
+/// then expires (the helper falls back to the stale env token and git reports the 401).
+pub val maxRenewalsPerRun: Int = 24
+
+/// The answer to "may this run have a fresh token now?". `status` is the HTTP status a
+/// refusal is answered with (0 when allowed); `code` is a stable word the runner can switch
+/// on; `retryAfterSeconds` is set only for `too_early`.
+pub record RenewalDecision {
+  pub allowed: Bool
+  pub status: Int
+  pub code: String
+  pub message: String
+  pub retryAfterSeconds: Int
+}
+
+func renewalRefused(status: in Int, code: in String, message: in String, retryAfter: in Int): RenewalDecision {
+  return RenewalDecision(allowed = false, status = status, code = code, message = message, retryAfterSeconds = retryAfter)
+}
+
+/// Decide a renewal from what the run's base grant row says. `baseRepoSource`, `mode`,
+/// `harness` and `grantedNames` are that row's (`grantedNames` is what the run was handed,
+/// `GITHUB_TOKEN` included when its repository credential was an App token);
+/// `currentExpiresAt` is the expiry of the newest token served to the run (the base grant's
+/// or the last renewal's); `renewalsSoFar` the renewal rows the run already has.
+/// The credential policy is `selectCredentials`, the one every run's credentials pass
+/// through: the run must be one that is handed `GITHUB_TOKEN` at all (an observer, or a
+/// `selected` profile that does not grant it, is not).
+pub func renewalDecision(
+  baseRepoSource: in String,
+  mode: in String,
+  harness: in String,
+  grantedNames: in slice[String],
+  currentExpiresAt: in String,
+  renewalsSoFar: in Int,
+  nowSeconds: in Long
+): RenewalDecision {
+  if baseRepoSource != "app_token" {
+    return renewalRefused(
+      409,
+      "not_renewable",
+      "this run does not use a GitHub App token (it uses the vault GITHUB_TOKEN, or none), so there is nothing to renew: keep using the GITHUB_TOKEN in the environment",
+      0
+    )
+  }
+  val offered: slice[String] = [repoCredentialName]
+  val blank: slice[String] = [""]
+  val kept = selectCredentials(false, mode, harness, offered, blank, false, false, grantedNames)
+  if kept.names.length == 0 or not contains(grantedNames, repoCredentialName) {
+    return renewalRefused(403, "not_permitted", "this run's credential policy does not grant it a GitHub token", 0)
+  }
+  if renewalsSoFar >= maxRenewalsPerRun {
+    return renewalRefused(
+      403,
+      "limit_reached",
+      "this run has used its " + toString(maxRenewalsPerRun) + " GitHub token renewals; start a new message for a fresh token",
+      0
+    )
+  }
+  val expiry = parseRfc3339Utc(currentExpiresAt)
+  if expiry >= 0.toLong() {
+    val remaining = expiry - nowSeconds
+    if remaining > renewalWindowSeconds.toLong() {
+      val wait = (remaining - renewalWindowSeconds.toLong()).toInt()
+      return renewalRefused(
+        429,
+        "too_early",
+        "the run's current GitHub token is still valid for " + toString(remaining.toInt()) + " seconds; renew within " + toString(renewalWindowSeconds) + " seconds of its expiry",
+        wait
+      )
+    }
+  }
+  return RenewalDecision(allowed = true, status = 0, code = "ok", message = "", retryAfterSeconds = 0)
+}
+
+/// The plan of a renewal: exactly the repositories of the run's base grant (`owner/name`
+/// refs), never a wider or different set. Not coverable when a ref is not one GitHub accepts.
+pub func planFromRefs(refs: in slice[String]): RepoPlan {
+  if refs.length == 0 {
+    return notCoverable("the run's grant names no repository")
+  }
+  var extra = ""
+  var i = 1
+  while i < refs.length {
+    extra = if extra.length == 0 { "https://github.com/" + refs[i] } else { extra + " https://github.com/" + refs[i] }
+    i = i + 1
+  }
+  return planRepos("https://github.com/" + refs[0], extra)
+}
+
+/// The body served to the runner: the token, its expiry as RFC 3339 and as epoch seconds
+/// (the runner's shell compares the latter). The only place a renewed token is serialised.
+pub func renewalResponseJson(token: in String, expiresAt: in String): String {
+  return "{\"token\":" + q(token) + ",\"expiresAt\":" + q(expiresAt) + ",\"expiresAtEpoch\":" + toString(parseRfc3339Utc(expiresAt)) + "}"
+}
+
 // ─── request_secret ──────────────────────────────────────────────────────────
 /// Why a credential the agent asks for through `request_secret` must not be offered or
 /// delivered, or "" when it may be (a human still approves it). Two rules:

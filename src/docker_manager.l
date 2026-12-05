@@ -325,9 +325,10 @@ pub async func createRunnerContainer(
   var vaultRepoCredential = false
   match repoCredential {
     case RepoRefused(message) -> return Err(error = message)
-    case AppToken(token, _, _, _, _) -> {
+    case AppToken(token, expiresAt, _, _, _) -> {
       appTokenInUse = true
       envs = CloudAgents.RunnerEnv.withRepoToken(envs, token)
+      envs = CloudAgents.RunnerEnv.withRepoTokenExpiry(envs, CloudAgents.RunnerCredentials.parseRfc3339Utc(expiresAt))
       // Held in this process's memory only, so the run's own end path can revoke it at GitHub.
       CloudAgents.RunnerBroker.stashRunToken(sessionId, runKey, token)
     }

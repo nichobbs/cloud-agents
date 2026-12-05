@@ -64,12 +64,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0011_run_credential_grants_fallback", statements = runCredentialGrantFallbackStatements()),
     PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements()),
     PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements()),
-    PgMigration(version = "0014_spaces", statements = spaceStatements())
+    PgMigration(version = "0014_spaces", statements = spaceStatements()),
+    PgMigration(version = "0016_run_credential_renewals", statements = runCredentialRenewalStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0014_spaces"
+  return "0016_run_credential_renewals"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1237,6 +1238,17 @@ func runCredentialGrantFallbackStatements(): slice[String] {
       "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret'))",
     "ALTER TABLE public.run_credential_grants ADD COLUMN app_fallback text NOT NULL DEFAULT '' " +
       "CHECK (app_fallback IN ('', 'not_configured', 'no_installation', 'repos_not_covered'))"
+  ]
+}
+
+/// Migration 0016: a grant row can record a renewed GitHub App token (source `app_token_renewal`,
+/// docs/runner-credentials.md "Renewal"): one append-only row per token served to a run.
+/// Privileges are unchanged: INSERT and SELECT only.
+func runCredentialRenewalStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_repo_source_check",
+    "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
+      "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret', 'app_token_renewal'))"
   ]
 }
 
