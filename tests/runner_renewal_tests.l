@@ -11,6 +11,7 @@ import Std.Core
 import Db as LyricDb
 import Std.Environment
 import Std.Parse
+import Std.Task
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Auth
@@ -30,6 +31,7 @@ import CloudAgents.RunnerBroker
 import CloudAgents.RunnerCredentials
 import CloudAgents.SessionStore
 import Web
+import extern System.Threading.Thread as DotNetThread
 
 val testKey: String = generateKeyPem()
 
@@ -108,6 +110,10 @@ protected type PortLog {
   entry read(key: in String): String {
     return CloudAgents.KeyCache.textIn(table, key)
   }
+  /// Atomic read-modify-write, for counters bumped by parallel renewals.
+  entry append(key: in String, suffix: in String): Unit {
+    CloudAgents.KeyCache.putTextIn(table, key, CloudAgents.KeyCache.textIn(table, key) + suffix)
+  }
 }
 
 val portLog = PortLog()
@@ -131,6 +137,8 @@ func resetPort(expiry: in String): Unit {
   portLog.write("mints", "")
   portLog.write("revoked", "")
   portLog.write("expiry", expiry)
+  portLog.write("failmint", "")
+  portLog.write("slowmint", "")
 }
 
 impl GitHubPort for FakePort {
@@ -139,14 +147,21 @@ impl GitHubPort for FakePort {
   }
 
   func post(path: in String, jwt: in String, body: in String): Result[String, String] {
-    portLog.write("mints", portLog.read("mints") + "x")
+    if portLog.read("failmint").length.toInt() > 0 {
+      return Err(error = "fake GitHub is down")
+    }
+    // A slow GitHub widens the window in which parallel renewals overlap (set per test).
+    if portLog.read("slowmint").length.toInt() > 0 {
+      DotNetThread.Sleep(200)
+    }
+    portLog.append("mints", "x")
     return Ok(
       value = "{\"token\":\"" + lastToken() + "\",\"expires_at\":\"" + portLog.read("expiry") + "\",\"repository_selection\":\"selected\"}"
     )
   }
 
   func delete(path: in String, bearer: in String): Result[String, String] {
-    portLog.write("revoked", portLog.read("revoked") + "|" + bearer)
+    portLog.append("revoked", "|" + bearer)
     return Ok(value = "")
   }
 }
@@ -541,4 +556,180 @@ test "the callback handler authenticates the bearer and answers a vault run 409"
       assertTrue(e.message.contains("vault GITHUB_TOKEN"), "with the reason")
     }
   }
+}
+
+// ─── Concurrency: renewals of one run are serialised (migration 0017) ────────
+/// One renewal as a parallel caller makes it: its own connections, the shared fake GitHub.
+/// The first `await` moves the rest onto a pool thread: an async body with no await before its
+/// blocking calls would run inline inside `spawn`, one caller after another, and never overlap.
+async func renewAsync(sessionId: in String, sc: in CloudAgents.Pg.TenantScope, now: in Long): String {
+  await Std.Task.delay(20)
+  return refusedCode(renewRunTokenWith(FakePort(), app(), sessionId, sc, now))
+}
+
+func countOf(codes: in slice[String], code: in String): Int {
+  var n = 0
+  for c in codes {
+    if c == code {
+      n = n + 1
+    }
+  }
+  return n
+}
+
+func seedRenewals(w: in World, count: in Int): Unit {
+  var i = 0
+  while i < count {
+    recordGrant(
+      CloudAgents.RunnerCredentials.GrantRecord(
+        sessionId = w.sessionId, runSeq = 3, tenantId = w.sc.tenantId, userId = w.userId, harness = "claude", mode = "default",
+        credentialNames = ["GITHUB_TOKEN"], repoSource = renewalGrantSource, appRepos = ["acme/web", "acme/lib"],
+        appPermissions = "", appTokenExpiresAt = startExpiry, installationId = "4242", appFallback = ""
+      )
+    )
+    i = i + 1
+  }
+}
+
+func renewalRows(w: in World): Int {
+  var n = 0
+  for r in grants(w) {
+    if r.repoSource == renewalGrantSource {
+      n = n + 1
+    }
+  }
+  return n
+}
+
+func leaseRow(w: in World, untilSql: in String): Unit {
+  val u = match CloudAgents.PgStore.open(w.sc) {
+    case Ok(x) -> x
+    case Err(e) -> panic("lease setup open failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  match CloudAgents.PgStore.ex(
+    u, "INSERT INTO run_renewal_leases (session_id, lease_token, lease_until) VALUES (@p0, 'crashed-holder', " + untilSql + ")", [w.sessionId]
+  ) {
+    case Ok(_) -> ()
+    case Err(e) -> assertTrue(false, "lease setup failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.PgStore.commit(u) {
+    case Ok(_) -> ()
+    case Err(e) -> assertTrue(false, "lease setup commit failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "parallel renewals at the per-run cap: exactly the allowed number succeed, one row each, no overshoot" {
+  if not live() {
+    return
+  }
+  val w = world("app_token", true)
+  // Two renewals short of the cap, and a fake GitHub that always issues a token still inside the
+  // window, so the cap is the only limit that can stop a caller.
+  seedRenewals(w, maxRenewalsPerRun - 2)
+  resetPort(startExpiry)
+  portLog.write("slowmint", "1")
+  val sid = w.sessionId
+  val sc = w.sc
+  var codes: slice[String] = []
+  scope {
+    val t1 = spawn renewAsync(sid, sc, nearExpiry)
+    val t2 = spawn renewAsync(sid, sc, nearExpiry)
+    val t3 = spawn renewAsync(sid, sc, nearExpiry)
+    val t4 = spawn renewAsync(sid, sc, nearExpiry)
+    val t5 = spawn renewAsync(sid, sc, nearExpiry)
+    val t6 = spawn renewAsync(sid, sc, nearExpiry)
+    val t7 = spawn renewAsync(sid, sc, nearExpiry)
+    val t8 = spawn renewAsync(sid, sc, nearExpiry)
+    val r1 = await t1
+    val r2 = await t2
+    val r3 = await t3
+    val r4 = await t4
+    val r5 = await t5
+    val r6 = await t6
+    val r7 = await t7
+    val r8 = await t8
+    codes = [r1, r2, r3, r4, r5, r6, r7, r8]
+  }
+  assertEqualInt(countOf(codes, "renewed"), 2, "exactly the two renewals the cap still allows")
+  assertEqualInt(countOf(codes, "limit_reached"), 6, "every other caller is refused by the cap")
+  assertEqualInt(mintCount(), 2, "two tokens were minted, no more")
+  assertEqualInt(renewalRows(w), maxRenewalsPerRun, "the run ends exactly at the cap: one row per success")
+  // Put the sequence back below the ids this test used (its rows go), as the cap test does.
+  ownerSql("DELETE FROM public.run_credential_grants WHERE session_id = '" + w.sessionId + "'")
+  ownerSql(
+    "SELECT setval(pg_get_serial_sequence('public.run_credential_grants', 'id'), " +
+      "coalesce((SELECT max(id) FROM public.run_credential_grants), 1))"
+  )
+}
+
+test "parallel renewals inside one window: one token is minted, the rest wait their turn (too_early)" {
+  if not live() {
+    return
+  }
+  val w = world("app_token", true)
+  portLog.write("slowmint", "1")
+  val sid = w.sessionId
+  val sc = w.sc
+  var codes: slice[String] = []
+  scope {
+    val t1 = spawn renewAsync(sid, sc, nearExpiry)
+    val t2 = spawn renewAsync(sid, sc, nearExpiry)
+    val t3 = spawn renewAsync(sid, sc, nearExpiry)
+    val t4 = spawn renewAsync(sid, sc, nearExpiry)
+    val t5 = spawn renewAsync(sid, sc, nearExpiry)
+    val t6 = spawn renewAsync(sid, sc, nearExpiry)
+    val r1 = await t1
+    val r2 = await t2
+    val r3 = await t3
+    val r4 = await t4
+    val r5 = await t5
+    val r6 = await t6
+    codes = [r1, r2, r3, r4, r5, r6]
+  }
+  assertEqualInt(countOf(codes, "renewed"), 1, "one token per window")
+  assertEqualInt(countOf(codes, "too_early"), 5, "the others see the new token's expiry and wait")
+  assertEqualInt(mintCount(), 1, "only one token was minted at GitHub")
+  assertEqualInt(renewalRows(w), 1, "and one renewal row recorded")
+}
+
+test "a failed mint consumes no renewal and blocks no one: the next renewal succeeds at once" {
+  if not live() {
+    return
+  }
+  val w = world("app_token", true)
+  portLog.write("failmint", "1")
+  val failed = renew(w, nearExpiry)
+  assertEqualInt(refusedStatus(failed), 502, "the mint failure is answered 502")
+  assertEqual(refusedCode(failed), "mint_failed", "the code")
+  assertEqualInt(renewalRows(w), 0, "no renewal was recorded, so none counts against the cap")
+  portLog.write("failmint", "")
+  assertEqual(refusedCode(renew(w, nearExpiry)), "renewed", "the lease was released: the retry is not blocked")
+  assertEqualInt(renewalRows(w), 1, "now exactly one renewal")
+}
+
+test "a lease held by a crashed renewal blocks only until it expires" {
+  if not live() {
+    return
+  }
+  val w = world("app_token", true)
+  leaseRow(w, "now() + interval '1 hour'")
+  val blocked = renew(w, nearExpiry)
+  assertEqualInt(refusedStatus(blocked), 429, "a live lease holds the renewal off after the bounded wait")
+  assertEqual(refusedCode(blocked), "renewal_in_progress", "the code")
+  match blocked {
+    case RenewRefused(_, _, _, retryAfter) -> assertTrue(retryAfter > 0, "with a Retry-After")
+    case Renewed(_, _) -> panic("served")
+  }
+  assertEqualInt(mintCount(), 0, "nothing minted while another renewal holds the lease")
+  assertEqualInt(renewalRows(w), 0, "nothing recorded")
+  match CloudAgents.PgStore.CredentialGrants.releaseRenewalLease(w.sessionId, w.sc, "crashed-holder") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  leaseRow(w, "now() - interval '1 minute'")
+  assertEqual(refusedCode(renew(w, nearExpiry)), "renewed", "an expired lease is taken over")
+  assertEqualInt(renewalRows(w), 1, "one renewal")
 }

@@ -302,7 +302,8 @@ has (`CLOUD_AGENTS_API_URL`, `CLOUD_AGENTS_CALLBACK_TOKEN`, the callback gateway
 (it forwards every `/api/sessions/<id>/callbacks/<more>` path that is not a human `answer`/`pending`).
 
 **What the server does, in this order, failing closed at each step**
-(`RunnerBroker.renewRunTokenWith`):
+(`RunnerBroker.renewRunTokenWith`). Steps 3 to 8 run under a **per-session renewal lease** (below), so
+simultaneous requests are serialised:
 
 1. Authenticates the callback bearer against the session (as every callback; a cleared token, as
    after a run ends, cancel or freeze, no longer authenticates: `401`).
@@ -332,6 +333,21 @@ has (`CLOUD_AGENTS_API_URL`, `CLOUD_AGENTS_CALLBACK_TOKEN`, the callback gateway
    (`RunnerBroker.swapRunTokenWith`), so the run's end path revokes the newest one. After an API
    restart nothing is stashed: the renewal is still served and recorded, the old token just expires.
 
+**Concurrency (migration `0017`, `run_renewal_leases`).** Reading the run's grant rows, deciding, minting
+and recording used to be unsynchronised, so two simultaneous callbacks (a duplicated or leaked callback
+token, a client retry) could both see 23 renewals or the same expiring token, both mint and both record:
+past the cap, two live tokens in one window. A renewal now takes the session's lease first
+(`CredentialGrants.acquireRenewalLease`: one `INSERT .. ON CONFLICT DO UPDATE .. WHERE lease_until <= now()`,
+atomic on the primary key, database clock). It is a row, not a database lock or a held connection, because
+the mint is two GitHub calls (15 s timeout each) that must not pin a pooled connection. A second request
+waits up to 5 s (polling every 50 ms) and is then judged on the grants the first left (normally `429
+too_early`, or `403 limit_reached`); if the lease is still held it is answered `429 renewal_in_progress` with
+`Retry-After: 5` (the helper falls back to its environment token and backs off). The grant row and the
+consumption of the lease are **one transaction** (`recordRenewalUnderLease`): a holder that overran its
+60 s lease cannot record (`409 renewal_lease_lost`, its token is revoked, nothing is served). Every other
+exit releases the lease, so a failed mint (`502`) leaves no row and no lease and the next legitimate renewal
+is not blocked; a crashed holder's lease simply expires after 60 s. Fail-closed: no lease, no mint.
+
 Renewal rows are not base grants: `request_secret`'s lookup of the run's grant skips them, so a
 renewal never changes what the agent may ask for. No token, JWT or key is logged or stored; the
 token exists in the response, the stash and the container.
@@ -354,7 +370,8 @@ is root-owned in the image. The callback token goes to `curl` on stdin, not its 
 
 Tested: `tests/runner_credentials_tests.l` (the pure decision and response), `tests/runner_renewal_tests.l`
 (live Postgres: freeze, not running, vault answer, grant recorded, previous token revoked, unrecorded grant
-not served, bounds, handler auth), `scripts/test-github-credential-helper.sh` (the helper against
+not served, bounds, handler auth, parallel renewals at the cap and inside one window, a failed mint not
+consuming a slot, a held and an expired lease), `scripts/test-github-credential-helper.sh` (the helper against
 `scripts/fake-github-token-endpoint.py`, run in CI). **Not verified**: a real container renewing against a
 real GitHub App over a run longer than an hour (needs a Docker host and an installed App).
 

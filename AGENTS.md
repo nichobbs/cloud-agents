@@ -287,7 +287,10 @@ policy, at most 24 renewals per run and only within 15 minutes of expiry, a new 
 grant's repositories, an append-only `app_token_renewal` grant row written BEFORE the token is served
 (migration `0016`), stash swap + revoke of the previous token); the helper falls back to `GITHUB_TOKEN` on
 any failure. `gh` and other tools that read the `GITHUB_TOKEN` variable do not renew. A renewal row is never
-a run's base grant (`currentRunGrant` skips it).
+a run's base grant (`currentRunGrant` skips it). Renewals of one session are serialised by a per-session
+lease row (`run_renewal_leases`, migration `0017`, `CredentialGrants.acquireRenewalLease`; the lease is
+consumed in the same transaction as the grant row, no connection is held across the mint): a concurrent
+request waits up to 5 s, then gets `429 renewal_in_progress`.
 
 **Runner isolation** (`docs/runner-isolation.md`): the API holds no Docker socket and runs as uid 10001.
 `deploy/docker-proxy/` (Python, standard library only) is the only service with the socket: it allows the

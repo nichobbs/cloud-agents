@@ -25,6 +25,7 @@ import CloudAgents.SecurityEvents
 import Std.Uuid
 import extern System.Environment as Env
 import extern System.String as DotNetString
+import extern System.Threading.Thread as DotNetThread
 
 func envOr(name: in String): String {
   val v = Env.GetEnvironmentVariable(name)
@@ -445,22 +446,15 @@ func recordRenewalEvent(
   return ()
 }
 
-/// Renew the repository token of the RUNNING run of `sessionId` (the one whose container
-/// holds the callback token; the caller has authenticated it). In order, each step failing
-/// closed: the kill switch / cancel marker (`Freezes.startRefusal`); the session must have a
-/// run in progress; the run's base grant says it uses an App token (a vault-token run is
-/// answered 409 `not_renewable`, and the runner keeps the token in its environment);
-/// `RunnerCredentials.renewalDecision` (policy through `selectCredentials`, at most
-/// `maxRenewalsPerRun`, only within `renewalWindowSeconds` of expiry); a new token restricted
-/// to exactly the grant's repositories; the append-only grant row for the renewal, written
-/// BEFORE the token is served (no row, no token: the new token is revoked and the call
-/// refused); then the stash swap, which revokes the previous token. Never logs a token.
-pub func renewRunTokenWith(
+/// The body of a renewal, run while holding the session's renewal lease (`leaseToken`): every
+/// read of the run's grant rows, the decision, the mint and the recording happen under it.
+func renewHeld(
   port: in CloudAgents.GitHubApp.GitHubPort,
   app: in Option[CloudAgents.GitHubApp.AppConfig],
   sessionId: in String,
   sc: in CloudAgents.Pg.TenantScope,
-  nowSeconds: in Long
+  nowSeconds: in Long,
+  leaseToken: in String
 ): RenewOutcome {
   val refusal = CloudAgents.PgStore.Freezes.startRefusal(sessionId, sc)
   if refusal.length > 0 {
@@ -536,8 +530,15 @@ pub func renewRunTokenWith(
         appRepos = refs, appPermissions = CloudAgents.RunnerCredentials.permissionsJson(), appTokenExpiresAt = expiresAt,
         installationId = installationId, appFallback = ""
       )
-      match CloudAgents.PgStore.CredentialGrants.record(g) {
-        case Ok(_) -> ()
+      match CloudAgents.PgStore.CredentialGrants.recordRenewalUnderLease(g, sc, leaseToken) {
+        case Ok(true) -> ()
+        case Ok(false) -> {
+          // The lease ran out during the mint and may be someone else's now: this renewal was
+          // never counted, so it is not served (the new token is revoked, the run keeps its old one).
+          println("WARNING: the renewal lease of session " + sessionId + " expired during the mint; the renewal is not served")
+          val _ = CloudAgents.GitHubApp.revokeToken(port, token)
+          return refusedRenewal(409, "renewal_lease_lost", "the renewal took too long and was not recorded, so no token was served; ask again")
+        }
         case Err(e) -> {
           println("ERROR: could not record the GitHub token renewal of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
           // The token was minted but must not be served: revoke it rather than leave it live.
@@ -550,6 +551,84 @@ pub func renewRunTokenWith(
       return Renewed(token = token, expiresAt = expiresAt)
     }
   }
+}
+
+/// Seconds a renewal may hold the session's lease: more than the two GitHub calls of a mint
+/// (15 s timeout each, `GitHubApi.requestTimeoutMillis`) plus the database round trips. A renewal
+/// that overruns it cannot record (`recordRenewalUnderLease`) and is not served.
+val renewalLeaseSeconds = 60
+
+/// How long a second renewal of the same session waits for the first to finish before it is
+/// answered `429 renewal_in_progress`, and how often it looks. The first usually finishes in well
+/// under a second, after which the waiter is judged on the grants it left (typically `too_early`).
+val renewalLeaseWaitMillis = 5000
+val renewalLeasePollMillis = 50
+
+/// Retry-After for `renewal_in_progress`.
+val renewalInProgressRetrySeconds = 5
+
+/// Take the renewal lease, waiting up to `renewalLeaseWaitMillis`. `Ok("")` when it stayed held.
+func takeRenewalLease(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[String, CloudAgents.Db.DbError] {
+  var waited = 0
+  while true {
+    val t = CloudAgents.PgStore.CredentialGrants.acquireRenewalLease(sessionId, sc, renewalLeaseSeconds)?
+    if t.length.toInt() > 0 or waited >= renewalLeaseWaitMillis {
+      return Ok(value = t)
+    }
+    DotNetThread.Sleep(renewalLeasePollMillis)
+    waited = waited + renewalLeasePollMillis
+  }
+  return Ok(value = "")
+}
+
+/// Renew the repository token of the RUNNING run of `sessionId` (the one whose container
+/// holds the callback token; the caller has authenticated it). In order, each step failing
+/// closed: the kill switch / cancel marker (`Freezes.startRefusal`); the session must have a
+/// run in progress; the run's base grant says it uses an App token (a vault-token run is
+/// answered 409 `not_renewable`, and the runner keeps the token in its environment);
+/// `RunnerCredentials.renewalDecision` (policy through `selectCredentials`, at most
+/// `maxRenewalsPerRun`, only within `renewalWindowSeconds` of expiry); a new token restricted
+/// to exactly the grant's repositories; the append-only grant row for the renewal, written
+/// BEFORE the token is served (no row, no token: the new token is revoked and the call
+/// refused); then the stash swap, which revokes the previous token. Never logs a token.
+/// The whole sequence runs under a per-session lease (`acquireRenewalLease`, migration 0017), so two
+/// simultaneous requests cannot both pass the cap or the window: the second waits (bounded, then
+/// `429 renewal_in_progress`) and is judged on the grants the first left. The recording consumes the
+/// lease in the same transaction, and no database connection is held across the mint.
+pub func renewRunTokenWith(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  app: in Option[CloudAgents.GitHubApp.AppConfig],
+  sessionId: in String,
+  sc: in CloudAgents.Pg.TenantScope,
+  nowSeconds: in Long
+): RenewOutcome {
+  // Cheap refusal first, so a frozen tenant never takes the lease; renewHeld asks again under it.
+  val early = CloudAgents.PgStore.Freezes.startRefusal(sessionId, sc)
+  if early.length > 0 {
+    recordRenewalEvent(sc.tenantId, sc.userId, sessionId, -1, "refused", CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsFrozen)
+    return refusedRenewal(403, "refused", early)
+  }
+  val token = match takeRenewalLease(sessionId, sc) {
+    case Ok(t) -> t
+    case Err(e) -> {
+      println("ERROR: could not take the renewal lease of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      return refusedRenewal(500, "unavailable", "could not serialise the renewal")
+    }
+  }
+  if token.length.toInt() == 0 {
+    return RenewRefused(
+      status = 429, code = "renewal_in_progress", message = "another renewal of this run's GitHub token is in progress",
+      retryAfter = renewalInProgressRetrySeconds
+    )
+  }
+  val outcome = renewHeld(port, app, sessionId, sc, nowSeconds, token)
+  // Already consumed on a recorded renewal (then a no-op); otherwise freed now so the next
+  // legitimate renewal is not blocked until the lease expires. A failure here only delays that.
+  match CloudAgents.PgStore.CredentialGrants.releaseRenewalLease(sessionId, sc, token) {
+    case Ok(_) -> ()
+    case Err(e) -> println("WARNING: could not release the renewal lease of session " + sessionId + " (it expires on its own): " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  return outcome
 }
 
 /// `renewRunTokenWith` against GitHub with the configured App.

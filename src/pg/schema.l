@@ -65,12 +65,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements()),
     PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements()),
     PgMigration(version = "0014_spaces", statements = spaceStatements()),
-    PgMigration(version = "0016_run_credential_renewals", statements = runCredentialRenewalStatements())
+    PgMigration(version = "0016_run_credential_renewals", statements = runCredentialRenewalStatements()),
+    PgMigration(version = "0017_run_renewal_leases", statements = runRenewalLeaseStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0016_run_credential_renewals"
+  return "0017_run_renewal_leases"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1250,6 +1251,20 @@ func runCredentialRenewalStatements(): slice[String] {
     "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
       "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret', 'app_token_renewal'))"
   ]
+}
+
+/// Migration 0017: one short lease per session that serialises GitHub token renewals
+/// (`CloudAgents.RunnerBroker.renewRunTokenWith`, docs/runner-credentials.md "Renewal"). The
+/// holder reads the run's grant rows, decides, mints and records the renewal while it holds the
+/// lease, so two simultaneous callbacks cannot both pass the per-run cap or the one-token-per-window
+/// rule. `lease_until` is judged on the database clock, so a crashed holder's lease simply expires.
+/// A tenant table (forced RLS), taken and released through the tenant scope.
+func runRenewalLeaseStatements(): slice[String] {
+  return tenantTable(
+    "run_renewal_leases",
+    "session_id text NOT NULL, lease_token text NOT NULL CHECK (lease_token <> ''), lease_until timestamptz NOT NULL, " +
+      "PRIMARY KEY (tenant_id, session_id)"
+  )
 }
 
 /// Migration 0012: whether a profile's sessions trust the cloned repository's own `.mcp.json`

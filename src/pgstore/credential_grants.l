@@ -11,6 +11,8 @@ package CloudAgents.PgStore.CredentialGrants
 
 import Std.Core
 import Db
+import Std.Uuid
+import CloudAgents.Pg
 import CloudAgents.Db
 import CloudAgents.PgStore
 import CloudAgents.RunnerCredentials
@@ -64,14 +66,8 @@ func jsonArray(items: in slice[String]): String {
   return "[" + acc + "]"
 }
 
-/// Record a run's grant. One INSERT on its own committed connection: it is durable
-/// before this returns, so the caller can deliver credentials only after Ok.
-pub func record(g: in CloudAgents.RunnerCredentials.GrantRecord): Result[Unit, CloudAgents.Db.DbError] {
-  val u = CloudAgents.PgStore.openUnscoped()?
-  defer {
-    CloudAgents.PgStore.release(u)
-  }
-  val params: slice[String] = [
+func grantParams(g: in CloudAgents.RunnerCredentials.GrantRecord): slice[String] {
+  return [
     g.sessionId,
     toString(g.runSeq),
     g.tenantId,
@@ -87,14 +83,92 @@ pub func record(g: in CloudAgents.RunnerCredentials.GrantRecord): Result[Unit, C
     CloudAgents.RunnerCredentials.grantDigest(g),
     g.appFallback
   ]
-  CloudAgents.PgStore.ex(
-    u,
-    "INSERT INTO run_credential_grants (session_id, run_seq, tenant_id, user_id, harness, mode, credential_names, repo_source, app_repos, app_permissions, app_token_expires_at, installation_id, grant_digest, app_fallback) " +
-      "VALUES (@p0, @p1::integer, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13)",
-    params
-  )?
+}
+
+func insertGrantSql(): String {
+  return "INSERT INTO run_credential_grants (session_id, run_seq, tenant_id, user_id, harness, mode, credential_names, repo_source, app_repos, app_permissions, app_token_expires_at, installation_id, grant_digest, app_fallback) " +
+    "VALUES (@p0, @p1::integer, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9, @p10, @p11, @p12, @p13)"
+}
+
+/// Record a run's grant. One INSERT on its own committed connection: it is durable
+/// before this returns, so the caller can deliver credentials only after Ok.
+pub func record(g: in CloudAgents.RunnerCredentials.GrantRecord): Result[Unit, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  CloudAgents.PgStore.ex(u, insertGrantSql(), grantParams(g))?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = ())
+}
+
+// ─── The renewal lease (migration 0017) ──────────────────────────────────────
+/// Take the session's renewal lease for `ttlSeconds` (database clock). Returns the token to
+/// release or finish with, or "" when another renewal holds an unexpired lease. One
+/// `INSERT .. ON CONFLICT DO UPDATE .. WHERE expired` statement: a concurrent taker blocks on the
+/// row until the first commits, re-checks the expiry, and gets zero rows, so two callers can never
+/// both hold it. No connection is held afterwards (the unit commits here); the lease is a row, not
+/// a lock, so the holder may make a slow network call. A crashed holder's lease expires.
+pub func acquireRenewalLease(
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope, ttlSeconds: in Int
+): Result[String, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val token = Std.Uuid.uuidToString(Std.Uuid.newUuid())
+  val changed = CloudAgents.PgStore.ex(
+    u,
+    "INSERT INTO run_renewal_leases (session_id, lease_token, lease_until) VALUES (@p0, @p1, now() + (@p2::integer * interval '1 second')) " +
+      "ON CONFLICT (tenant_id, session_id) DO UPDATE SET lease_token = excluded.lease_token, lease_until = excluded.lease_until " +
+      "WHERE run_renewal_leases.lease_until <= now()",
+    [sessionId, token, toString(ttlSeconds)]
+  )?
+  CloudAgents.PgStore.commit(u)?
+  if changed == 1 {
+    return Ok(value = token)
+  }
+  return Ok(value = "")
+}
+
+/// Give the lease back if it is still the one `token` names (a no-op after `recordRenewalUnderLease`,
+/// which already consumed it, or once it has expired and been taken over).
+pub func releaseRenewalLease(
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope, token: in String
+): Result[Unit, CloudAgents.Db.DbError] {
+  if token.length.toInt() == 0 {
+    return Ok(value = ())
+  }
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  CloudAgents.PgStore.ex(u, "DELETE FROM run_renewal_leases WHERE session_id = @p0 AND lease_token = @p1", [sessionId, token])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = ())
+}
+
+/// Record a renewal grant row and consume the lease in ONE transaction: the row is written only
+/// if the lease is still ours and unexpired (`Ok(false)` otherwise, nothing written). A holder
+/// that overran its lease therefore cannot record, and the caller refuses and revokes its token.
+pub func recordRenewalUnderLease(
+  g: in CloudAgents.RunnerCredentials.GrantRecord, sc: in CloudAgents.Pg.TenantScope, token: in String
+): Result[Bool, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val held = CloudAgents.PgStore.ex(
+    u,
+    "DELETE FROM run_renewal_leases WHERE session_id = @p0 AND lease_token = @p1 AND lease_until > now()",
+    [g.sessionId, token]
+  )?
+  if held != 1 {
+    return Ok(value = false)
+  }
+  CloudAgents.PgStore.ex(u, insertGrantSql(), grantParams(g))?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = true)
 }
 
 /// The grants of one session in one tenant, oldest first. The order is by the numeric column,
