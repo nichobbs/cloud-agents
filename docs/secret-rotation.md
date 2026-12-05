@@ -36,6 +36,7 @@ TTL is the lifetime the secret has on its own. "Automated" says what the code do
 | `CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY(_B64)` + `CLOUD_AGENTS_GITHUB_APP_ID` | operator (GitHub App owner) | env of the API | none | GitHub allows two private keys per App: add, deploy, delete the old, runbook E | mint installation tokens for every installation of the App (contents/PR scopes the App holds) | **manual** with a native overlap; per-run tokens it mints expire in an hour |
 | GitHub OAuth client secret (`CLOUD_AGENTS_GITHUB_CLIENT_SECRET`, `LYRIC_CONFIG_CLOUDAGENTS_OAUTH_GITHUB_CLIENTSECRET`) | operator (OAuth App owner) | env of the API | none | GitHub allows two client secrets per OAuth App: add, deploy, delete the old, runbook F | with a user's authorisation code, exchange it for that user's token; cannot act without a code | manual with a native overlap |
 | `CLOUDAGENTS_GRAPH_INGEST_TOKEN` (global fallback bearer to the platform) | operator | env of the API | per platform key (platform side) | mint a platform key, swap the env, revoke the old, runbook G | post provenance objects to the platform graph under the key's tenant; ingest scope only | env read fresh at each delivery attempt (no persisted copy); mint and revoke are the platform's: manual |
+| Tenant GitHub App keys (`tenant_github_apps`) | org owner / admin | database, encrypted under `ENCRYPTION_KEY`; set with `POST /api/orgs/{id}/github-app` (docs/tenant-github-apps.md) | until the owner rotates it | generate a new key in the App's settings, `POST` it (replaces the old atomically), then delete the old key at GitHub | revoke the key at GitHub, then `DELETE` the App | covered by `--reencrypt` for the at-rest key; the App key itself is rotated by the owner |
 | Tenant graph-ingest tokens (`tenant_graph_ingest_tokens`) | org owner / admin | database, encrypted under `ENCRYPTION_KEY`; set with `POST /api/orgs/{id}/graph-ingest-token` | per platform key | set the new token (replaces the old atomically), then revoke the old at the platform, runbook G | as above, for that tenant | covered by `--reencrypt` for the at-rest key; the token itself is rotated by the owner |
 | Import tokens (`cai_...`, `import_tokens`) | each user, per tenant | the importer (a claude.ai scheduled task's network secret); hash in the database | **30 days** by default (`CLOUDAGENTS_IMPORT_TOKEN_TTL_DAYS`, 1 to 365) | create a new token, give it to the importer, revoke the old, runbook H | import routes only (`/api/imports/claude/*`) for one user in one tenant: can add findings to that user's inbox, cannot read sessions or start runs | expiry judged on the database clock, refusal recorded, the page lists the expiry: **automated**; swapping the importer's secret: manual |
 | `CLOUDAGENTS_IMPORT_TOKEN` | the importer's copy of an import token | the importer's environment | same as the token | same as H | same as above | manual |
@@ -93,7 +94,8 @@ dotnet bin/CloudAgents.dll --reencrypt --limit 500 # stop after 500 rewrites (re
   environment as the API (compose: `docker compose run --rm api --reencrypt`, the image entrypoint already runs the dll).
 - **What it covers**, and only this (a test fails if a new `*_encrypted` column is not listed):
   `credentials.value_encrypted`, `github_oauth_refresh.refresh_token`,
-  `tenant_graph_ingest_tokens.value_encrypted`, `web_sessions.github_token_encrypted`.
+  `tenant_graph_ingest_tokens.value_encrypted`, `tenant_github_apps.key_encrypted`,
+  `web_sessions.github_token_encrypted`.
 - **Idempotent, resumable.** A value already under the current key is left alone, so an interrupted
   run is finished by running it again. A rewrite is `UPDATE ... WHERE value = <the old blob>`, so a
   value the running service changed meanwhile is not overwritten with stale plaintext. Each user,
@@ -163,7 +165,7 @@ still on the old value, which is the point), or run step 5 straight after step 3
    the **orphan check** as the table owner, because RLS hides these rows from the service role and
    `--reencrypt` cannot count them (the credential tables have no foreign keys to `users`/`tenants`):
    `SELECT count(*) FROM credentials c WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.user_id)`
-   and the same shape for `github_oauth_refresh` (user) and `tenant_graph_ingest_tokens` (tenant). Any
+   and the same shape for `github_oauth_refresh` (user) and `tenant_graph_ingest_tokens` / `tenant_github_apps` (tenant). Any
    non-zero count is a value still under the old key that removing the previous key would strand.
 5. Remove `ENCRYPTION_KEY_PREVIOUS`; redeploy.
 6. **Backups.** A database backup taken before step 3 holds ciphertext under the old key: it is

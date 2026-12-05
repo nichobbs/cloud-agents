@@ -298,7 +298,23 @@ pub async func createRunnerContainer(
   // scope mints and decrypts nothing. Nothing here logs a value or a token.
   val credScope = CloudAgents.Pg.personalScope(userId)
   val legacyInjection = CloudAgents.RunnerBroker.legacyInjection()
-  val requireApp = CloudAgents.RunnerBroker.requireAppTokens()
+  // The organisation's own GitHub App, if it set one (docs/tenant-github-apps.md). A stored
+  // App that cannot be read refuses the run: it never degrades to the vault token.
+  val tenantAppRow = match CloudAgents.Repository.tenantGithubApp(routeScope) {
+    case Ok(v) -> v
+    case Err(e) -> return Err(error = "Failed to read the organisation's GitHub App configuration: " + CloudAgents.Repository.credentialErrorMessage(e))
+  }
+  val tenantApp = match tenantAppRow {
+    case Some(t) -> Some(value = CloudAgents.RunnerBroker.TenantApp(
+      cfg = CloudAgents.GitHubApp.AppConfig(appId = t.appId, keyPem = t.keyPem), requireTokens = t.requireTokens
+    ))
+    case None -> None
+  }
+  val tenantRequires = match tenantAppRow {
+    case Some(t) -> t.requireTokens
+    case None -> false
+  }
+  val requireApp = CloudAgents.RunnerBroker.requireAppTokens() or tenantRequires
   val profileInfo = match CloudAgents.Repository.profileCredentialInfo(credScope, profileId) {
     case Ok(i) -> i
     case Err(e) -> return Err(error = "Failed to load credentials: " + CloudAgents.Repository.credentialErrorMessage(e))
@@ -316,7 +332,7 @@ pub async func createRunnerContainer(
     }
   }
   val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredential(
-    CloudAgents.GitHubApp.RealGitHubPort(), appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
+    CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
     CloudAgents.Repository.nowMillisLong() / 1000.toLong()
   )
   var appTokenInUse = false

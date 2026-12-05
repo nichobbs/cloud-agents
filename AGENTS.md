@@ -281,6 +281,13 @@ and `GET /api/sessions/{id}/credential-grants`. A new credential path must go th
 `RunnerCredentials.selectCredentials` and be recorded; never log or store an installation token,
 a JWT or the App key.
 
+**Per-tenant GitHub Apps** (`docs/tenant-github-apps.md`): an organisation owner or admin can store the
+organisation's own App (`/api/orgs/{id}/github-app`, `tenant_github_apps`, migration `0016`; the key is
+encrypted and is a `Reencrypt.targets` entry). `RunnerBroker.resolveRepoCredential` tries the tenant App, then
+the platform App (only on `no_installation`/`not_covered`), then the vault token; any other failure of an App
+refuses the run, an unreadable stored App refuses the run, and the tenant's `requireTokens` forbids the vault
+fallback for that tenant (`docker_manager.l` ORs it into the deployment switch before credential selection).
+
 **Runner isolation** (`docs/runner-isolation.md`): the API holds no Docker socket and runs as uid 10001.
 `deploy/docker-proxy/` (Python, standard library only) is the only service with the socket: it allows the
 few calls the API makes (create, start, stop, wait, logs, inspect, remove a container; remove a workspace

@@ -16,6 +16,9 @@ import CloudAgents.PgStore.Orgs
 import CloudAgents.Pg
 import CloudAgents.Repository
 import CloudAgents.Db
+import CloudAgents.GitHubApp
+import CloudAgents.PgStore.TenantGithubApps
+import CloudAgents.RunnerCredentials
 
 @generate(Json)
 pub record CreateOrgRequest {
@@ -36,6 +39,13 @@ pub record CreateInvitationRequest {
 @generate(Json)
 pub record SetGraphIngestTokenRequest {
   pub token: String
+}
+
+@generate(Json)
+pub record SetGithubAppRequest {
+  pub appId: String
+  pub privateKey: String
+  pub requireTokens: Bool
 }
 
 @generate(Json)
@@ -341,6 +351,101 @@ pub func clearGraphIngestTokenHandler(orgId: in String): Result[String, Web.ApiE
     }
     case Err(e) -> {
       println("ERROR: graph ingest token clear: " + CloudAgents.Db.dbErrorMessage(e))
+      Err(Web.internalError("database unavailable"))
+    }
+  }
+}
+
+// ─── The organisation's own GitHub App (docs/tenant-github-apps.md) ──────────
+/// Largest accepted private key (a PEM RSA key is under 4 KiB).
+pub val maxGithubAppKeyLen = 8192
+
+/// The scope an owner/admin acts under on `orgId`'s GitHub App, or the failure.
+func githubAppScope(orgId: in String): Result[CloudAgents.Pg.TenantScope, Web.ApiError] {
+  val userId = CloudAgents.Auth.currentUserId()
+  match CloudAgents.PgStore.Orgs.requireGithubAppManager(userId, orgId) {
+    case Ok(_) -> ()
+    case Err(f) -> return Err(apiErrorOf(f))
+  }
+  return Ok(value = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId))
+}
+
+/// The scope for SETTING or CLEARING the App, recording a permission refusal as `action`.
+func githubAppScopeAudited(orgId: in String, action: in CloudAgents.Audit.Action): Result[CloudAgents.Pg.TenantScope, Web.ApiError] {
+  val userId = CloudAgents.Auth.currentUserId()
+  match CloudAgents.PgStore.Orgs.requireGithubAppManager(userId, orgId) {
+    case Ok(_) -> ()
+    case Err(f) -> {
+      auditRefusal(orgId, action, "org:" + orgId, f)
+      return Err(apiErrorOf(f))
+    }
+  }
+  return Ok(value = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId))
+}
+
+func githubAppStatusJson(s: in Option[CloudAgents.PgStore.TenantGithubApps.TenantGithubAppStatus]): String {
+  return match s {
+    case Some(v) -> "{\"configured\":true,\"appId\":" + str(v.appId) + ",\"requireTokens\":" +
+      (if v.requireTokens { "true" } else { "false" }) + ",\"updatedAt\":" + str(v.updatedAt) + "}"
+    case None -> "{\"configured\":false}"
+  }
+}
+
+/// `GET /api/orgs/{id}/github-app`: whether the organisation has its own App. Owner/admin
+/// only. The key is never returned.
+pub func getGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
+  val sc = githubAppScope(orgId)?
+  return match CloudAgents.Repository.tenantGithubAppStatus(sc) {
+    case Ok(s) -> Ok(value = githubAppStatusJson(s))
+    case Err(e) -> {
+      println("ERROR: github app status: " + CloudAgents.Db.dbErrorMessage(e))
+      Err(Web.internalError("database unavailable"))
+    }
+  }
+}
+
+/// `POST /api/orgs/{id}/github-app`: set or replace the App. The id must be a valid App id
+/// and the key a PEM RSA key that signs and verifies a test JWT; the key is encrypted at
+/// rest and the response never echoes it. Owner/admin only.
+pub func setGithubAppHandler(orgId: in String, req: in SetGithubAppRequest): Result[String, Web.ApiError] {
+  val sc = githubAppScopeAudited(orgId, CloudAgents.Audit.ActGithubAppSet)?
+  val appId = req.appId.trim()
+  val pem = req.privateKey.replace("\\n", "\n").trim()
+  if not CloudAgents.RunnerCredentials.isValidAppId(appId) {
+    return Err(Web.badRequest("appId is not a valid GitHub App id"))
+  }
+  if pem.length == 0 {
+    return Err(Web.badRequest("privateKey is required"))
+  }
+  if pem.length > maxGithubAppKeyLen {
+    return Err(Web.badRequest("privateKey is too long (max 8192 characters)"))
+  }
+  match CloudAgents.GitHubApp.selfCheck(CloudAgents.GitHubApp.AppConfig(appId = appId, keyPem = pem)) {
+    case Ok(_) -> ()
+    case Err(_) -> return Err(Web.badRequest("privateKey is not a usable PEM RSA private key"))
+  }
+  match CloudAgents.Repository.putTenantGithubApp(appId, pem, req.requireTokens, sc) {
+    case Ok(_) -> ()
+    case Err(e) -> {
+      println("ERROR: github app store: " + CloudAgents.Repository.credentialErrorMessage(e))
+      return Err(Web.internalError("failed to store the GitHub App"))
+    }
+  }
+  CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActGithubAppSet, "org:" + orgId)
+  return getGithubAppHandler(orgId)
+}
+
+/// `DELETE /api/orgs/{id}/github-app`: remove it (runs then use the platform App or the
+/// vault token). Owner/admin only.
+pub func clearGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
+  val sc = githubAppScopeAudited(orgId, CloudAgents.Audit.ActGithubAppClear)?
+  return match CloudAgents.Repository.deleteTenantGithubApp(sc) {
+    case Ok(_) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActGithubAppClear, "org:" + orgId)
+      Ok(value = okJson())
+    }
+    case Err(e) -> {
+      println("ERROR: github app clear: " + CloudAgents.Db.dbErrorMessage(e))
       Err(Web.internalError("database unavailable"))
     }
   }

@@ -112,6 +112,10 @@ installation, the token covers them all. If they span owners (or any repository 
 repository that cannot be covered. We do not mint several tokens and pick one, and we do
 not give a partial token the agent would silently fail with mid-run.
 
+**An organisation's own App.** An owner or admin can register the organisation's own GitHub App
+(`POST /api/orgs/{id}/github-app`); its runs try that App first, then the platform App, then the
+vault token. See `docs/tenant-github-apps.md` for the resolution order and what refuses a run.
+
 ### D2. The minimum permissions, and why
 
 | Permission | Level | Why |

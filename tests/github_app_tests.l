@@ -284,7 +284,7 @@ test "every other failure is a failure the caller must not fall back on" {
   }
   assertTrue(messageOf(mintForRepos(fake(403, 200, goodReply), cfg(), plan(), 1700000000.toLong())).contains("suspended"), "403 says why")
   assertTrue(messageOf(mintForRepos(fake(429, 200, goodReply), cfg(), plan(), 1700000000.toLong())).contains("rate limited"), "429 says why")
-  assertTrue(messageOf(mintForRepos(fake(401, 200, goodReply), cfg(), plan(), 1700000000.toLong())).contains("CLOUD_AGENTS_GITHUB_APP_ID"), "401 says what to check")
+  assertTrue(messageOf(mintForRepos(fake(401, 200, goodReply), cfg(), plan(), 1700000000.toLong())).contains("the App id and the private key"), "401 says what to check")
 }
 
 test "a transport failure is a failure, not a fallback" {

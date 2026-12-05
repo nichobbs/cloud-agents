@@ -1474,6 +1474,37 @@ impl Web.Handler for RouteClearGraphIngestToken {
   }
 }
 
+record RouteGetGithubApp {
+}
+
+impl Web.Handler for RouteGetGithubApp {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.getGithubAppHandler(pparam(req, "oid")))
+  }
+}
+
+record RouteSetGithubApp {
+}
+
+impl Web.Handler for RouteSetGithubApp {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Orgs.SetGithubAppRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Orgs.setGithubAppHandler(pparam(req, "oid"), decoded))
+  }
+}
+
+record RouteClearGithubApp {
+}
+
+impl Web.Handler for RouteClearGithubApp {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.clearGithubAppHandler(pparam(req, "oid")))
+  }
+}
+
 record RouteAcceptInvitation {
 }
 
@@ -3263,6 +3294,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/orgs/{oid}/graph-ingest-token", RouteGetGraphIngestToken())
   router = Web.addPost(router, "/api/orgs/{oid}/graph-ingest-token", RouteSetGraphIngestToken())
   router = Web.addDelete(router, "/api/orgs/{oid}/graph-ingest-token", RouteClearGraphIngestToken())
+  router = Web.addGet(router, "/api/orgs/{oid}/github-app", RouteGetGithubApp())
+  router = Web.addPost(router, "/api/orgs/{oid}/github-app", RouteSetGithubApp())
+  router = Web.addDelete(router, "/api/orgs/{oid}/github-app", RouteClearGithubApp())
   router = Web.addPost(router, "/api/invitations/accept", RouteAcceptInvitation())
 
   // Credential store: per-user secrets injected into runner containers.
