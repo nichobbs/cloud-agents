@@ -381,7 +381,7 @@ class ProxyEndToEnd(unittest.TestCase):
         statuses = []
 
         def create():
-            statuses.append(request(server.server_address[1], "POST", "/containers/create", json.dumps({"Image": "codex:base"}).encode())[0])
+            statuses.append(request(server.server_address[1], "POST", "/containers/create", json.dumps({"Image": "codex:base", "HostConfig": {"NetworkMode": "none"}}).encode())[0])
 
         try:
             threads = [threading.Thread(target=create) for _ in range(12)]
