@@ -11,7 +11,11 @@ test "networkModeForPolicy maps policies to a Docker NetworkMode" {
   // fail-closed assertions below.
   Env.SetEnvironmentVariable("CLOUD_AGENTS_RESTRICTED_NETWORK", "")
   assertEqual(networkModeForPolicy("none"), "none", "'none' isolates the container")
-  assertEqual(networkModeForPolicy("full"), "", "'full' uses the default bridge")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "")
+  assertEqual(networkModeForPolicy("full"), "none", "'full' with no full network fails closed, never the default bridge (#1374)")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "full-net")
+  assertEqual(networkModeForPolicy("full"), "full-net", "'full' joins the dedicated full network")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "")
   // With no CLOUD_AGENTS_RESTRICTED_NETWORK configured, 'restricted' must fail
   // closed to full isolation, never the default bridge (#247).
   assertEqual(networkModeForPolicy("restricted"), "none", "'restricted' fails closed without an egress network")
@@ -165,7 +169,9 @@ test "networkModeForPolicyWithCallbacks matches networkModeForPolicy except opte
   // Callbacks off: identical to networkModeForPolicy in every case, including
   // 'none' — the whole point of the flag being off by default (#6).
   assertEqual(networkModeForPolicyWithCallbacks("none", false), "none", "callbacks off: 'none' still fully isolates")
-  assertEqual(networkModeForPolicyWithCallbacks("full", false), "", "callbacks off: 'full' unchanged")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "full-net")
+  assertEqual(networkModeForPolicyWithCallbacks("full", false), "full-net", "callbacks off: 'full' unchanged")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "")
   assertEqual(
     networkModeForPolicyWithCallbacks("restricted", false),
     "none",
@@ -181,7 +187,9 @@ test "networkModeForPolicyWithCallbacks matches networkModeForPolicy except opte
   )
   // 'full'/'restricted' are never touched by this function regardless of the
   // callbacks flag — only 'none' has a callbacks-specific carve-out (#5).
-  assertEqual(networkModeForPolicyWithCallbacks("full", true), "", "callbacks on: 'full' still unchanged")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "full-net")
+  assertEqual(networkModeForPolicyWithCallbacks("full", true), "full-net", "callbacks on: 'full' still unchanged")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "")
   assertEqual(
     networkModeForPolicyWithCallbacks("restricted", true),
     "none",
@@ -371,14 +379,15 @@ test "the effective policy: empty takes the default, known words stand, unknown 
   assertFalse(isKnownPolicy(""), "empty is not a word")
 }
 
-test "a session with no profile resolves to default-deny, and only an explicit full reaches the default bridge" {
+test "a session with no profile resolves to default-deny, and only an explicit full reaches the full network" {
   Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_RESTRICTED_NETWORK", "")
   assertEqual(networkModeForPolicy(""), "none", "no profile and no egress network fails closed to none, not the bridge")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_RESTRICTED_NETWORK", "egress-net")
   assertEqual(networkModeForPolicy(""), "egress-net", "no profile joins the restricted network")
   assertEqual(networkModeForPolicy("restricted"), "egress-net", "explicit restricted joins it")
-  assertEqual(networkModeForPolicy("full"), "", "an explicit full profile keeps the default bridge")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "full-net")
+  assertEqual(networkModeForPolicy("full"), "full-net", "an explicit full profile joins the dedicated full network")
   assertEqual(networkModeForPolicy("none"), "none", "none stays none")
   assertEqual(networkModeForPolicy("whatever"), "none", "an unknown policy is isolated, never the bridge")
   assertEqual(networkModeForPolicy("Full"), "none", "a miscased full is isolated")
@@ -387,12 +396,38 @@ test "a session with no profile resolves to default-deny, and only an explicit f
   assertEqual(networkModeForPolicy(""), "egress-net", "a bad default setting fails closed to restricted")
   // An operator can still choose the old behaviour explicitly.
   Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "full")
-  assertEqual(networkModeForPolicy(""), "", "an explicit full default restores the bridge")
+  assertEqual(networkModeForPolicy(""), "full-net", "an explicit full default uses the dedicated full network")
   assertEqual(networkModeForPolicy("restricted"), "egress-net", "a profile can still pick restricted under a full default")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "none")
   assertEqual(networkModeForPolicy(""), "none", "a none default isolates")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_RESTRICTED_NETWORK", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "")
+}
+
+test "the full network is never the shared default bridge, and a missing one is reported (#1374)" {
+  assertEqual(fullNetworkFrom(""), "", "empty is no network")
+  assertEqual(fullNetworkFrom("default"), "", "the shared default bridge is refused")
+  assertEqual(fullNetworkFrom("bridge"), "", "the bridge is refused")
+  assertEqual(fullNetworkFrom("host"), "", "host networking is refused")
+  assertEqual(fullNetworkFrom("none"), "", "none is not a full network")
+  assertEqual(fullNetworkFrom("container:abc"), "", "joining a container's network is refused")
+  assertEqual(fullNetworkFrom(" runner-full"), "", "padding is refused")
+  assertEqual(fullNetworkFrom("cloud-agents-runner-full"), "cloud-agents-runner-full", "a named network is accepted")
+
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_DEFAULT_NETWORK_POLICY", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "default")
+  assertEqual(networkModeForPolicy("full"), "none", "an env that still names default fails closed")
+  assertTrue(fullNetworkProblem("full").length > 0, "and the start path is told why")
+  assertTrue(fullNetworkProblem("full").contains("CLOUD_AGENTS_FULL_NETWORK"), "the message names the variable")
+  assertEqual(fullNetworkProblem("restricted"), "", "restricted needs no full network")
+  assertEqual(fullNetworkProblem("none"), "", "none needs no full network")
+  assertEqual(fullNetworkProblem(""), "", "no profile is restricted, not full")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "full-net")
+  assertEqual(fullNetworkProblem("full"), "", "a configured network clears the problem")
+  assertTrue(fullNetworkBanner().startsWith("Full-policy runner network: full-net"), "the banner names it")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK", "")
+  assertTrue(fullNetworkBanner().startsWith("WARNING"), "the banner warns when it is missing")
 }
 
 test "the callback-aware mode resolves the default first" {

@@ -90,6 +90,11 @@ services:
       # network policy / DNS) — same meaning here.
       - CLOUD_AGENTS_RESTRICTED_NETWORK=${CLOUD_AGENTS_RESTRICTED_NETWORK:-cloud-agents-egress}
       - CLOUD_AGENTS_EGRESS_PROXY=${CLOUD_AGENTS_EGRESS_PROXY:-http://egress-proxy:3128}
+      # The network a 'full'-policy runner joins (#1374): a dedicated NON-internal bridge (real
+      # internet) that no service of ours is on except the callback-only gateway. It replaces the
+      # shared default bridge, which put such a runner next to the API, postgres and the rest.
+      # Never `default`: the API and the Docker proxy both refuse it, so an old value fails loudly.
+      - CLOUD_AGENTS_FULL_NETWORK=${CLOUD_AGENTS_FULL_NETWORK:-cloud-agents-runner-full}
       # Default-deny egress (docs/egress-policy.md): a session with no profile (or an
       # empty profile policy) gets this policy. restricted = the internal network above
       # with the allowlisting proxy as its only way out; "full" must be chosen per
@@ -214,10 +219,11 @@ services:
       - DOCKER_PROXY_CPUS=${DOCKER_PROXY_CPUS:-}
       - DOCKER_PROXY_PIDS=${DOCKER_PROXY_PIDS:-}
       - DOCKER_PROXY_READONLY_ROOTFS=${DOCKER_PROXY_READONLY_ROOTFS:-}
-      # The networks a runner may join: the default bridge and "none" (the explicit `full`
-      # policy and full isolation), the restricted egress network, and the callback network
-      # when one is configured.
-      - DOCKER_PROXY_ALLOWED_NETWORKS=default,none,${CLOUD_AGENTS_RESTRICTED_NETWORK:-cloud-agents-egress}${CLOUD_AGENTS_CALLBACK_NETWORK:+,${CLOUD_AGENTS_CALLBACK_NETWORK}}
+      # The networks a runner may join: "none" (full isolation), the restricted egress network,
+      # the dedicated full-policy runner network, and the callback network when one is
+      # configured. NOT the shared default bridge (#1374): the proxy refuses to start if
+      # `default` is listed, and refuses a create that names it.
+      - DOCKER_PROXY_ALLOWED_NETWORKS=none,${CLOUD_AGENTS_RESTRICTED_NETWORK:-cloud-agents-egress},${CLOUD_AGENTS_FULL_NETWORK:-cloud-agents-runner-full}${CLOUD_AGENTS_CALLBACK_NETWORK:+,${CLOUD_AGENTS_CALLBACK_NETWORK}}
       # The only host paths a runner may mount, read-only: chat attachments (a directory the proxy checks
       # for symlinks, hence the mount below) and the corporate CA bundle (NODE_EXTRA_CA_CERTS: an exact
       # file, which must live outside the data directory).
@@ -496,8 +502,8 @@ services:
   # the API for the MCP callbacks and nothing else on it, and the API is not on their
   # network: this stock caddy:2 container is, and forwards only
   # /api/sessions/{id}/callbacks/... to api:8080 (everything else is 404, the
-  # X-Forwarded-For an agent sends is replaced). It is the only service on both the
-  # agent network and the default one: agents cannot reach the API directly, postgres, the
+  # X-Forwarded-For an agent sends is replaced). It is the only service on both an agent
+  # network (restricted or full) and the default one: agents cannot reach the API directly, postgres, the
   # frontend or anything else in the stack.
   callback-gateway:
     image: caddy:2
@@ -506,6 +512,7 @@ services:
     networks:
       - default
       - agent_egress
+      - runner_full
     depends_on:
       - api
     restart: unless-stopped
@@ -520,6 +527,13 @@ networks:
   agent_egress:
     name: ${CLOUD_AGENTS_RESTRICTED_NETWORK:-cloud-agents-egress}
     internal: true
+  # NOT internal (real internet): where 'full'-policy runners join (the API names it in
+  # CLOUD_AGENTS_FULL_NETWORK; pinned name for the same reason as above). Its only other member is
+  # the callback gateway, so a full runner reaches the internet and the callback routes and nothing
+  # else of ours: not the API, postgres, the docker proxy or the frontend, which are on other
+  # networks (Docker keeps separate bridges apart). Override both together.
+  runner_full:
+    name: ${CLOUD_AGENTS_FULL_NETWORK:-cloud-agents-runner-full}
   # The proxy's way out.
   egress_out: {}
   # INTERNAL: the API and the Docker proxy, nothing else (no runner, no database, no internet).

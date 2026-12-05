@@ -508,6 +508,12 @@ pub async func createRunnerContainer(
   if callbackWarning.length > 0 {
     println(callbackWarning + " (session " + sessionId + ")")
   }
+  // A `full` run needs the dedicated full network; without one, refuse with the reason
+  // (never the shared default bridge, never a silent downgrade to isolation; #1374).
+  val fullNetProblem = CloudAgents.NetworkPolicy.fullNetworkProblem(policy)
+  if fullNetProblem.length > 0 {
+    return Err(error = fullNetProblem)
+  }
   val proxyEnv = CloudAgents.NetworkPolicy.proxyEnvForPolicy(policy)
   var pi = 0
   while pi < proxyEnv.length {
@@ -522,7 +528,7 @@ pub async func createRunnerContainer(
     policy,
     CloudAgents.NetworkPolicy.callbacksFeatureEnabled()
   )
-  // Explicit DNS servers for the 'full'/default policy's default-bridge
+  // Explicit DNS servers for the 'full' policy's dedicated-network
   // container (empty for 'restricted'/'none' — see runnerDnsServers' doc
   // comment). createContainerWithNetworkAndDns with an empty dns list is
   // byte-identical to createContainerWithNetwork, so this always calls the

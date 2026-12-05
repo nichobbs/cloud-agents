@@ -286,7 +286,13 @@ a JWT or the App key.
 few calls the API makes (create, start, stop, wait, logs, inspect, remove a container; remove a workspace
 volume; ping), **rewrites every `POST /containers/create` body to the policy** (all capabilities dropped but
 CHOWN/DAC_OVERRIDE/FOWNER/SETUID/SETGID, `no-new-privileges`, memory/CPU/PID limits, forced log cap, no privileged mode, host binds only as `<attachments root>/<session id>` (lstat-checked, no symlinks) and one CA file, the runner images and volume patterns only) and acts only on containers it labelled
-`cloud-agents.managed`. A new Docker call in `docker_manager.l` needs its endpoint added to
+`cloud-agents.managed`. **Runner networks** are exactly `none`, `CLOUD_AGENTS_RESTRICTED_NETWORK` (internal,
+allowlisting proxy), `CLOUD_AGENTS_FULL_NETWORK` (the `full` policy: a dedicated NON-internal network with only
+the callback gateway on it, `cloud-agents-runner-full`) and the optional callback network, all via
+`DOCKER_PROXY_ALLOWED_NETWORKS`; the shared `default` bridge is not allowed (#1374): the proxy refuses to start with
+`default` listed and refuses a create that names or omits the network, and a `full` session with no usable
+`CLOUD_AGENTS_FULL_NETWORK` is refused at start with a message (`CloudAgents.NetworkPolicy.fullNetworkProblem`),
+never silently isolated or put on the bridge. `scripts/check-compose-paths.sh` keeps compose and policy in agreement. A new Docker call in `docker_manager.l` needs its endpoint added to
 `deploy/docker-proxy/policy.py` with a test; a new bind or network a runner needs goes in the policy
 (`DOCKER_PROXY_*`), never as a wider allowlist. `Lyric.Docker`'s create sets only image, env, binds,
 network mode and DNS: everything else comes from the proxy. A cloned repository's `.mcp.json` is not

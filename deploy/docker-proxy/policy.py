@@ -35,7 +35,7 @@ DEFAULTS = {
     "cpus": "2",
     "pids": "512",
     "images": "claude-code:base,codex:base,opencode:base,gemini:base,antigravity:base",
-    "networks": "default,none",
+    "networks": "none",
     "host_ro_dirs": "",
     "host_ro_files": "",
     "log_max_size": "100m",
@@ -150,7 +150,14 @@ def parse_networks(text):
     allowed = set()
     for item in items:
         if item == "default":
-            allowed.add("")
+            # The shared default bridge put runners next to every other container on it
+            # (#1374). A deployment that still lists it must fail at start, loudly.
+            raise ConfigError(
+                "the shared 'default' bridge is no longer an allowed runner network: remove "
+                "'default' from DOCKER_PROXY_ALLOWED_NETWORKS and name the dedicated full-policy "
+                "runner network instead (compose: CLOUD_AGENTS_FULL_NETWORK, default "
+                "cloud-agents-runner-full); see docs/runner-isolation.md"
+            )
         elif _NETWORK_RE.fullmatch(item):
             if item in ("host", "bridge", "container"):
                 raise ConfigError("network %r cannot be allowed" % item)
@@ -455,9 +462,10 @@ def validate_bind(bind, policy):
 
 def _network_mode(raw, policy):
     _check_text(raw, "NetworkMode")
-    mode = "" if raw == "default" else raw
-    if mode in policy.networks:
-        return mode
+    # No special case for "" or "default": the shared default bridge is not a runner network
+    # (#1374), so both are refused unless an operator named a network of that exact name.
+    if raw and raw in policy.networks:
+        return raw
     _refuse(403, "that network mode is not allowed")
 
 

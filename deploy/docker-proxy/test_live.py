@@ -21,6 +21,10 @@ URL = os.environ.get("DOCKER_PROXY_LIVE_URL", "")
 IMAGE = os.environ.get("DOCKER_PROXY_LIVE_IMAGE", "")
 RO_DIR = os.environ.get("DOCKER_PROXY_LIVE_RO_DIR", "")
 PROXY_CONTAINER = os.environ.get("DOCKER_PROXY_LIVE_CONTAINER", "")
+# The two dedicated runner networks the script created and allowed (the compose files' agent_egress and
+# runner_full), and a network that exists but is NOT allowed.
+FULL_NETWORK = os.environ.get("DOCKER_PROXY_LIVE_FULL_NETWORK", "")
+RESTRICTED_NETWORK = os.environ.get("DOCKER_PROXY_LIVE_RESTRICTED_NETWORK", "")
 
 EXPECTED_CAPS = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
 
@@ -165,6 +169,29 @@ class Live(unittest.TestCase):
             status, payload = call("POST", "/v1.40/containers/create", body)
             self.assertIn(status, (400, 403), (body, payload))
         self.assertEqual(container_count(), before, "no container was created by a refused request")
+
+    def test_the_shared_default_bridge_is_refused_and_the_dedicated_runner_networks_are_accepted(self):
+        # #1374: a runner may no longer land on the shared default bridge, by name or by omission.
+        before = container_count()
+        for mode in ("default", "", "bridge"):
+            status, payload = call("POST", "/v1.40/containers/create", runner_body(self.volume, NetworkMode=mode))
+            self.assertEqual(status, 403, (mode, payload))
+        body = runner_body(self.volume)
+        del body["HostConfig"]["NetworkMode"]
+        status, payload = call("POST", "/v1.40/containers/create", body)
+        self.assertEqual(status, 403, ("NetworkMode omitted", payload))
+        self.assertEqual(container_count(), before, "no container was created on the default bridge")
+        # The dedicated networks are accepted and the daemon really attaches the runner to them.
+        for network in (FULL_NETWORK, RESTRICTED_NETWORK):
+            if not network:
+                continue
+            cid = self.create(NetworkMode=network)
+            info = inspect(cid)
+            self.assertEqual(info["HostConfig"]["NetworkMode"], network)
+            self.assertEqual(list(info["NetworkSettings"]["Networks"]), [network])
+        # An existing network the operator did not list is refused.
+        status, payload = call("POST", "/v1.40/containers/create", runner_body(self.volume, NetworkMode=PROXY_CONTAINER + "-unlisted"))
+        self.assertEqual(status, 403, payload)
 
     def test_a_real_symlink_planted_in_the_attachments_directory_is_refused(self):
         # RO_DIR/evil is a symlink to / (made by the script as the "API" would). The daemon would follow it.

@@ -18,7 +18,7 @@ the result), `deploy/egress/` (the proxy config and allowlist), the compose file
 |---|---|
 | `restricted` | the **internal** Docker network named by `CLOUD_AGENTS_RESTRICTED_NETWORK`, whose only way out is the allowlisting proxy; `HTTP(S)_PROXY`, `NO_PROXY` and `NODE_USE_ENV_PROXY` set |
 | `none` | no network at all |
-| `full` | Docker's default bridge: unrestricted internet |
+| `full` | the dedicated **non-internal** runner network named by `CLOUD_AGENTS_FULL_NETWORK` (`cloud-agents-runner-full` in the compose files): unrestricted internet, and no API, database or Docker proxy on it (never the shared default bridge, #1374) |
 
 A session with **no profile**, or a profile whose policy is empty, gets
 `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, which is `restricted` unless set. The
@@ -29,7 +29,8 @@ resolution (`effectivePolicyWith`) is deliberately closed:
 - an unknown policy string on a profile is `none`, never `full` (the API validates
   profiles and the database constrains the column, so this only guards a bad row);
 - `restricted` with no egress network configured is `none` (no network), as before,
-  not the bridge.
+  not a bridge. `full` with no usable `CLOUD_AGENTS_FULL_NETWORK` refuses the run with a message
+  (it is never silently isolated or placed on the default bridge).
 
 ## What ships
 
@@ -197,9 +198,8 @@ exercise), so mapping is operational today.
   variable to use the default name) before `docker compose up`.
 - **Callbacks.** `CLOUD_AGENTS_CALLBACK_API_URL` defaults to
   `http://callback-gateway:8080` in the compose files, which resolves on the agent
-  network. A profile using `full` lands on the default bridge, where that name does
-  not resolve: set a URL reachable from the bridge if `full` sessions need the MCP
-  callbacks. Runners no longer reach the API directly (`http://api:8080` is not on
+  network. The callback gateway is also on the full runner network, so the same name
+  resolves for `full` sessions (and only the callback routes are forwarded there too). Runners no longer reach the API directly (`http://api:8080` is not on
   their network).
 - **Proxy image and healthcheck.** The proxy's healthcheck is `squid -k check`; a
   proxy that is up but not ready is unhealthy. Override the image with
