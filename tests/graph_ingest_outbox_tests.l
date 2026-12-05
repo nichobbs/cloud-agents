@@ -237,15 +237,33 @@ func settle(uid: in String, id: in String): Unit {
   }
 }
 
-func claimsId(claims: in slice[CloudAgents.Repository.ClaimedGraphIngest], id: in String): Bool {
-  var i = 0
-  while i < claims.length {
-    if claims[i].row.id == id {
-      return true
+/// The claim `id` ends up in, or None. One drain claims at most 100 rows across every tenant,
+/// oldest `next_attempt_at` first (`claim_graph_ingest_outbox`), so on a database with more due
+/// rows than that (left behind by earlier runs) the first batch need not hold this test's row.
+/// Each batch leases what it returns, so asking again reaches the next rows; stop at the row or
+/// when nothing is due. The test then asserts what it always did, about its own row only.
+func claimRow(id: in String): Option[CloudAgents.Repository.ClaimedGraphIngest] {
+  var batches = 0
+  while batches < 10000 {
+    val claims = mustClaimDue(100)
+    for c in claims {
+      if c.row.id == id {
+        return Some(value = c)
+      }
     }
-    i = i + 1
+    if claims.length == 0 {
+      return None
+    }
+    batches = batches + 1
   }
-  return false
+  panic("claimRow: the due set never emptied")
+}
+
+func claimsRow(id: in String): Bool {
+  return match claimRow(id) {
+    case Some(_) -> true
+    case None -> false
+  }
 }
 
 test "a freshly enqueued row is immediately claimable" {
@@ -257,7 +275,7 @@ test "a freshly enqueued row is immediately claimable" {
   assertTrue(row.id.length > 0, "enqueue mints an id")
   assertEqual(row.attempts, "0", "attempts starts at zero")
   assertEqual(row.deliveredAt, "", "not delivered yet")
-  assertTrue(claimsId(mustClaimDue(500), row.id), "a fresh row is due immediately (next_attempt_at = created_at)")
+  assertTrue(claimsRow(row.id), "a fresh row is due immediately (next_attempt_at = created_at)")
   settle(me, row.id)
 }
 
@@ -267,7 +285,7 @@ test "a failed attempt schedules a future retry and excludes the row from the du
   }
   val me = freshUser("outbox-attempt")
   val row = mustEnqueue(me, "sess-B", "{\"objects\":[]}", "https://platform.example/api/ingest")
-  assertTrue(claimsId(mustClaimDue(500), row.id), "due before any attempt is recorded")
+  assertTrue(claimsRow(row.id), "due before any attempt is recorded")
 
   val delay = CloudAgents.GraphIngestOutbox.backoffDelayMillis(1, row.id)
   match CloudAgents.Repository.markGraphIngestAttempt(row.id, "1", "simulated: connection refused", CloudAgents.Repository.nowMillis(), delay, owner(me)) {
@@ -276,7 +294,7 @@ test "a failed attempt schedules a future retry and excludes the row from the du
   }
   // The scheduled retry is at least 15s out (attempt 1's minimum delay), so it
   // is never due "right now" in the few milliseconds this test takes to run.
-  assertTrue(not claimsId(mustClaimDue(500), row.id), "a row with a future next_attempt_at is not due yet")
+  assertTrue(not claimsRow(row.id), "a row with a future next_attempt_at is not due yet")
   settle(me, row.id)
 }
 
@@ -290,7 +308,7 @@ test "marking a row delivered removes it from the due scan" {
     case Ok(n) -> assertEqualInt(n, 1, "one row marked delivered")
     case Err(e) -> assertTrue(false, "markGraphIngestDelivered failed: " + CloudAgents.Db.dbErrorMessage(e))
   }
-  assertTrue(not claimsId(mustClaimDue(500), row.id), "a delivered row is never due again")
+  assertTrue(not claimsRow(row.id), "a delivered row is never due again")
 
   // A second markGraphIngestDelivered on the same (now-delivered) row is a
   // guarded no-op (delivered_at = '' in the WHERE clause) — 0 rows affected,
@@ -311,7 +329,7 @@ test "a row that exhausts its attempt cap is marked terminal and excluded foreve
     case Ok(n) -> assertEqualInt(n, 1, "one row marked terminal")
     case Err(e) -> assertTrue(false, "markGraphIngestTerminal failed: " + CloudAgents.Db.dbErrorMessage(e))
   }
-  assertTrue(not claimsId(mustClaimDue(500), row.id), "a terminal row is excluded from the due scan")
+  assertTrue(not claimsRow(row.id), "a terminal row is excluded from the due scan")
 }
 
 test "idempotent re-enqueue of the same session+body returns the existing row, not a duplicate" {
@@ -382,8 +400,8 @@ test "a claimed row is not claimed again while its lease holds" {
   }
   val me = freshUser("outbox-lease")
   val row = mustEnqueue(me, "sess-L", "{\"objects\":[]}", "https://platform.example/api/ingest")
-  assertTrue(claimsId(mustClaimDue(500), row.id), "the first drain claims the due row")
-  assertTrue(not claimsId(mustClaimDue(500), row.id), "an overlapping drain does not claim it again")
+  assertTrue(claimsRow(row.id), "the first drain claims the due row")
+  assertTrue(not claimsRow(row.id), "an overlapping drain does not claim it again")
   match CloudAgents.Repository.claimGraphIngest(row.id, owner(me)) {
     case Ok(b) -> assertTrue(not b, "an immediate attempt cannot take a row a drain holds")
     case Err(e) -> assertTrue(false, "claimGraphIngest failed: " + CloudAgents.Db.dbErrorMessage(e))
@@ -405,7 +423,7 @@ test "claimGraphIngest takes a due row exactly once" {
     case Ok(b) -> assertTrue(not b, "a second claim fails while the first holds")
     case Err(e) -> assertTrue(false, "claimGraphIngest failed: " + CloudAgents.Db.dbErrorMessage(e))
   }
-  assertTrue(not claimsId(mustClaimDue(500), row.id), "a drain does not take a row an immediate attempt holds")
+  assertTrue(not claimsRow(row.id), "a drain does not take a row an immediate attempt holds")
   settle(me, row.id)
 }
 
@@ -418,13 +436,9 @@ test "a row whose session no longer exists is still claimed and its outcome reco
   }
   val me = freshUser("outbox-orphan")
   val row = mustEnqueue(me, "sess-deleted", "{\"objects\":[]}", "https://platform.example/api/ingest")
-  val claims = mustClaimDue(500)
-  assertTrue(claimsId(claims, row.id), "the orphaned row is claimed")
-  var claimed = claims[0]
-  for c in claims {
-    if c.row.id == row.id {
-      claimed = c
-    }
+  val claimed = match claimRow(row.id) {
+    case Some(c) -> c
+    case None -> panic("the orphaned row is not claimed")
   }
   assertEqual(claimed.tenantScope.userId, me, "it is claimed under its owner's scope")
   match CloudAgents.Repository.markGraphIngestDelivered(row.id, CloudAgents.Repository.nowMillis(), claimed.tenantScope) {

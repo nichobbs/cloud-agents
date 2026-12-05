@@ -156,6 +156,41 @@ func due(): slice[String] {
   }
 }
 
+// The cross-tenant sweep returns at most 100 sessions, never-attempted ones first and
+// then by tenant id, so sessions left due by earlier runs (or by suites that don't archive
+// theirs) can fill the whole list before this test's own sessions appear, and the order
+// assertions below would be about somebody else's rows. Archive every session the sweep
+// lists now, before this test seeds its own: that is what `retire` does for the test's own
+// sessions, and these are leftovers of runs that did not get to. Call it before seeding.
+func archiveLeftoverDue(): Unit {
+  var seen: slice[String] = []
+  var rounds = 0
+  while rounds < 10000 {
+    var fresh = 0
+    for id in due() {
+      if indexIn(seen, id) < 0 {
+        seen = seen.append(id)
+        fresh = fresh + 1
+        match CloudAgents.SessionStore.sessionRouteScope(id) {
+          case Ok(Some(sc)) -> {
+            match CloudAgents.SessionStore.updateSessionArchived(id, sc, "1") {
+              case Ok(_) -> ()
+              case Err(e) -> panic("could not archive " + id + ": " + CloudAgents.Db.dbErrorMessage(e))
+            }
+          }
+          case Ok(None) -> ()
+          case Err(e) -> panic("could not resolve the scope of " + id + ": " + CloudAgents.Db.dbErrorMessage(e))
+        }
+      }
+    }
+    if fresh == 0 {
+      return ()
+    }
+    rounds = rounds + 1
+  }
+  panic("archiveLeftoverDue: the sweep kept listing new sessions")
+}
+
 func agentOk(sid: in String, op: in String, body: in String): String {
   match ledgerCallbackHandler(sid, op, "Bearer tok-" + sid, body) {
     case Ok(env) -> {
@@ -713,6 +748,7 @@ test "a pass stops at its call budget and the rest waits for the next" {
     return
   }
   val me = freshUser("sync-budget")
+  archiveLeftoverDue()
   val s1 = seedSession()
   defer {
     retire(s1)
@@ -764,6 +800,7 @@ test "the maintenance run takes the least recently attempted sessions first" {
     return
   }
   val me = freshUser("sync-fair-sessions")
+  archiveLeftoverDue()
   val s1 = seedSession()
   defer {
     retire(s1)
