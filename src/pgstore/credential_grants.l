@@ -97,8 +97,9 @@ pub func record(g: in CloudAgents.RunnerCredentials.GrantRecord): Result[Unit, C
   return Ok(value = ())
 }
 
-/// The grants of one session in one tenant, oldest first. Authorisation is the
-/// handler's: this returns every owner's rows of that tenant and session.
+/// The grants of one session in one tenant, oldest first. The order is by the numeric column,
+/// qualified: a bare `ORDER BY id` resolves to the `id::text AS id` output column and sorts
+/// "10" before "9". Authorisation is the handler's: this returns every owner's rows of that tenant and session.
 pub func listForSession(sessionId: in String, tenantId: in String): Result[slice[StoredGrant], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
@@ -108,7 +109,7 @@ pub func listForSession(sessionId: in String, tenantId: in String): Result[slice
   val rows = CloudAgents.PgStore.q(
     u,
     "SELECT id::text AS id, occurred_at::text AS occurred_at, session_id, run_seq::text AS run_seq, tenant_id, user_id, harness, mode, credential_names, repo_source, app_repos, app_permissions, app_token_expires_at, installation_id, grant_digest, app_fallback " +
-      "FROM run_credential_grants WHERE session_id = @p0 AND tenant_id = @p1 ORDER BY id",
+      "FROM run_credential_grants WHERE session_id = @p0 AND tenant_id = @p1 ORDER BY run_credential_grants.id",
     params
   )?
   CloudAgents.PgStore.commit(u)?

@@ -10,6 +10,7 @@ package CloudAgents.RunnerRenewalTests
 import Std.Core
 import Db as LyricDb
 import Std.Environment
+import Std.Parse
 import Std.Testing
 import Std.Uuid
 import CloudAgents.Auth
@@ -355,6 +356,56 @@ test "a run is limited to maxRenewalsPerRun renewals" {
   assertEqualInt(refusedStatus(res), 403, "the limit is reached")
   assertEqual(refusedCode(res), "limit_reached", "the code")
   assertEqualInt(mintCount(), 0, "nothing minted")
+}
+
+/// Regression (the cap test failed on a fresh database, once in a while on a reused one): the
+/// grants of a session must come back OLDEST FIRST by the numeric id. The list once ordered by
+/// the text alias `id` (`id::text AS id ... ORDER BY id`), so ids "10".."13" sorted before "9"; the
+/// base grant (id 9) then came AFTER its renewals and reset the renewal count to 0, serving a 25th
+/// renewal. The sequence is moved to just below a power of ten so the ids cross a digit boundary
+/// whatever the database already holds.
+test "grants are listed oldest first across a digit boundary of the id, so the renewal count is right" {
+  if not live() {
+    return
+  }
+  ownerSql(
+    "SELECT setval(pg_get_serial_sequence('public.run_credential_grants', 'id'), " +
+      "power(10, length((SELECT coalesce(max(id), 0) + 1 FROM public.run_credential_grants)::text)::int)::bigint - 2)"
+  )
+  val w = world("app_token", true)
+  var i = 0
+  while i < maxRenewalsPerRun {
+    recordGrant(
+      CloudAgents.RunnerCredentials.GrantRecord(
+        sessionId = w.sessionId, runSeq = 3, tenantId = w.sc.tenantId, userId = w.userId, harness = "claude", mode = "default",
+        credentialNames = ["GITHUB_TOKEN"], repoSource = renewalGrantSource, appRepos = ["acme/web", "acme/lib"],
+        appPermissions = "", appTokenExpiresAt = startExpiry, installationId = "4242", appFallback = ""
+      )
+    )
+    i = i + 1
+  }
+  val rows = grants(w)
+  assertEqualInt(rows.length.toInt(), maxRenewalsPerRun + 1, "base + every renewal")
+  assertEqual(rows[0].repoSource, "app_token", "the base grant is first")
+  var prev = 0.toLong()
+  for r in rows {
+    val n = match tryParseLong(r.id) {
+      case Ok(v) -> v
+      case Err(_) -> -1.toLong()
+    }
+    assertTrue(n > prev, "ids ascend numerically")
+    prev = n
+  }
+  val res = renew(w, nearExpiry)
+  assertEqual(refusedCode(res), "limit_reached", "the cap holds")
+  assertEqualInt(mintCount(), 0, "nothing minted")
+  // Put the sequence back below the ids this test used (its rows go), so a reused database does
+  // not grow a digit on every run.
+  ownerSql("DELETE FROM public.run_credential_grants WHERE session_id = '" + w.sessionId + "'")
+  ownerSql(
+    "SELECT setval(pg_get_serial_sequence('public.run_credential_grants', 'id'), " +
+      "coalesce((SELECT max(id) FROM public.run_credential_grants), 1))"
+  )
 }
 
 test "a renewal for another run number does not count against this run" {
