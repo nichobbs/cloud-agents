@@ -364,7 +364,12 @@ test "notifications, and nothing crosses tenants" {
     case Ok(v) -> v
     case Err(e) -> panic(dbErrorMessage(e))
   }
-  assertEqual(since[0].id, n1.id, "oldest first after a cursor")
+  assertEqualInt(since.length.toInt(), 2, "both after an empty cursor")
+  // Timestamps have millisecond resolution and ids are random, so two rows made in the same
+  // millisecond tie and their order is arbitrary: only assert the order when the times differ.
+  if since[0].createdAt != since[1].createdAt {
+    assertEqual(since[0].id, n1.id, "oldest first after a cursor")
+  }
   val otherTenant = fresh()
   val theirs = match Store.listNotifications(sid, otherTenant) {
     case Ok(v) -> v
