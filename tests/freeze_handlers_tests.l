@@ -823,6 +823,64 @@ test "the sweep pages: a capped call reports truncated and the next call reaches
   assertEqualInt(all.summary.listed, 3, "and handles all three")
 }
 
+/// Put a session the freeze lists as WARM (idle, container kept) without running it.
+func makeWarm(sc: in CloudAgents.Pg.TenantScope, id: in String): Unit {
+  val conn = match CloudAgents.Pg.connectService() {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  defer {
+    conn.close()
+  }
+  val tx = match CloudAgents.Pg.beginTenantUnit(conn, sc) {
+    case Ok(t) -> t
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  match CloudAgents.Pg.execIn(tx, "UPDATE sessions SET status = 'WARM' WHERE id = @p0", [id]) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  match CloudAgents.Pg.commitUnit(tx) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+}
+
+test "repeated sweeps make progress past more WARM sessions than the cap (#1365)" {
+  if not live() {
+    return
+  }
+  val sc = CloudAgents.Pg.personalScope(newUser("warmpg"))
+  val sfx = uid()
+  // WARM ids sort before the RUNNING ones, so a sweep that cannot mark a WARM
+  // session handled would re-list the same three forever and never reach the rest.
+  val warm = ["a-warm1-" + sfx, "a-warm2-" + sfx, "a-warm3-" + sfx]
+  val running = ["z-run1-" + sfx, "z-run2-" + sfx]
+  for w in warm {
+    runWith(sc, w, "ctr-" + uid())
+    makeWarm(sc, w)
+  }
+  for r in running {
+    runWith(sc, r, "ctr-" + uid())
+  }
+  val key = match validateKey("tenant", sc.tenantId, "") {
+    case Ok(k) -> k
+    case Err(e) -> panic(e)
+  }
+  // Five matches, a cap of two: three calls must reach every one of them.
+  val s1 = CloudAgents.FreezeHandlers.sweepWith(key, FakeStopper(failOn = ""), 2, CloudAgents.Freeze.stopBudgetMs)
+  val s2 = CloudAgents.FreezeHandlers.sweepWith(key, FakeStopper(failOn = ""), 2, CloudAgents.Freeze.stopBudgetMs)
+  val s3 = CloudAgents.FreezeHandlers.sweepWith(key, FakeStopper(failOn = ""), 2, CloudAgents.Freeze.stopBudgetMs)
+  assertTrue(s1.truncated and s2.truncated, "five matches for a cap of two stay truncated")
+  assertEqualInt(s3.summary.listed, 2, "the third call still lists a full page")
+  for r in running {
+    assertTrue(cancelled(sc, r), "a RUNNING session behind the WARM ones is reached")
+  }
+  for w in warm {
+    assertTrue(cancelled(sc, w), "a WARM session is marked handled too")
+  }
+}
+
 test "a sweep out of time budget skips the rest and says so" {
   if not live() {
     return
