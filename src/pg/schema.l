@@ -65,12 +65,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements()),
     PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements()),
     PgMigration(version = "0014_spaces", statements = spaceStatements()),
-    PgMigration(version = "0015_capture_redaction", statements = captureRedactionStatements())
+    PgMigration(version = "0015_capture_redaction", statements = captureRedactionStatements()),
+    PgMigration(version = "0016_tenant_github_apps", statements = tenantGithubAppStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0015_capture_redaction"
+  return "0016_tenant_github_apps"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1019,6 +1020,16 @@ func graphIngestTokenStatements(): slice[String] {
     "tenant_graph_ingest_tokens",
     "value_encrypted text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), " +
       "PRIMARY KEY (tenant_id)"
+  )
+}
+
+/// 0016: a per-tenant GitHub App (docs/tenant-github-apps.md). One row per tenant; the
+/// private key is encrypted at rest and never read back by an endpoint.
+func tenantGithubAppStatements(): slice[String] {
+  return tenantTable(
+    "tenant_github_apps",
+    "app_id text NOT NULL, key_encrypted text NOT NULL, require_tokens boolean NOT NULL DEFAULT false, " +
+      "updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id)"
   )
 }
 

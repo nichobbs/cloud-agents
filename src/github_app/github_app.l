@@ -494,7 +494,7 @@ func failed(kind: in String, message: in String): MintOutcome {
 /// A refusal text from a status only (never the response body or the error's own text).
 func statusMessage(what: in String, status: in Int): String {
   if status == 401 {
-    return what + ": GitHub rejected the App credentials (401); check CLOUD_AGENTS_GITHUB_APP_ID and the private key"
+    return what + ": GitHub rejected the App credentials (401); check the App id and the private key"
   }
   if status == 403 {
     return what + ": GitHub refused (403): the installation may be suspended or the App is rate limited"
