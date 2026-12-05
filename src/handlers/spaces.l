@@ -75,6 +75,8 @@ pub record SavePlanRequest {
 pub record DecideProposalRequest {
   pub decision: String
   pub reason: String
+  /// The `contentHash` of the proposal as fetched; required to approve (see `approvalAcknowledged`).
+  pub reviewedHash: String
 }
 
 @generate(Json)
@@ -572,7 +574,9 @@ pub func listProposalsHandler(spaceId: in String, status: in String): Result[Str
 /// most `maxDecisionReasonLen` characters (400).
 /// The reason is stored with the decision and echoed in the response. 409 when
 /// the proposal is not open (already decided or withdrawn, or unknown), so of two
-/// racing owners exactly one wins.
+/// racing owners exactly one wins. An approval must quote `reviewedHash`, the proposal's
+/// current `contentHash` (404 for an unknown proposal, 409 for a missing or stale hash);
+/// a rejection needs none.
 pub func decideProposalHandler(
   spaceId: in String, proposalId: in String, req: in DecideProposalRequest
 ): Result[String, Web.ApiError] {
@@ -590,6 +594,19 @@ pub func decideProposalHandler(
   }
   if reason.length > maxDecisionReasonLen {
     return Err(error = Web.badRequest("reason is too long (max " + toString(maxDecisionReasonLen) + " characters)"))
+  }
+  // An approval must quote the content hash of the proposal as it stands, so it cannot be
+  // given without fetching the proposal. 404 for an unknown proposal, 409 for a stale or
+  // missing acknowledgement (re-fetch and review), checked before the write.
+  if req.decision == "approved" {
+    val current = match CloudAgents.PgStore.Spaces.getProposal(spaceId, proposalId, sc) {
+      case Ok(Some(p)) -> p
+      case Ok(None) -> return Err(error = Web.notFound("Proposal not found"))
+      case Err(e) -> return Err(error = dbError(e))
+    }
+    if not CloudAgents.Spaces.Model.approvalAcknowledged(req.decision, req.reviewedHash, current.contentHash) {
+      return Err(error = Web.conflict("Approval must quote the proposal's current contentHash; fetch the proposal and review it first"))
+    }
   }
   return match CloudAgents.PgStore.Spaces.decideProposal(spaceId, proposalId, req.decision, reason, sc.userId, sc) {
     case Ok(Some(p)) -> Ok(value = p.toJson())

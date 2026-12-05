@@ -80,8 +80,9 @@ container, a compromised proxy image supply chain beyond the pinned base.
 | A runner gains privilege (setuid binary, file capabilities) | possible | all capabilities dropped but the five the entrypoint's root phase needs, and `no-new-privileges` |
 | A hostile `.mcp.json` runs a command before any prompt | yes (claude) | off by default; a profile must opt in |
 | A runner binds a host path or another tenant's volume | the API chooses the binds | only volume names matching the runner patterns with fixed targets, plus two read-only host shapes: `<attachments root>/<session id>` and one exact CA file |
+| A compromised API deletes another session's workspace volume | yes | removal is refused while an unmanaged (non-runner) container mounts it. **Still possible** for another session's volume that only managed runners (or nothing) use: names carry no ownership the proxy can check |
 | A compromised API mounts ANOTHER user's workspace or home volume read-write | yes | **still possible**: the proxy checks the name pattern, not who owns it. Names carry user and session ids; the proxy cannot know which belong together |
-| A compromised API starts many containers or creates many volumes | yes | containers: capped by `DOCKER_PROXY_MAX_CONTAINERS` (default 64, 429 beyond). Volumes: **not capped** (a bind auto-creates a volume); disk exhaustion is a residual |
+| A compromised API starts many containers or creates many volumes | yes | containers: capped by `DOCKER_PROXY_MAX_CONTAINERS` (default 64, 429 beyond). container creates are serialised with their budget check, so concurrent creates cannot overshoot the cap. Volumes: **not capped** (a bind auto-creates a volume); disk exhaustion is a residual |
 | A runner reaches other containers on the default bridge | yes | closed (#1374): the shared `default` bridge is not an allowed runner network. `restricted` runners join the internal `cloud-agents-egress` network, `full` runners the dedicated non-internal `cloud-agents-runner-full` network (`CLOUD_AGENTS_FULL_NETWORK`) whose only service is the callback-only gateway: not the API, postgres, the docker proxy or the frontend. The proxy refuses to start if `default` is listed and refuses a create that names it or omits the network |
 | A compromised API plants a symlink in the attachments directory | not applicable | refused: every component is `lstat`ed, symlinks are refused (below); a swap between check and the daemon's resolution is a documented residual |
 
@@ -140,7 +141,7 @@ api ──tcp (docker_control network, internal)──▶ docker-proxy ──uni
   | `DELETE /containers/{id}?force=true` | `force` and `v` only |
   | `GET /containers/{id}/logs?stdout=true&stderr=true` | `follow`, `since`, `until`, `timestamps`, `tail` also |
   | `GET /containers/{id}/json` | inspect; `size` only |
-  | `DELETE /volumes/{name}` | only names matching the workspace-volume pattern; `force` refused |
+  | `DELETE /volumes/{name}` | only names matching the workspace-volume pattern; `force` refused; **refused (403) while any container that is not labelled `cloud-agents.managed` mounts the volume** (the proxy lists containers filtered by that volume first). Residual: volumes carry no label (a bind auto-creates them), so a volume used only by another session's runner, or by nothing, is not told apart from one's own |
 
   Everything else is refused: `images/*` (no pull, no build, no `images/json`), `exec`, `attach`,
   `archive`, `kill`, `restart`, `update`, `rename`, `top`, `stats`, `export`, `commit`,

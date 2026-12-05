@@ -100,3 +100,62 @@ test "Test orderNeedsYou breaks ties by id and handles empty" {
   assertEqual(res[0].id, "a", "tie by id")
   assertEqualInt(orderNeedsYou([]).length.toInt(), 0, "empty")
 }
+
+// proposalContentHash / approvalAcknowledged (offline; no database)
+
+func baseHash(): String {
+  return proposalContentHash("decision", "title", "detail", "[\"a\",\"b\"]", "recommend", "body")
+}
+
+test "Test proposalContentHash is deterministic lowercase sha256 hex" {
+  val h = baseHash()
+  assertEqual(h, baseHash(), "same inputs, same hash")
+  assertEqualInt(h.length.toInt(), 64, "64 hex chars")
+  assertEqual(h, h.toLower(), "lowercase")
+}
+
+test "Test proposalContentHash changes when any one field changes" {
+  val h = baseHash()
+  assertTrue(h != proposalContentHash("plan_change", "title", "detail", "[\"a\",\"b\"]", "recommend", "body"), "kind")
+  assertTrue(h != proposalContentHash("decision", "title2", "detail", "[\"a\",\"b\"]", "recommend", "body"), "title")
+  assertTrue(h != proposalContentHash("decision", "title", "detail2", "[\"a\",\"b\"]", "recommend", "body"), "detail")
+  assertTrue(h != proposalContentHash("decision", "title", "detail", "[\"a\"]", "recommend", "body"), "optionsJson")
+  assertTrue(h != proposalContentHash("decision", "title", "detail", "[\"a\",\"b\"]", "recommend2", "body"), "recommendation")
+  assertTrue(h != proposalContentHash("decision", "title", "detail", "[\"a\",\"b\"]", "recommend", "body2"), "proposedBody")
+}
+
+test "Test proposalContentHash length prefixes keep field boundaries apart" {
+  assertTrue(proposalContentHash("k", "ab", "c", "", "", "") != proposalContentHash("k", "a", "bc", "", "", ""), "title/detail boundary")
+  assertTrue(proposalContentHash("", "", "", "", "ab", "c") != proposalContentHash("", "", "", "", "a", "bc"), "recommendation/body boundary")
+  assertTrue(proposalContentHash("ab", "c", "", "", "", "") != proposalContentHash("a", "bc", "", "", "", ""), "kind/title boundary")
+  assertTrue(proposalContentHash("x", "", "", "", "", "") != proposalContentHash("", "x", "", "", "", ""), "moving a value between fields")
+  assertTrue(proposalContentHash("1:a", "", "", "", "", "") != proposalContentHash("", "", "", "", "", "1:a"), "prefix-looking content")
+}
+
+test "Test proposalContentHash handles all-empty fields" {
+  val e = proposalContentHash("", "", "", "", "", "")
+  assertEqualInt(e.length.toInt(), 64, "still a full hash")
+  assertEqual(e, proposalContentHash("", "", "", "", "", ""), "deterministic")
+  assertTrue(e != baseHash(), "differs from non-empty")
+  assertTrue(e != proposalContentHash("", "", "", "", "", "x"), "one non-empty field differs")
+}
+
+test "Test approvalAcknowledged requires the matching hash to approve" {
+  val h = baseHash()
+  assertTrue(approvalAcknowledged("approved", h, h), "matching hash")
+  assertTrue(not approvalAcknowledged("approved", "stale", h), "stale hash")
+  assertTrue(not approvalAcknowledged("approved", h, proposalContentHash("decision", "title", "edited", "", "", "")), "hash of other content")
+  assertTrue(not approvalAcknowledged("approved", "", h), "missing reviewed hash")
+  assertTrue(not approvalAcknowledged("approved", "", ""), "both empty never acknowledges")
+  assertTrue(not approvalAcknowledged("approved", h, ""), "empty current hash never acknowledges")
+  assertTrue(not approvalAcknowledged("approved", h.toUpper(), h), "case-sensitive")
+}
+
+test "Test approvalAcknowledged needs no hash for any non-approve decision" {
+  val h = baseHash()
+  assertTrue(approvalAcknowledged("rejected", "", h), "reject, no hash")
+  assertTrue(approvalAcknowledged("rejected", "stale", h), "reject, stale hash")
+  assertTrue(approvalAcknowledged("rejected", "", ""), "reject, nothing")
+  assertTrue(approvalAcknowledged("other", "", h), "other decision")
+  assertTrue(approvalAcknowledged("", "", h), "empty decision")
+}

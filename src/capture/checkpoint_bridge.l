@@ -45,6 +45,7 @@ import Std.Core
 import Std.Collections
 import CloudAgents.Capture
 import CloudAgents.Capture.GitDiff
+import CloudAgents.Ledger.Redact
 import Testamur.CheckpointFormat.Model
 import Testamur.CheckpointFormat.Canon
 import Testamur.CheckpointFormat.Adapt
@@ -99,7 +100,9 @@ pub func runnerContext(
     workspace = workspace,
     taskRef = None,
     startedAt = startedAt,
-    promptText = promptText,
+    // The prompt carries ledger text, feedback and an attachment manifest as well as the
+    // user's words: redact it before it becomes a content-addressed step (docs/capture-redaction.md §2.2).
+    promptText = redactText(promptText),
     model = model,
     permission = permissionOf(permission),
     tree = treeHash

@@ -9,6 +9,7 @@ package CloudAgents.Spaces.Model
 
 import Std.Core
 import Std.Parse
+import CloudAgents.Crypto
 
 // ── Vocabularies ──────────────────────────────────────────────────────────────
 /// planning | active | done | archived
@@ -101,6 +102,9 @@ pub record Proposal {
   pub reason: String
   pub createdAt: String
   pub decidedAt: String
+  /// Lowercase hex SHA-256 of the content an owner reviews (`proposalContentHash`). Derived on
+  /// read, never stored; an approval must quote it (`approvalAcknowledged`).
+  pub contentHash: String
 }
 
 // ── Rules ─────────────────────────────────────────────────────────────────────
@@ -218,4 +222,29 @@ pub func orderNeedsYou(items: in slice[RankedNeedsYou]): slice[NeedsYouItem] {
     acc = acc.append(r.item)
   }
   return acc
+}
+
+func lengthPrefixed(f: in String): String {
+  return toString(f.length) + ":" + f
+}
+
+/// The fingerprint of what an owner reads before deciding: kind, title, detail, options,
+/// recommendation and proposed body, each length-prefixed so no two different proposals share
+/// an input. Content is immutable once raised, so the hash names exactly what was reviewed.
+pub func proposalContentHash(
+  kind: in String, title: in String, detail: in String, optionsJson: in String, recommendation: in String,
+  proposedBody: in String
+): String {
+  return CloudAgents.Crypto.sha256Hex(
+    lengthPrefixed(kind) + lengthPrefixed(title) + lengthPrefixed(detail) + lengthPrefixed(optionsJson) + lengthPrefixed(recommendation) + lengthPrefixed(proposedBody)
+  )
+}
+
+/// An approval is acknowledged only when the request quotes the proposal's current content
+/// hash, which a client can only get by fetching the proposal. A rejection needs no acknowledgement.
+pub func approvalAcknowledged(decision: in String, reviewedHash: in String, contentHash: in String): Bool {
+  if decision != "approved" {
+    return true
+  }
+  return contentHash.length > 0 and reviewedHash == contentHash
 }

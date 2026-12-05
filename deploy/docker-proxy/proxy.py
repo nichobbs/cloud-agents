@@ -74,6 +74,9 @@ class ProxyServer(ThreadingHTTPServer):
         self.upstream = upstream
         self.client_timeout = client_timeout
         self._slots = threading.BoundedSemaphore(max_connections)
+        # Serialises the container-budget check with the create it guards, so concurrent creates
+        # cannot all pass the check before any of them is counted.
+        self.create_lock = threading.Lock()
 
     def connect_upstream(self, timeout=None):
         kind, where = self.upstream
@@ -190,13 +193,16 @@ class Handler(BaseHTTPRequestHandler):
         if route.kind == "create":
             body = self._read_body(policy.max_create_body_bytes)
             forward_body = pol.rewrite_create(body, policy)
-            self._check_container_budget()
-            self._forward(route, forward_body)
+            with self.server.create_lock:
+                self._check_container_budget()
+                self._forward(route, forward_body)
             return
         extra = self._read_body(1024)
         # A client library may send an empty JSON object on these (and nothing else is accepted).
         if extra and not (route.kind in ("start", "stop", "wait") and extra.strip() == b"{}"):
             raise pol.PolicyError(403, "this request takes no body")
+        if route.kind == "volume_rm":
+            self._authorize_volume(route.target)
         if route.kind not in ("ping", "volume_rm"):
             if policy.require_label:
                 route.target = self._authorize_container(route.target)
@@ -234,6 +240,31 @@ class Handler(BaseHTTPRequestHandler):
         if labels.get(pol.MANAGED_LABEL) != "1":
             raise pol.PolicyError(403, "that container is not a Cloud Agents runner")
         return full
+
+    def _authorize_volume(self, name):
+        """Refuse to remove a workspace volume that any container NOT labelled as this proxy's runner
+        mounts (a compromised API cannot use the proxy to delete another workload's volume). The
+        proxy does not create volumes (a bind auto-creates them), so a volume itself carries no
+        label; the container list, filtered by volume, is the only ownership signal. A volume no
+        container references is allowed: that is the normal state after the API removes its runner.
+        Residual (docs/runner-isolation.md): a managed runner of ANOTHER session is not told apart."""
+        conn = self.server.connect_upstream(timeout=30)
+        try:
+            query = urllib.parse.urlencode({"all": "1", "filters": json.dumps({"volume": [name]}, separators=(",", ":"))})
+            conn.request("GET", "/containers/json?" + query, headers={"Host": "docker"})
+            resp = conn.getresponse()
+            data = resp.read(8 * 1024 * 1024)
+            if resp.status != 200:
+                raise pol.PolicyError(502, "the Docker daemon could not list its containers")
+        finally:
+            conn.close()
+        try:
+            users = json.loads(data.decode("utf-8"))
+            unmanaged = [c for c in users if (c.get("Labels") or {}).get(pol.MANAGED_LABEL) != "1"]
+        except (ValueError, RecursionError, TypeError, AttributeError):
+            raise pol.PolicyError(502, "the Docker daemon sent an unreadable answer")
+        if unmanaged:
+            raise pol.PolicyError(403, "that volume is used by a container that is not a Cloud Agents runner")
 
     def _check_container_budget(self):
         """Refuse a create when this proxy's labelled containers already number the policy's cap."""

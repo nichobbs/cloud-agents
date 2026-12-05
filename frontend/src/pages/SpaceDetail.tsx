@@ -99,7 +99,7 @@ export function SpaceDetail() {
       {(error || actionError) && <div style={errorStyle}>{actionError || error}</div>}
       <NeedsYouPanel
         items={needsYou /* the backend's order: blocking ledger entries first, then oldest first */}
-        onDecide={(pid, decision, reason) => act(() => api.decideProposal(id, pid, decision, reason))}
+        onDecide={(pid, decision, reason) => act(() => api.decideProposal(id, pid, decision, reason, proposals.find(p => p.id === pid)?.contentHash ?? ''))}
         onApprovePlan={version => act(() => api.approvePlan(id, version))}
         proposals={proposals}
         proposalsStatus={tabsStatus}

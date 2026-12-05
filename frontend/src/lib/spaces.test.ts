@@ -18,7 +18,7 @@ describe('wire types', () => {
     const p: Proposal = {
       id: '1', spaceId: 's', kind: 'question', status: 'open', title: 't', detail: '', optionsJson: '[]',
       recommendation: '', proposedBody: '', raisedBySession: 's1', raisedByUser: '', decision: '', decidedBy: '',
-      reason: '', createdAt: '1', decidedAt: '',
+      reason: '', createdAt: '1', decidedAt: '', contentHash: '',
     };
     const h: PlanHistory = { latest: null, versions: [] };
     expect(p.decision).toBe('');

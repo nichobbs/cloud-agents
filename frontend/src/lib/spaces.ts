@@ -71,6 +71,8 @@ export interface Proposal {
   reason: string;
   createdAt: string;
   decidedAt: string;
+  /** Fingerprint of the content the owner reviews; an approval must quote it. */
+  contentHash: string;
 }
 
 export interface NeedsYouItem {
