@@ -360,17 +360,23 @@ pub func clearGraphIngestTokenHandler(orgId: in String): Result[String, Web.ApiE
 /// Largest accepted private key (a PEM RSA key is under 4 KiB).
 pub val maxGithubAppKeyLen = 8192
 
-/// The scope an owner/admin acts under on `orgId`'s GitHub App; a refused write is recorded
-/// as `action` when one is given.
-func githubAppScope(orgId: in String, action: in Option[CloudAgents.Audit.Action]): Result[CloudAgents.Pg.TenantScope, Web.ApiError] {
+/// The scope an owner/admin acts under on `orgId`'s GitHub App, or the failure.
+func githubAppScope(orgId: in String): Result[CloudAgents.Pg.TenantScope, Web.ApiError] {
+  val userId = CloudAgents.Auth.currentUserId()
+  match CloudAgents.PgStore.Orgs.requireGithubAppManager(userId, orgId) {
+    case Ok(_) -> ()
+    case Err(f) -> return Err(apiErrorOf(f))
+  }
+  return Ok(value = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId))
+}
+
+/// The scope for SETTING or CLEARING the App, recording a permission refusal as `action`.
+func githubAppScopeAudited(orgId: in String, action: in CloudAgents.Audit.Action): Result[CloudAgents.Pg.TenantScope, Web.ApiError] {
   val userId = CloudAgents.Auth.currentUserId()
   match CloudAgents.PgStore.Orgs.requireGithubAppManager(userId, orgId) {
     case Ok(_) -> ()
     case Err(f) -> {
-      match action {
-        case Some(a) -> auditRefusal(orgId, a, "org:" + orgId, f)
-        case None -> ()
-      }
+      auditRefusal(orgId, action, "org:" + orgId, f)
       return Err(apiErrorOf(f))
     }
   }
@@ -388,7 +394,7 @@ func githubAppStatusJson(s: in Option[CloudAgents.PgStore.TenantGithubApps.Tenan
 /// `GET /api/orgs/{id}/github-app`: whether the organisation has its own App. Owner/admin
 /// only. The key is never returned.
 pub func getGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
-  val sc = githubAppScope(orgId, None)?
+  val sc = githubAppScope(orgId)?
   return match CloudAgents.Repository.tenantGithubAppStatus(sc) {
     case Ok(s) -> Ok(value = githubAppStatusJson(s))
     case Err(e) -> {
@@ -402,7 +408,7 @@ pub func getGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
 /// and the key a PEM RSA key that signs and verifies a test JWT; the key is encrypted at
 /// rest and the response never echoes it. Owner/admin only.
 pub func setGithubAppHandler(orgId: in String, req: in SetGithubAppRequest): Result[String, Web.ApiError] {
-  val sc = githubAppScope(orgId, Some(value = CloudAgents.Audit.ActGithubAppSet))?
+  val sc = githubAppScopeAudited(orgId, CloudAgents.Audit.ActGithubAppSet)?
   val appId = req.appId.trim()
   val pem = req.privateKey.replace("\\n", "\n").trim()
   if not CloudAgents.RunnerCredentials.isValidAppId(appId) {
@@ -432,7 +438,7 @@ pub func setGithubAppHandler(orgId: in String, req: in SetGithubAppRequest): Res
 /// `DELETE /api/orgs/{id}/github-app`: remove it (runs then use the platform App or the
 /// vault token). Owner/admin only.
 pub func clearGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
-  val sc = githubAppScope(orgId, Some(value = CloudAgents.Audit.ActGithubAppClear))?
+  val sc = githubAppScopeAudited(orgId, CloudAgents.Audit.ActGithubAppClear)?
   return match CloudAgents.Repository.deleteTenantGithubApp(sc) {
     case Ok(_) -> {
       CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActGithubAppClear, "org:" + orgId)

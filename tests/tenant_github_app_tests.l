@@ -205,7 +205,7 @@ test "handlers authorise owner/admin only, validate input, and never return the 
 
   asUser(owner)
   assertEqual(body(CloudAgents.Orgs.getGithubAppHandler(orgId)), "{\"configured\":false}", "absent at first")
-  assertEqualInt(httpStatus(CloudAgents.Orgs.setGithubAppHandler(orgId, request("not-a-number", pemKey, false))), 400, "bad app id")
+  assertEqualInt(httpStatus(CloudAgents.Orgs.setGithubAppHandler(orgId, request("bad id!", pemKey, false))), 400, "bad app id")
   assertEqualInt(httpStatus(CloudAgents.Orgs.setGithubAppHandler(orgId, request("123456", "", false))), 400, "no key")
   assertEqualInt(httpStatus(CloudAgents.Orgs.setGithubAppHandler(orgId, request("123456", "-----BEGIN RSA PRIVATE KEY-----\nnope\n-----END RSA PRIVATE KEY-----", false))), 400, "unusable key")
   val setBody = body(CloudAgents.Orgs.setGithubAppHandler(orgId, request("  123456  ", pemKey, true)))
