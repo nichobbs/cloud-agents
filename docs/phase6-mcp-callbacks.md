@@ -127,6 +127,12 @@ each at most):
 
 v2 tools are specced in §7.
 
+**Not a shim tool: runner GitHub token renewal.** `POST /api/sessions/{id}/callbacks/github-token`
+is called by the container's git credential helper (`docker/github-credential-helper.sh`), not the MCP
+shim, with the same callback bearer and gateway. It serves a running App-token run a new
+repository-restricted installation token; see `docs/runner-credentials.md` "Renewal" (freeze gate,
+grant row before serving, at most 24 per run, within 15 minutes of expiry, vault runs answered 409).
+
 ## 5. Host-side changes (this repo)
 
 - New package `CloudAgents.Callbacks` (`src/handlers/callbacks.l`):
