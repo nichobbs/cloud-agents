@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
 import policy as pol
@@ -30,6 +31,7 @@ class FakeDaemon(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             PG_ID: {"labels": {"com.docker.compose.service": "postgres"}, "name": "postgres"},
         }
         self.created = []
+        self.create_delay = 0.0
 
     def resolve(self, ref):
         if ref in self.containers:
@@ -89,11 +91,20 @@ class FakeHandler(BaseHTTPRequestHandler):
         if path == "/containers/create":
             cid = ("c%d" % len(self.server.containers)).ljust(64, "c")
             doc = json.loads(body)
+            time.sleep(self.server.create_delay)
             self.server.created.append(doc)
             self.server.containers[cid] = {"labels": doc.get("Labels", {}), "name": "new-" + cid[:6]}
             return self._json(201, {"Id": cid, "Warnings": []})
         if path == "/containers/json":
-            return self._json(200, [{"Id": cid} for cid, c in self.server.containers.items() if c["labels"].get("cloud-agents.managed") == "1"])
+            filters = json.loads(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("filters", ["{}"])[0])
+            out = []
+            for cid, c in self.server.containers.items():
+                if "label" in filters and not all(c["labels"].get(f.split("=")[0]) == f.split("=")[1] for f in filters["label"]):
+                    continue
+                if "volume" in filters and not set(filters["volume"]) & set(c.get("volumes", [])):
+                    continue
+                out.append({"Id": cid, "Labels": c["labels"]})
+            return self._json(200, out)
         parts = path.strip("/").split("/")
         if parts[0] == "containers" and len(parts) >= 2:
             cid = self.server.resolve(parts[1])
@@ -332,6 +343,118 @@ class ProxyEndToEnd(unittest.TestCase):
     def test_volume_removal_is_limited_to_workspace_volumes(self):
         status, _, _ = request(self.port, "DELETE", "/v1.43/volumes/session-gh-1-abc-workspace", None)
         self.assertEqual(status, 204)
+
+    def test_volume_removal_is_refused_while_an_unmanaged_container_uses_it(self):
+        vol = "session-gh-2-abc-workspace"
+        self.daemon.containers[PG_ID]["volumes"] = [vol]
+        try:
+            status, _, _ = request(self.port, "DELETE", "/v1.43/volumes/" + vol, None)
+            self.assertEqual(status, 403)
+            self.assertNotIn(("DELETE", "/v1.43/volumes/" + vol), self.seen())
+            # a managed runner using it (its own) does not block the removal
+            self.daemon.containers[PG_ID].pop("volumes")
+            self.daemon.containers[RUNNER_ID]["volumes"] = [vol]
+            self.assertEqual(request(self.port, "DELETE", "/v1.43/volumes/" + vol, None)[0], 204)
+        finally:
+            self.daemon.containers[PG_ID].pop("volumes", None)
+            self.daemon.containers[RUNNER_ID].pop("volumes", None)
+
+    def test_volume_removal_with_an_unmanaged_user_among_managed_ones_is_refused(self):
+        vol = "session-gh-3-abc-workspace"
+        self.daemon.containers[RUNNER_ID]["volumes"] = [vol]
+        self.daemon.containers[OTHER_ID]["volumes"] = [vol]
+        try:
+            self.assertEqual(request(self.port, "DELETE", "/volumes/" + vol, None)[0], 403)
+        finally:
+            self.daemon.containers[RUNNER_ID].pop("volumes", None)
+            self.daemon.containers[OTHER_ID].pop("volumes", None)
+
+    def test_concurrent_creates_cannot_exceed_the_container_budget(self):
+        path = os.path.join(self.dir, "budget.sock")
+        daemon = FakeDaemon(path)
+        daemon.create_delay = 0.1  # widens the list-then-create window
+        threading.Thread(target=daemon.serve_forever, daemon=True).start()
+        values = dict(pol.DEFAULTS)
+        values["max_containers"] = "4"
+        server = prx.ProxyServer(("127.0.0.1", 0), pol.Policy(values), ("unix", path))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        statuses = []
+
+        def create():
+            statuses.append(request(server.server_address[1], "POST", "/containers/create", json.dumps({"Image": "codex:base"}).encode())[0])
+
+        try:
+            threads = [threading.Thread(target=create) for _ in range(12)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(30)
+            managed = [c for c in daemon.containers.values() if c["labels"].get("cloud-agents.managed") == "1"]
+            self.assertEqual(len(managed), 4, "cap 4, one already existed, so three creates fit exactly")
+            self.assertEqual(statuses.count(201), 3, statuses)
+            self.assertEqual(statuses.count(429), 9, statuses)
+        finally:
+            server.shutdown()
+            daemon.shutdown()
+
+    def _client_leaves_during(self, action, started_by):
+        """A client that disconnects mid-`action` releases the upstream connection AND its slot:
+        with a one-slot server, a fresh request succeeds afterwards (not a 503)."""
+        path = os.path.join(self.dir, "leave-%s.sock" % action)
+        daemon = FakeDaemon(path)
+        daemon.wait_started = threading.Event()
+        daemon.wait_closed = threading.Event()
+        original = FakeHandler.do_POST, FakeHandler.do_GET
+
+        def hold(handler):
+            if handler.path.split("?")[0].endswith("/" + action):
+                handler._body()
+                handler.send_response(200)
+                handler.send_header("Transfer-Encoding", "chunked")
+                handler.end_headers()
+                handler.wfile.flush()
+                handler.server.wait_started.set()
+                try:
+                    handler.connection.settimeout(10)
+                    handler.connection.recv(1)  # b"" once the proxy closes its upstream connection
+                except OSError:
+                    pass
+                handler.server.wait_closed.set()
+                return
+            FakeHandler._any(handler)
+
+        FakeHandler.do_POST = FakeHandler.do_GET = hold
+        threading.Thread(target=daemon.serve_forever, daemon=True).start()
+        server = prx.ProxyServer(("127.0.0.1", 0), pol.Policy(dict(pol.DEFAULTS)), ("unix", path), max_connections=1, client_timeout=5)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        try:
+            sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+            sock.sendall(started_by % RUNNER_ID.encode())
+            self.assertTrue(daemon.wait_started.wait(5), "the request reached the daemon")
+            busy = socket.create_connection(("127.0.0.1", port), timeout=5)
+            self.assertTrue(busy.recv(4096).startswith(b"HTTP/1.1 503"), "the only slot is held while the client is connected")
+            busy.close()
+            sock.close()
+            self.assertTrue(daemon.wait_closed.wait(10), "the proxy closed its upstream connection after the client left")
+            deadline = time.time() + 10
+            status = None
+            while time.time() < deadline:
+                status = request(port, "GET", "/_ping")[0]
+                if status == 200:
+                    break
+                time.sleep(0.2)
+            self.assertEqual(status, 200, "the connection slot was released")
+        finally:
+            FakeHandler.do_POST, FakeHandler.do_GET = original
+            server.shutdown()
+            daemon.shutdown()
+
+    def test_a_client_leaving_during_a_wait_releases_the_upstream_connection_and_the_slot(self):
+        self._client_leaves_during("wait", b"POST /containers/%s/wait HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+
+    def test_a_client_leaving_during_logs_releases_the_upstream_connection_and_the_slot(self):
+        self._client_leaves_during("logs", b"GET /containers/%s/logs?stdout=true&follow=true HTTP/1.1\r\nHost: x\r\n\r\n")
 
     def test_an_oversized_create_body_is_refused(self):
         big = json.dumps({"Image": "claude-code:base", "Env": ["A=" + "x" * (5 * 1024 * 1024)]}).encode()

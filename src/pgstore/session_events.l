@@ -26,6 +26,7 @@ import CloudAgents.PgStore
 import CloudAgents.Repository
 import CloudAgents.Db
 import CloudAgents.Capture
+import CloudAgents.Capture.Redact
 
 func query(
   sc: in CloudAgents.Pg.TenantScope, sql: in String, params: in slice[String]
@@ -66,6 +67,43 @@ func toEvents(rows: in slice[DbRow]): slice[CaptureEvent] {
 pub func appendSessionEvents(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, events: in slice[CaptureEvent]
 ): Result[Int, CloudAgents.Db.DbError] {
+  val none: List[Detection] = newList()
+  return appendWith(sessionId, sc, events, none.toArray(), 0)
+}
+
+/// `appendSessionEvents` for events that went through redaction: records, per event, whether it
+/// was redacted, the kinds and counts (never values), and the redaction version
+/// (docs/capture-redaction.md §3). The chained columns are written exactly as before.
+pub func appendSessionEventsRedacted(
+  sessionId: in String,
+  sc: in CloudAgents.Pg.TenantScope,
+  events: in slice[CaptureEvent],
+  detections: in slice[Detection],
+): Result[Int, CloudAgents.Db.DbError] {
+  return appendWith(sessionId, sc, events, detections, CloudAgents.Capture.Redact.redactionVersion())
+}
+
+/// `kind:count,kind:count` for the detections of event `seq`, "" when it has none.
+pub func kindsText(detections: in slice[Detection], seq: in Long): String {
+  var text = ""
+  var i = 0
+  while i < detections.length.toInt() {
+    val d = detections[i]
+    if d.seq == seq {
+      text = if text.length.toInt() == 0 { d.kind + ":" + toString(d.count) } else { text + "," + d.kind + ":" + toString(d.count) }
+    }
+    i = i + 1
+  }
+  return text
+}
+
+func appendWith(
+  sessionId: in String,
+  sc: in CloudAgents.Pg.TenantScope,
+  events: in slice[CaptureEvent],
+  detections: in slice[Detection],
+  version: in Int,
+): Result[Int, CloudAgents.Db.DbError] {
   if events.length.toInt() == 0 {
     return Ok(value = 0)
   }
@@ -78,7 +116,9 @@ pub func appendSessionEvents(
   while i < events.length.toInt() {
     val e = events[i]
     val seq = toString(e.seq)
-    val inserted = CloudAgents.PgStore.ex(u, "INSERT INTO session_events (session_id, seq, event_type, payload, prev_hash, hash, created_at) " + "VALUES (@p0, @p1::bigint, @p2, @p3, @p4, @p5, " + CloudAgents.Pg.msIn(6) + ") ON CONFLICT (tenant_id, session_id, seq) DO NOTHING", [sessionId, seq, e.eventType, e.payload, e.prevHash, e.hash, ts])?
+    val kinds = kindsText(detections, e.seq)
+    val wasRedacted = if kinds.length.toInt() > 0 { "true" } else { "false" }
+    val inserted = CloudAgents.PgStore.ex(u, "INSERT INTO session_events (session_id, seq, event_type, payload, prev_hash, hash, created_at, redacted, redacted_kinds, redaction_version) " + "VALUES (@p0, @p1::bigint, @p2, @p3, @p4, @p5, " + CloudAgents.Pg.msIn(6) + ", @p7::boolean, @p8, @p9::integer) ON CONFLICT (tenant_id, session_id, seq) DO NOTHING", [sessionId, seq, e.eventType, e.payload, e.prevHash, e.hash, ts, wasRedacted, kinds, toString(version)])?
     if inserted == 0 {
       val stored = CloudAgents.PgStore.q(u, "SELECT payload, hash FROM session_events WHERE session_id = @p0 AND seq = @p1::bigint", [sessionId, seq])?
       if stored.length == 0 or CloudAgents.PgStore.col(stored[0], "payload") != e.payload or CloudAgents.PgStore.col(stored[0], "hash") != e.hash {

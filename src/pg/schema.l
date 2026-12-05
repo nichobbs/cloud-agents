@@ -65,12 +65,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements()),
     PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements()),
     PgMigration(version = "0014_spaces", statements = spaceStatements()),
-    PgMigration(version = "0015_security_events_retention", statements = securityEventRetentionStatements())
+    PgMigration(version = "0015_capture_redaction", statements = captureRedactionStatements()),
+    PgMigration(version = "0016_security_events_retention", statements = securityEventRetentionStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0015_security_events_retention"
+  return "0016_security_events_retention"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1264,6 +1265,16 @@ func importTokenExpiryStatements(): slice[String] {
 /// rest of the tenant tables, carries no foreign keys: ids are matched in the store. The
 /// CHECK constraints mirror the vocabularies in `CloudAgents.Spaces.Model`. A session is in
 /// at most one space (`space_sessions` is keyed by session).
+/// 0015: what redaction did to a captured event (docs/capture-redaction.md §3). The chained
+/// columns are unchanged; these three describe the redaction that produced them. No hash of the
+/// original line is kept (beside the redacted payload it would be a guessing oracle).
+func captureRedactionStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.session_events ADD COLUMN redacted boolean NOT NULL DEFAULT false, " +
+      "ADD COLUMN redacted_kinds text NOT NULL DEFAULT '', ADD COLUMN redaction_version integer NOT NULL DEFAULT 0"
+  ]
+}
+
 func spaceStatements(): slice[String] {
   return concat(
     [
@@ -1321,7 +1332,7 @@ func spaceStatements(): slice[String] {
   )
 }
 
-/// 0015: retention for the append-only security audit trail (docs/security-events.md
+/// 0016: retention for the append-only security audit trail (docs/security-events.md
 /// section 10). The service role still holds INSERT and SELECT only on
 /// `security_events` (the startup self-check keeps enforcing that); the one way it
 /// can remove rows is this function, which is SECURITY DEFINER, owned by the table

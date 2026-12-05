@@ -103,6 +103,7 @@ turn text into one). A write names an action by constant, never by string.
 | `web_session_create`, `web_session_logout`, `web_session_revoke` | `startSession`, `logout`, `revokeOwnHandler`, `revokeUserHandler`, and the revocation when GitHub rejects a session's token (`src/handlers/web_session.l`) | target `public:<handle>` (never the session id, the CSRF token or a GitHub token), with `reason:` for a revocation by the server; refused revocations are failures. Failed session authentication is an `auth_failure` of mechanism `web_session` (`invalid` for an unknown id, `not_allowed` for an ended one or a CSRF refusal). See `docs/browser-sessions.md` |
 | `runner_credentials` | `CloudAgents.RunnerBroker.recordRunGrant`, once per run, after the grant row is written and before the container is created (`src/runner_credentials/broker.l`) | target `session:<id>;run:<n>;mode:<mode>;source:<app_token\|vault\|none>;digest:<16 hex>;names:<comma-separated credential names>`: names only, never a value, a token or a key. The full record, with the repositories and token expiry, is `run_credential_grants` (`docs/runner-credentials.md`) |
 | `repo_mcp_trust_change` | `setRepoMcpTrustHandler` (`src/handlers/profiles.l`) | target `profile:<id>;trust:<on\|off>`; names only. Turning trust on lets a cloned repository's own `.mcp.json` run commands (`docs/runner-isolation.md`) |
+| `secret_detected` | `recordCaptureSignals` (`src/docker_manager.l`) | target `session:<id>;seq:<lo>-<hi>;kinds:<kind>:<count>,...`; kinds and counts only, never a value or a fingerprint. One per consumed capture batch, at most 20 per run (`docs/capture-redaction.md` §4) |
 | `freeze`, `unfreeze` | `freezeHandler`, `unfreezeHandler` (`src/handlers/freeze.l`) | every freeze, every lift that changed something, and every refused attempt as a failure (`not_allowed`, or `invalid` for a caller with no membership, filed under no tenant). Target `global`, `tenant:<id>` or `user:<id>[@<tenant>]`, never the reason text. See `docs/kill-switch.md` |
 | `secret_delivery` (failure, reason `frozen`) | `createSecretRequestHandler`, `getSecretRequestHandler` | a secret request or delivery refused because the kill switch applies; target names the credential and session, never a value |
 
@@ -251,7 +252,7 @@ detections slow, not wrong (reviewed, accepted).
 
 The service role still cannot `UPDATE`, `DELETE` or `TRUNCATE` the table, and the
 startup self-check still refuses to serve if it can (section 2). Pruning goes
-through one narrow door instead (migration `0015_security_events_retention`):
+through one narrow door instead (migration `0016_security_events_retention`):
 
 - **`public.prune_security_events(p_retention_days, p_limit)`**, `SECURITY DEFINER`,
   owned by the owner role (the table has no row-level security, so the owner

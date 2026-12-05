@@ -54,6 +54,7 @@ pub enum Action {
   case ActWebSessionRevoke
   case ActRunnerCredentials
   case ActRepoMcpTrustChange
+  case ActSecretDetected
 }
 
 pub func actionName(a: in Action): String {
@@ -86,6 +87,7 @@ pub func actionName(a: in Action): String {
     case ActWebSessionRevoke -> "web_session_revoke"
     case ActRunnerCredentials -> "runner_credentials"
     case ActRepoMcpTrustChange -> "repo_mcp_trust_change"
+    case ActSecretDetected -> "secret_detected"
   }
 }
 
@@ -118,7 +120,8 @@ pub func allActions(): slice[Action] {
     ActWebSessionLogout,
     ActWebSessionRevoke,
     ActRunnerCredentials,
-    ActRepoMcpTrustChange
+    ActRepoMcpTrustChange,
+    ActSecretDetected
   ]
 }
 
@@ -547,7 +550,7 @@ pub func clampDetectionParams(p: in DetectionParams): DetectionParams {
 
 // ─── Retention ───────────────────────────────────────────────────────────────
 /// Rows younger than this are never pruned: the database function enforces the
-/// same floor (migration 0015), so a smaller configured window cannot go below it.
+/// same floor (migration 0016), so a smaller configured window cannot go below it.
 pub func minRetentionDays(): Int {
   return 30
 }
