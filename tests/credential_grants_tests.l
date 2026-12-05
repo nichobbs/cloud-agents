@@ -378,7 +378,7 @@ test "the migrations that create and change run_credential_grants grant the serv
       assertFalse(upper.contains("ENABLE ROW LEVEL"), m.version + ": a global table, like security_events")
     }
   }
-  assertEqual(toString(seen), "2", "migrations 0010 and 0011")
+  assertEqual(toString(seen), "3", "migrations 0010, 0011 and 0016")
   var creates = ""
   for m in CloudAgents.Pg.Schema.migrations() {
     if m.version == "0010_run_credential_grants" {

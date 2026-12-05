@@ -1,7 +1,7 @@
 # Callback-only gateway for restricted agent containers (docs/egress-policy.md).
 #
 # Agents on the internal egress network must reach the API for the MCP callbacks
-# (permission, question, progress, secret, memory, tasks, jobs, ledger, ... under
+# (permission, question, progress, github-token (runner token renewal), secret, memory, tasks, jobs, ledger, ... under
 # /api/sessions/{id}/callbacks/) and for nothing else. The API itself is NOT on that
 # network: this stock caddy:2 container is, and it forwards only that route prefix to
 # api:8080. It matters because anything else on the API (the maintenance routes the public

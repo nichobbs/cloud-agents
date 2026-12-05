@@ -279,7 +279,18 @@ whatever the setting. Every run's names/source/repos/expiry go to the append-onl
 `run_credential_grants` (migration `0010`; **a run whose grant cannot be recorded is not started**)
 and `GET /api/sessions/{id}/credential-grants`. A new credential path must go through
 `RunnerCredentials.selectCredentials` and be recorded; never log or store an installation token,
-a JWT or the App key.
+a JWT or the App key. **The run token is renewed during the run** (#1368): the git credential helper
+(`docker/github-credential-helper.sh`, registered by all five entrypoints) calls
+`POST /api/sessions/{id}/callbacks/github-token` (`RunnerBroker.renewRunTokenWith`: freeze gate, running
+run only, App-token runs only (a vault-token run gets 409 and keeps its env token), `selectCredentials`
+policy, at most 24 renewals per run and only within 15 minutes of expiry, a new token for exactly the base
+grant's repositories, an append-only `app_token_renewal` grant row written BEFORE the token is served
+(migration `0018`), stash swap + revoke of the previous token); the helper falls back to `GITHUB_TOKEN` on
+any failure. `gh` and other tools that read the `GITHUB_TOKEN` variable do not renew. A renewal row is never
+a run's base grant (`currentRunGrant` skips it). Renewals of one session are serialised by a per-session
+lease row (`run_renewal_leases`, migration `0019`, `CredentialGrants.acquireRenewalLease`; the lease is
+consumed in the same transaction as the grant row, no connection is held across the mint): a concurrent
+request waits up to 5 s, then gets `429 renewal_in_progress`.
 
 **Per-tenant GitHub Apps** (`docs/tenant-github-apps.md`): an organisation owner or admin can store the
 organisation's own App (`/api/orgs/{id}/github-app`, `tenant_github_apps`, migration `0016`; the key is

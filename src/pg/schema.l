@@ -67,12 +67,14 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0014_spaces", statements = spaceStatements()),
     PgMigration(version = "0015_capture_redaction", statements = captureRedactionStatements()),
     PgMigration(version = "0016_tenant_github_apps", statements = tenantGithubAppStatements()),
-    PgMigration(version = "0017_security_events_retention", statements = securityEventRetentionStatements())
+    PgMigration(version = "0017_security_events_retention", statements = securityEventRetentionStatements()),
+    PgMigration(version = "0018_run_credential_renewals", statements = runCredentialRenewalStatements()),
+    PgMigration(version = "0019_run_renewal_leases", statements = runRenewalLeaseStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0017_security_events_retention"
+  return "0019_run_renewal_leases"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1251,6 +1253,31 @@ func runCredentialGrantFallbackStatements(): slice[String] {
     "ALTER TABLE public.run_credential_grants ADD COLUMN app_fallback text NOT NULL DEFAULT '' " +
       "CHECK (app_fallback IN ('', 'not_configured', 'no_installation', 'repos_not_covered'))"
   ]
+}
+
+/// Migration 0018: a grant row can record a renewed GitHub App token (source `app_token_renewal`,
+/// docs/runner-credentials.md "Renewal"): one append-only row per token served to a run.
+/// Privileges are unchanged: INSERT and SELECT only.
+func runCredentialRenewalStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_repo_source_check",
+    "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
+      "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret', 'app_token_renewal'))"
+  ]
+}
+
+/// Migration 0019: one short lease per session that serialises GitHub token renewals
+/// (`CloudAgents.RunnerBroker.renewRunTokenWith`, docs/runner-credentials.md "Renewal"). The
+/// holder reads the run's grant rows, decides, mints and records the renewal while it holds the
+/// lease, so two simultaneous callbacks cannot both pass the per-run cap or the one-token-per-window
+/// rule. `lease_until` is judged on the database clock, so a crashed holder's lease simply expires.
+/// A tenant table (forced RLS), taken and released through the tenant scope.
+func runRenewalLeaseStatements(): slice[String] {
+  return tenantTable(
+    "run_renewal_leases",
+    "session_id text NOT NULL, lease_token text NOT NULL CHECK (lease_token <> ''), lease_until timestamptz NOT NULL, " +
+      "PRIMARY KEY (tenant_id, session_id)"
+  )
 }
 
 /// Migration 0012: whether a profile's sessions trust the cloned repository's own `.mcp.json`

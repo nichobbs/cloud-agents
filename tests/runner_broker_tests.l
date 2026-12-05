@@ -216,13 +216,62 @@ test "a fallback records why: not configured, not installed, or repositories not
 }
 
 test "a run's stashed token is revoked once at its end, and only its own" {
-  stashRunToken("s-revoke-1", secretToken)
-  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), "s-revoke-1"), "revoked", "revoked")
-  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), "s-revoke-1"), "none", "taken out: never revoked twice")
-  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), "s-never-stashed"), "none", "another session's end revokes nothing")
-  stashRunToken("s-revoke-2", secretToken)
-  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 500), "s-revoke-2"), "failed", "a failed revoke is reported, not thrown")
-  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), "s-revoke-2"), "none", "and the token is dropped from memory either way")
+  val ok = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204)
+  assertTrue(stashRunToken("s-revoke-1", "r1", secretToken), "kept")
+  assertEqual(revokeRunTokenWith(ok, "s-revoke-1", "r1"), "revoked", "revoked")
+  assertEqual(revokeRunTokenWith(ok, "s-revoke-1", "r1"), "none", "taken out: never revoked twice")
+  assertEqual(revokeRunTokenWith(ok, "s-never-stashed", "r1"), "none", "another session's end revokes nothing")
+  val _ = stashRunToken("s-revoke-2", "r1", secretToken)
+  assertEqual(revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 500), "s-revoke-2", "r1"), "failed", "a failed revoke is reported, not thrown")
+  assertEqual(revokeRunTokenWith(ok, "s-revoke-2", "r1"), "none", "and the token is dropped from memory either way")
+}
+
+test "overlapping runs of one session each keep and revoke their own token (#1369)" {
+  val ok = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204)
+  val _a = stashRunToken("s-overlap", "run-a", secretToken)
+  val _b = stashRunToken("s-overlap", "run-b", secretToken)
+  assertEqual(revokeRunTokenWith(ok, "s-overlap", "run-b"), "revoked", "run B's end revokes B's token")
+  assertEqual(revokeRunTokenWith(ok, "s-overlap", "run-b"), "none", "B's token is gone")
+  assertEqual(revokeRunTokenWith(ok, "s-overlap", "run-a"), "revoked", "A's token survived B's revoke and is revoked at A's end")
+}
+
+test "newRunKey is unique per run" {
+  assertTrue(newRunKey() != newRunKey(), "two keys differ")
+  assertTrue(newRunKey().length.toInt() > 0, "non-empty")
+}
+
+test "a full table reports the token was not kept instead of dropping it silently (#1369)" {
+  var i = 0
+  var lastKept = true
+  while i < 2001 {
+    lastKept = stashRunToken("s-fill-" + toString(i), "r", secretToken)
+    i = i + 1
+  }
+  assertFalse(lastKept, "past the cap the stash says it was not kept")
+  // Drain the shared table so later tests are unaffected.
+  var j = 0
+  while j < 2001 {
+    val _ = revokeRunTokenWith(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), "s-fill-" + toString(j), "r")
+    j = j + 1
+  }
+}
+
+test "a renewal swaps the session's newest stashed token and revokes the one it replaces" {
+  val gh = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204)
+  assertEqual(swapRunTokenWith(gh, "s-swap-none", "ghs_NEWER_TOKEN"), "untracked", "nothing stashed: nothing to revoke")
+  assertTrue(stashRunToken("s-swap", "run-a", secretToken), "stashed")
+  // The fake accepts a revoke only of secretToken, so "swapped" proves the OLD token was the one revoked.
+  assertEqual(swapRunTokenWith(gh, "s-swap", "ghs_NEWER_TOKEN"), "swapped", "the old token was revoked")
+  // The stash now holds the newer token: the fake refuses to revoke it, which the end path reports as failed.
+  assertEqual(revokeRunTokenWith(gh, "s-swap", "run-a"), "failed", "the run's end revokes the newer token, not the old one")
+  assertEqual(swapRunTokenWith(gh, "s-swap", "ghs_EVEN_NEWER"), "untracked", "after the run ends the session has nothing to swap")
+}
+
+test "a failed revoke of the replaced token is reported but the swap stands" {
+  val gh = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 500)
+  assertTrue(stashRunToken("s-swap-fail", "run-a", secretToken), "stashed")
+  assertEqual(swapRunTokenWith(gh, "s-swap-fail", "ghs_NEWER_TOKEN"), "swapped_revoke_failed", "the old token could not be revoked")
+  val _ = revokeRunTokenWith(gh, "s-swap-fail", "run-a")
 }
 
 test "the startup warns when a switch is set to something other than 1" {

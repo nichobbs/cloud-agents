@@ -243,3 +243,11 @@ test "the startup line states the repository MCP trust setting, and warns on a b
   assertTrue(repoMcpTrustBanner("never").contains("NEVER"), "never")
   assertTrue(repoMcpTrustBanner("yes").startsWith("WARNING"), "a typo is a warning")
 }
+
+test "an App token run is told when its token expires; a run without one is not" {
+  val base = baseRunnerEnvs("p", "https://github.com/o/r", "main", "claude", "m", "", "s")
+  val withExpiry = withRepoTokenExpiry(base, 1700003600.toLong())
+  assertEqual(withExpiry[withExpiry.length.toInt() - 1], "CLOUD_AGENTS_GITHUB_TOKEN_EXPIRES_AT_EPOCH=1700003600", "the epoch, last")
+  assertEqual(toString(withRepoTokenExpiry(base, 0.toLong()).length.toInt()), toString(base.length.toInt()), "no expiry, no variable")
+  assertEqual(toString(withRepoTokenExpiry(base, (-1).toLong()).length.toInt()), toString(base.length.toInt()), "an unparseable expiry sets none")
+}

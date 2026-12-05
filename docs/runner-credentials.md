@@ -271,6 +271,21 @@ everything its home volume holds**: a login file an earlier run wrote there pers
   run's own end path then revokes it too; but a token whose run ended in another process, or
   across an API restart, is **not** revoked: it simply expires within the hour. An unusable
   mint response (a token that is not restricted, or with a bad expiry) is revoked immediately.
+- **A run token lives about an hour and is renewed during the run (#1368).** The installation
+  token is minted in `createRunnerContainer` and injected as `GITHUB_TOKEN`, together with
+  `CLOUD_AGENTS_GITHUB_TOKEN_EXPIRES_AT_EPOCH` (its expiry; set for an App token only). The git
+  credential helper (`docker/github-credential-helper.sh`, installed at
+  `/usr/local/bin/github-credential-helper` and registered for `https://github.com` by all five
+  entrypoints) is described under "Renewal" below. What is **not** covered: tools that read
+  `GITHUB_TOKEN` from the environment directly (`gh`, the seeded GitHub MCP server's rendered
+  config, `curl` with the variable) still hold the first token and fail with `401` after about an
+  hour; only `git` over https renews. Operator-visible symptom of an exhausted or failed renewal:
+  a long run whose GitHub calls fail at once about an hour in while model calls still work, with
+  `cloud-agents: GitHub token renewal failed ...` or `... GitHub rejected the token of this run ...`
+  in the run log. The remedy then is to send a new message (a new run, a freshly minted token).
+  Overlapping runs of one session each keep their own token: the in-memory table that lets a
+  run's end revoke its token is keyed per run, and logs a warning (no token) if its 2000-entry
+  cap is hit, in which case that token is not revoked early and simply expires.
 - **The model login persists on the home volume.** `~/.claude/.credentials.json` (a refresh
   token, from `CLAUDE_CREDENTIALS_JSON`) and the delegation caches live on the per-user,
   per-harness home volume and **outlive the run that was granted them**. A later `default` or
@@ -280,6 +295,89 @@ everything its home volume holds**: a login file an earlier run wrote there pers
   volume (removing a login the CLI itself maintains is not clearly safe without per-harness
   testing); use an API key (`ANTHROPIC_API_KEY`) instead of a login for untrusted prompts, and
   see the follow-up list.
+
+### Renewal (#1368)
+
+A run's token is renewed by the container asking the API, over the callback channel it already
+has (`CLOUD_AGENTS_API_URL`, `CLOUD_AGENTS_CALLBACK_TOKEN`, the callback gateway):
+
+`POST /api/sessions/{id}/callbacks/github-token` (no body) answers `200`
+`{"token","expiresAt","expiresAtEpoch"}` with `Cache-Control: no-store`. The gateway needs no change
+(it forwards every `/api/sessions/<id>/callbacks/<more>` path that is not a human `answer`/`pending`).
+
+**What the server does, in this order, failing closed at each step**
+(`RunnerBroker.renewRunTokenWith`). Steps 3 to 8 run under a **per-session renewal lease** (below), so
+simultaneous requests are serialised:
+
+1. Authenticates the callback bearer against the session (as every callback; a cleared token, as
+   after a run ends, cancel or freeze, no longer authenticates: `401`).
+2. `Freezes.startRefusal`: the kill-switch gate and the cancel marker (`403`; recorded as a failed
+   `runner_credentials` security event with reason `frozen`).
+3. The session must have a **running** run (`409 no_run` otherwise).
+4. Reads the run's base grant row. If its source is not `app_token` (the vault `GITHUB_TOKEN`
+   fallback, or none) the answer is `409 not_renewable` whose body says the run uses the vault
+   token: there is nothing to renew, the helper keeps the token in its environment.
+5. `RunnerCredentials.renewalDecision`: the run's mode and grants must still permit `GITHUB_TOKEN`
+   (through `selectCredentials`, the one policy every run's credentials pass: `403 not_permitted`);
+   **at most 24 renewals per run** (`maxRenewalsPerRun`, about a day of hourly tokens; `403
+   limit_reached`, then the token simply expires and the operator sees the 401 symptom above); and
+   **only within 15 minutes of the current token's expiry** (`renewalWindowSeconds`; `429 too_early`
+   with `Retry-After` = seconds until the window opens). The window is the rate limit: an agent that
+   found the callback token cannot mint a token a second, only one per token lifetime. The helper
+   asks 5 minutes before expiry, inside the window. The count and the current expiry come from the
+   run's own grant rows, so they survive an API restart.
+6. Mints a **new token restricted to exactly the repositories of the base grant** with the same
+   minimum permissions (`GitHubApp.mintForRepos`; a failure is `502 mint_failed`, and never a
+   fall back to the vault token). A server with no App configured answers `409 app_not_configured`.
+7. Records an **append-only `run_credential_grants` row** with source `app_token_renewal` (the same
+   run number, the repositories, permissions, new expiry, installation, digest; migration `0018`),
+   plus a `runner_credentials` security event. **A renewal whose row cannot be written is not
+   served**: the new token is revoked at GitHub and the answer is `500 grant_not_recorded`.
+8. Swaps the token in the in-memory stash and **revokes the previous token**
+   (`RunnerBroker.swapRunTokenWith`), so the run's end path revokes the newest one. After an API
+   restart nothing is stashed: the renewal is still served and recorded, the old token just expires.
+
+**Concurrency (migration `0019`, `run_renewal_leases`).** Reading the run's grant rows, deciding, minting
+and recording used to be unsynchronised, so two simultaneous callbacks (a duplicated or leaked callback
+token, a client retry) could both see 23 renewals or the same expiring token, both mint and both record:
+past the cap, two live tokens in one window. A renewal now takes the session's lease first
+(`CredentialGrants.acquireRenewalLease`: one `INSERT .. ON CONFLICT DO UPDATE .. WHERE lease_until <= now()`,
+atomic on the primary key, database clock). It is a row, not a database lock or a held connection, because
+the mint is two GitHub calls (15 s timeout each) that must not pin a pooled connection. A second request
+waits up to 5 s (polling every 50 ms) and is then judged on the grants the first left (normally `429
+too_early`, or `403 limit_reached`); if the lease is still held it is answered `429 renewal_in_progress` with
+`Retry-After: 5` (the helper falls back to its environment token and backs off). The grant row and the
+consumption of the lease are **one transaction** (`recordRenewalUnderLease`): a holder that overran its
+60 s lease cannot record (`409 renewal_lease_lost`, its token is revoked, nothing is served). Every other
+exit releases the lease, so a failed mint (`502`) leaves no row and no lease and the next legitimate renewal
+is not blocked; a crashed holder's lease simply expires after 60 s. Fail-closed: no lease, no mint.
+
+Renewal rows are not base grants: `request_secret`'s lookup of the run's grant skips them, so a
+renewal never changes what the agent may ask for. No token, JWT or key is logged or stored; the
+token exists in the response, the stash and the container.
+
+**The helper (`docker/github-credential-helper.sh`)**, as `claude-user`, on git's `get`:
+(1) a cached renewed token while its expiry is more than a margin away (default 300 s,
+`CLOUD_AGENTS_GITHUB_TOKEN_RENEW_MARGIN_SECONDS`); (2) otherwise the environment token while *its*
+expiry is more than the margin away (so no call is made in the first hour); (3) otherwise a call to the
+endpoint, one at a time per container (`flock`), cached; (4) on **any** failure (no `curl`/`jq`, network,
+`5xx`, `429`, an unusable answer, `409`) it falls back to `GITHUB_TOKEN`, backs off 30 s after a failure
+and remembers a `409` for the run. A run with no `CLOUD_AGENTS_GITHUB_TOKEN_EXPIRES_AT_EPOCH` (the vault
+token, or an API from before renewal) never calls the endpoint. On `erase` (GitHub rejected the token) it
+drops the cached token and prints why; with renewal off it prints the original "not renewed" message.
+
+**Privilege separation** (`docs/runner-isolation.md`): the helper runs as the agent's own user, which
+already holds `GITHUB_TOKEN` and the callback token, so nothing it reads widens the agent's reach. The
+cache is a mode-`0600` file owned by that user in a mode-`0700` directory on tmpfs (`/dev/shm`, else
+`/tmp`) of the container: never the home or workspace volume, gone with the container. The helper script
+is root-owned in the image. The callback token goes to `curl` on stdin, not its arguments.
+
+Tested: `tests/runner_credentials_tests.l` (the pure decision and response), `tests/runner_renewal_tests.l`
+(live Postgres: freeze, not running, vault answer, grant recorded, previous token revoked, unrecorded grant
+not served, bounds, handler auth, parallel renewals at the cap and inside one window, a failed mint not
+consuming a slot, a held and an expired lease), `scripts/test-github-credential-helper.sh` (the helper against
+`scripts/fake-github-token-endpoint.py`, run in CI). **Not verified**: a real container renewing against a
+real GitHub App over a run longer than an hour (needs a Docker host and an installed App).
 
 ### D7. Ordering, the kill switch and egress
 
@@ -451,3 +549,8 @@ no-profile run's environment contains no credential it was not granted.
   (GitHub's docs show `token`/`Bearer`; only the fake was exercised).
 - The Docker-package call site (a `@test_module` cannot reach `CloudAgents.Docker`): the
   decision logic is in tested packages; the wiring is verified by reading and a build.
+
+**Per-tenant Apps and renewal.** A renewal mints through the same candidates as the start of the run, in the
+same order: the organisation's own App (`tenant_github_apps`), then the platform App. Only a coverage failure
+(`no_installation`, `not_covered`) moves on to the next; any other failure stops there (`502 mint_failed`), and
+an organisation App that cannot be read refuses the renewal (`500 unavailable`) rather than using the platform App.

@@ -33,6 +33,7 @@ import CloudAgents.Scope
 import CloudAgents.RepoKey
 import CloudAgents.PgStore.Freezes
 import CloudAgents.RunnerBroker
+import CloudAgents.RunnerCredentials
 import CloudAgents.SessionStore
 import CloudAgents.Db
 import CloudAgents.Text
@@ -495,6 +496,43 @@ pub func reportProgressHandler(
     case Ok(_) -> return Ok(())
     case Err(e) -> return Err(dbError(e))
   }
+}
+
+// ─── Runner GitHub token renewal (docs/runner-credentials.md "Renewal") ───────
+/// The HTTP answer of a renewal: the JSON `{"token","expiresAt","expiresAtEpoch"}` on success,
+/// otherwise the refusal with its status (403 frozen/not permitted/limit, 409 not renewable or
+/// no run, 429 too early with `Retry-After` stamped, 5xx for a failure on our side). Pure
+/// apart from the stamp, so a test pins every mapping.
+pub func renewalResult(o: in CloudAgents.RunnerBroker.RenewOutcome): Result[String, Web.ApiError] {
+  return match o {
+    case Renewed(token, expiresAt) -> Ok(CloudAgents.RunnerCredentials.renewalResponseJson(token, expiresAt))
+    case RenewRefused(status, code, message, retryAfter) -> {
+      val text = code + ": " + message
+      if status == 429 {
+        CloudAgents.Auth.setRetryAfterSeconds(if retryAfter > 0 { retryAfter } else { 60 })
+        Err(Web.tooManyRequests(text))
+      } else if status == 403 {
+        Err(Web.forbidden(text))
+      } else if status == 409 {
+        Err(Web.conflict(text))
+      } else {
+        Err(Web.internalError(text))
+      }
+    }
+  }
+}
+
+/// POST /api/sessions/{id}/callbacks/github-token — container-originated (callback bearer
+/// token). Serves the running run a NEW repository-restricted GitHub App installation token
+/// and revokes the one it replaces; see `CloudAgents.RunnerBroker.renewRunTokenWith` for the
+/// checks, in order. The response carries a credential: the route sets `Cache-Control:
+/// no-store`, and nothing here logs or stores the token.
+pub func renewGithubTokenHandler(id: in String, authHeaderValue: in String): Result[String, Web.ApiError] {
+  if id.length == 0 {
+    return Err(Web.badRequest("id is required"))
+  }
+  val sc = authorizeCallbackToken(id, authHeaderValue)?
+  return renewalResult(CloudAgents.RunnerBroker.renewRunToken(id, sc))
 }
 
 // ─── Phase 6 §7: request_secret ──────────────────────────────────────────────

@@ -43,6 +43,9 @@ pub ref record ResultCell {
   // the same async function (see runSessionMessageAsync's doc comment for
   // why this can't just be a local `val`).
   pub var containerId: String = ""
+  // Unique per run (CloudAgents.RunnerBroker.newRunKey): keys the run's stashed GitHub
+  // token so overlapping runs of one session never revoke each other's (#1369).
+  pub var runKey: String = ""
 }
 
 // ─── BCL bindings for base64-encoding a JSON blob for env-var transport ───────
@@ -149,6 +152,7 @@ pub async func createRunnerContainer(
   userId: in String,
   extraRepos: in String,
   attachmentsHostDir: in String,
+  runKey: in String,
 ): Result[String, String] {
   // Base env list + EXTRA_REPOS live in the pure CloudAgents.RunnerEnv package
   // so they can be unit-tested — a @test_module can't invoke anything from
@@ -339,11 +343,12 @@ pub async func createRunnerContainer(
   var vaultRepoCredential = false
   match repoCredential {
     case RepoRefused(message) -> return Err(error = message)
-    case AppToken(token, _, _, _, _) -> {
+    case AppToken(token, expiresAt, _, _, _) -> {
       appTokenInUse = true
       envs = CloudAgents.RunnerEnv.withRepoToken(envs, token)
+      envs = CloudAgents.RunnerEnv.withRepoTokenExpiry(envs, CloudAgents.RunnerCredentials.parseRfc3339Utc(expiresAt))
       // Held in this process's memory only, so the run's own end path can revoke it at GitHub.
-      CloudAgents.RunnerBroker.stashRunToken(sessionId, token)
+      CloudAgents.RunnerBroker.stashRunToken(sessionId, runKey, token)
     }
     case VaultFallback(kind, reason) -> {
       vaultRepoCredential = true
@@ -1718,7 +1723,8 @@ async func runSessionMessageAsync(
   attachmentsHostDir: in String,
   cell: in ResultCell,
 ): Unit {
-  val createResult = await createRunnerContainer(dockerClient(), repoUrl, branch, prompt, sessionId, harness, model, nativeSessionId, profileId, userId, extraRepos, attachmentsHostDir)
+  cell.runKey = CloudAgents.RunnerBroker.newRunKey()
+  val createResult = await createRunnerContainer(dockerClient(), repoUrl, branch, prompt, sessionId, harness, model, nativeSessionId, profileId, userId, extraRepos, attachmentsHostDir, cell.runKey)
   match createResult {
     case Ok(id) -> {
       cell.containerId = id
@@ -1727,7 +1733,7 @@ async func runSessionMessageAsync(
       cell.isSuccess = false
       cell.error = msg
       // A token minted for a container that was never created.
-      val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
+      val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId, cell.runKey)
       return ()
     }
   }
@@ -1741,7 +1747,7 @@ async func runSessionMessageAsync(
     cell.isSuccess = false
     cell.error = "could not record the container for session " + sessionId + "; it was removed, so the run did not start"
     await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
-    val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
+    val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId, cell.runKey)
     return ()
   }
 
@@ -1755,7 +1761,7 @@ async func runSessionMessageAsync(
     cell.isSuccess = false
     cell.error = refusedBeforeStart
     await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
-    val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
+    val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId, cell.runKey)
     return ()
   }
 
@@ -1767,7 +1773,7 @@ async func runSessionMessageAsync(
       cell.error = msg
       // Best-effort cleanup: remove the container even if start failed.
       await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
-      val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
+      val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId, cell.runKey)
       return ()
     }
   }
@@ -1780,7 +1786,7 @@ async func runSessionMessageAsync(
     case Ok(_) -> ()
     case Err(msg) -> {
       await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
-      val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
+      val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId, cell.runKey)
       cell.isSuccess = false
       cell.error = msg
       return ()
@@ -1806,7 +1812,7 @@ async func runSessionMessageAsync(
   // (workspace and home volumes) persists independently of the container.
   // Doesn't depend on the log-fetch outcome above, so it's safe to run after.
   await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
-  val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId)
+  val _ = CloudAgents.RunnerBroker.revokeRunToken(sessionId, cell.runKey)
 }
 
 /// Run a session message to completion with NO live SSE observer — for
