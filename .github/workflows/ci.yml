@@ -88,6 +88,7 @@ jobs:
             docker/delegate-task.sh \
             scripts/test-inspect-tree-fallback.sh \
             scripts/test-entrypoint-session-resume.sh \
+            scripts/test-entrypoint-clone.sh \
             scripts/test-entrypoint-privsep.sh \
             scripts/test-lyric-version-resolution.sh \
             scripts/write-build-info.sh \
@@ -222,6 +223,9 @@ jobs:
       # Docker, no real `claude`/`runuser` needed.
       - name: Test entrypoint.sh session-resume logic
         run: ./scripts/test-entrypoint-session-resume.sh
+
+      - name: Test entrypoint.sh clone into a workspace with stray files
+        run: ./scripts/test-entrypoint-clone.sh
 
       # The mediating Docker proxy (docs/runner-isolation.md): policy, endpoint allowlist and the proxy end
       # to end against a fake daemon. Standard library only; the live checks against a real dockerd are the
@@ -750,6 +754,11 @@ jobs:
       - name: Run lyric test (shard ${{ matrix.shard }} of ${{ strategy.job-total }})
         env:
           CLOUD_AGENTS_REQUIRE_LIVE_PG: '1'
+          # Tiered JIT hides miscompiles that only show after thousands of calls (the unannotated
+          # list-binding `List<object>` bug reaching Lyric.Db, docs/lyric/gotchas.md); with tiering
+          # off the first call already runs fully optimised code, so such a bug fails here at once.
+          # Set on this step only: the other jobs' dotnet processes keep the default startup speed.
+          DOTNET_TieredCompilation: '0'
           LYRIC_CONFIG_DB_CONNECTION_URL: postgres://cloudagents_app:app-ci@127.0.0.1:5432/cloudagents
           CLOUD_AGENTS_MIGRATE_DATABASE_URL: postgres://cloudagents_owner:owner-ci@127.0.0.1:5432/cloudagents
         run: ./scripts/ci-test-shard.sh ${{ matrix.shard }} ${{ strategy.job-total }}

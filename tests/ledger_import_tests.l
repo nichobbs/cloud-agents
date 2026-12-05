@@ -127,14 +127,13 @@ test "high-entropy runs are redacted, but not hashes, ids or paths" {
   assertEqual(redactText("session_01MzoMEQogKcLSCfXbwQpzew"), "session_01MzoMEQogKcLSCfXbwQpzew", "session id")
   assertEqual(redactText("cse_01MzoMEQogKcLSCfXbwQpzewAbCd"), "cse_01MzoMEQogKcLSCfXbwQpzewAbCd", "cse id")
   val urlPath = "https://example.com/a/Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae/b"
-  assertEqual(redactText(urlPath), urlPath, "a URL path segment")
+  assertEqual(redactText(urlPath), "https://example.com/a/[redacted:high-entropy]/b", "a long mixed URL path segment is judged (webhook-style tokens), the URL around it stays")
   assertEqual(redactText("api_key=" + sha1), "api_key=[redacted:secret]", "hex after a secret key name")
 }
 
 test "standard-base64 secrets are judged whole, slashes and all, but paths are not secrets" {
   assertEqual(redactText("key Zk9QmT3v/Lp7Rw2Xy5Bn8+Cd1Fg4Hj6Ks0Ae== end"), "key [redacted:high-entropy] end", "base64 with / and +")
-  val relative = "see docs/Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae/notes"
-  assertEqual(redactText(relative), relative, "a relative path with a path-like segment")
+  assertEqual(redactText("see docs/Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae/notes"), "see docs/[redacted:high-entropy]/notes", "a long mixed segment inside a path is judged on its own")
   val withExt = "open Zk9QmT3v/Lp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae.md now"
   assertEqual(redactText(withExt), withExt, "a path ending in an extension")
   assertEqual(redactText("It was Zk9QmT3v/Lp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae."), "It was [redacted:high-entropy].", "a secret ending a sentence")

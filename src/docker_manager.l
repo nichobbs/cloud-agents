@@ -18,10 +18,12 @@ import CloudAgents.RunnerCredentials
 import CloudAgents.PgStore.WebSessions
 import CloudAgents.WebSessionHandlers
 import CloudAgents.Audit
+import CloudAgents.SecurityEvents
 import CloudAgents.Repository
 import CloudAgents.RunnerEnv
 import CloudAgents.SessionStore
 import CloudAgents.Streaming
+import CloudAgents.Capture
 import CloudAgents.Capture.Render
 import CloudAgents.CheckpointBridge
 import CloudAgents.GraphIngestDrain
@@ -300,7 +302,23 @@ pub async func createRunnerContainer(
   // scope mints and decrypts nothing. Nothing here logs a value or a token.
   val credScope = CloudAgents.Pg.personalScope(userId)
   val legacyInjection = CloudAgents.RunnerBroker.legacyInjection()
-  val requireApp = CloudAgents.RunnerBroker.requireAppTokens()
+  // The organisation's own GitHub App, if it set one (docs/tenant-github-apps.md). A stored
+  // App that cannot be read refuses the run: it never degrades to the vault token.
+  val tenantAppRow = match CloudAgents.Repository.tenantGithubApp(routeScope) {
+    case Ok(v) -> v
+    case Err(e) -> return Err(error = "Failed to read the organisation's GitHub App configuration: " + CloudAgents.Repository.credentialErrorMessage(e))
+  }
+  val tenantApp = match tenantAppRow {
+    case Some(t) -> Some(value = CloudAgents.RunnerBroker.TenantApp(
+      cfg = CloudAgents.GitHubApp.AppConfig(appId = t.appId, keyPem = t.keyPem), requireTokens = t.requireTokens
+    ))
+    case None -> None
+  }
+  val tenantRequires = match tenantAppRow {
+    case Some(t) -> t.requireTokens
+    case None -> false
+  }
+  val requireApp = CloudAgents.RunnerBroker.requireAppTokens() or tenantRequires
   val profileInfo = match CloudAgents.Repository.profileCredentialInfo(credScope, profileId) {
     case Ok(i) -> i
     case Err(e) -> return Err(error = "Failed to load credentials: " + CloudAgents.Repository.credentialErrorMessage(e))
@@ -318,7 +336,7 @@ pub async func createRunnerContainer(
     }
   }
   val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredential(
-    CloudAgents.GitHubApp.RealGitHubPort(), appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
+    CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
     CloudAgents.Repository.nowMillisLong() / 1000.toLong()
   )
   var appTokenInUse = false
@@ -513,6 +531,12 @@ pub async func createRunnerContainer(
   if callbackWarning.length > 0 {
     println(callbackWarning + " (session " + sessionId + ")")
   }
+  // A `full` run needs the dedicated full network; without one, refuse with the reason
+  // (never the shared default bridge, never a silent downgrade to isolation; #1374).
+  val fullNetProblem = CloudAgents.NetworkPolicy.fullNetworkProblem(policy)
+  if fullNetProblem.length > 0 {
+    return Err(error = fullNetProblem)
+  }
   val proxyEnv = CloudAgents.NetworkPolicy.proxyEnvForPolicy(policy)
   var pi = 0
   while pi < proxyEnv.length {
@@ -527,7 +551,7 @@ pub async func createRunnerContainer(
     policy,
     CloudAgents.NetworkPolicy.callbacksFeatureEnabled()
   )
-  // Explicit DNS servers for the 'full'/default policy's default-bridge
+  // Explicit DNS servers for the 'full' policy's dedicated-network
   // container (empty for 'restricted'/'none' — see runnerDnsServers' doc
   // comment). createContainerWithNetworkAndDns with an empty dns list is
   // byte-identical to createContainerWithNetwork, so this always calls the
@@ -1100,6 +1124,75 @@ func emitRunnerCheckpoint(
   }
 }
 
+/// The most `secret_detected` events one run records; past it the run's detections are only counted.
+val maxSecretSignalsPerRun = 20
+
+/// Record what redaction replaced in the lines just consumed (docs/capture-redaction.md §4): one
+/// `secret_detected` event for the whole batch, naming the session, the event range and the kinds
+/// with counts, never a value. Called when the batch is consumed (it is not re-parsed after that),
+/// whether or not persisting the events worked, so a retried write cannot record it twice and a
+/// failed one does not hide that a credential was present. Best-effort; returns the new count.
+func recordCaptureSignals(
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope, detections: in slice[CloudAgents.Capture.Detection], recorded: in Int
+): Int {
+  if detections.length.toInt() == 0 {
+    return recorded
+  }
+  if recorded >= maxSecretSignalsPerRun {
+    if recorded == maxSecretSignalsPerRun {
+      println("WARNING: session " + sessionId + " keeps producing secret detections; further ones in this run are not recorded individually")
+    }
+    return recorded + 1
+  }
+  var lo = detections[0].seq
+  var hi = detections[0].seq
+  var kinds: slice[String] = []
+  var counts: slice[Int] = []
+  var i = 0
+  while i < detections.length.toInt() {
+    val d = detections[i]
+    if d.seq < lo {
+      lo = d.seq
+    }
+    if d.seq > hi {
+      hi = d.seq
+    }
+    var at = -1
+    var k = 0
+    while k < kinds.length.toInt() {
+      if kinds[k] == d.kind {
+        at = k
+      }
+      k = k + 1
+    }
+    if at < 0 {
+      kinds = kinds.append(d.kind)
+      counts = counts.append(d.count)
+    } else {
+      var next: slice[Int] = []
+      var c = 0
+      while c < counts.length.toInt() {
+        next = next.append(if c == at { counts[c] + d.count } else { counts[c] })
+        c = c + 1
+      }
+      counts = next
+    }
+    i = i + 1
+  }
+  var kindText = ""
+  var j = 0
+  while j < kinds.length.toInt() {
+    kindText = if kindText.length.toInt() == 0 { kinds[j] + ":" + toString(counts[j]) } else { kindText + "," + kinds[j] + ":" + toString(counts[j]) }
+    j = j + 1
+  }
+  val target = "session:" + sessionId + ";seq:" + toString(lo) + "-" + toString(hi) + ";kinds:" + kindText
+  val _ = CloudAgents.SecurityEvents.recordWithMechanism(
+    sc.tenantId, sc.userId, CloudAgents.Audit.ActSecretDetected, CloudAgents.Audit.sanitize(target, 400),
+    CloudAgents.Audit.OutSuccess, CloudAgents.Audit.RsNone, CloudAgents.Audit.MechNone
+  )
+  return recorded + 1
+}
+
 /// container is terminated so the run doesn't continue into the void.
 pub func streamSessionMessage(
   repoUrl: in String,
@@ -1148,6 +1241,8 @@ pub func streamSessionMessage(
   // concluded gone within a few seconds.
   val maxConsecutiveWriteFailures = 3
   var writeFailures = 0
+  // `secret_detected` events recorded for this run (docs/capture-redaction.md §4): capped.
+  var secretSignals = 0
   // Session ledger observer (docs/session-ledger.md §10): about once a minute,
   // ask whether this run is due a mid-run observer pass. The start time
   // travels as text.
@@ -1277,7 +1372,7 @@ pub func streamSessionMessage(
       // on a write-failure retry). Best-effort: a persistence failure must never
       // break the live stream, the same posture as the callback events below.
       if rd.events.length.toInt() > 0 {
-        match CloudAgents.Repository.appendSessionEvents(sessionId, pollScope, rd.events) {
+        match CloudAgents.Repository.appendSessionEventsRedacted(sessionId, pollScope, rd.events, rd.detections) {
           case Ok(_) -> ()
           // Best-effort: a persistence failure must never break the live stream.
           // But log it (#976) — a silent failure here is an unretried GAP in the
@@ -1306,6 +1401,7 @@ pub func streamSessionMessage(
             nextSeq = rd.nextSeq
             lastHash = rd.lastHash
             writeFailures = 0
+            secretSignals = recordCaptureSignals(sessionId, pollScope, rd.detections, secretSignals)
           }
           case Err(_) -> {
             writeFailures = writeFailures + 1
@@ -1322,6 +1418,7 @@ pub func streamSessionMessage(
           offset = offset + rd.consumed
           nextSeq = rd.nextSeq
           lastHash = rd.lastHash
+          secretSignals = recordCaptureSignals(sessionId, pollScope, rd.detections, secretSignals)
         }
         // Quiet tick — no visible output. Send a keepalive comment frame (#499):
         // the only way to learn the client has vanished is to attempt a write,
@@ -1550,7 +1647,7 @@ pub func streamSessionMessage(
     // not dropped — there is no later tick to re-read it (#973).
     val rd = CloudAgents.Capture.Render.renderLogDelta(finalLogs, offset, nextSeq, lastHash, true)
     if rd.events.length.toInt() > 0 {
-      match CloudAgents.Repository.appendSessionEvents(sessionId, runScope(sessionId, userId), rd.events) {
+      match CloudAgents.Repository.appendSessionEventsRedacted(sessionId, runScope(sessionId, userId), rd.events, rd.detections) {
         case Ok(_) -> ()
         // Best-effort, but logged (#976): a silent failure to persist the tail
         // events is an unretried gap in the audit hash chain.
@@ -1563,6 +1660,7 @@ pub func streamSessionMessage(
         )
       }
     }
+    secretSignals = recordCaptureSignals(sessionId, runScope(sessionId, userId), rd.detections, secretSignals)
     if rd.displayText.length > 0 {
       match Web.writeChunk(w, CloudAgents.Streaming.toSseChunk(rd.displayText)) {
         case Ok(_) -> ()

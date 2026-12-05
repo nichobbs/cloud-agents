@@ -26,7 +26,7 @@ func hostileEvent(): SecurityEvent {
 // ─── The action set ──────────────────────────────────────────────────────────
 test "the action set is closed, named uniquely and round-trips through parseAction" {
   val all = allActions()
-  assertEqualInt(all.length.toInt(), 28, "every action is listed (update this count with the set)")
+  assertEqualInt(all.length.toInt(), 31, "every action is listed (update this count with the set)")
   var i = 0
   while i < all.length.toInt() {
     val name = actionName(all[i])
@@ -179,6 +179,8 @@ test "the failure cap admits below the limit and refuses at it" {
   assertFalse(capAdmits(600, 600), "at the cap")
   assertFalse(capAdmits(5000, 600), "over the cap")
   assertEqualInt(failureEventsPerMinute(), 600, "the documented default")
+  assertEqualInt(failureEventsPerSourcePerMinute(), 60, "the documented per-source default")
+  assertTrue(failureEventsPerSourcePerMinute() < failureEventsPerMinute(), "one source is a fraction of the global budget")
 }
 
 test "failures and successes are charged to separate budgets" {
@@ -251,4 +253,20 @@ test "detection parameters have documented defaults and hard ranges" {
   assertEqualInt(wild.burstThreshold, 1, "threshold floor")
   assertEqualInt(wild.burstMinutes, 1440, "minutes cap")
   assertEqualInt(wild.horizonHours, 1, "horizon floor")
+}
+
+// ─── Retention window ────────────────────────────────────────────────────────
+test "the retention window is opt-in, can be switched off, and an invalid value deletes nothing" {
+  assertEqualInt(retentionDaysFrom(""), 0, "unset is off: pruning is opt-in")
+  assertEqualInt(retentionDaysFrom("  "), 0, "blank is unset, so off")
+  assertEqualInt(retentionDaysFrom("90"), 90, "a number of days")
+  assertEqualInt(retentionDaysFrom(" 365 "), 365, "surrounding space is ignored")
+  assertEqualInt(retentionDaysFrom("30"), 30, "the floor itself is allowed")
+  assertEqualInt(retentionDaysFrom("0"), 0, "0 is the explicit opt-out")
+  assertEqualInt(retentionDaysFrom("29"), 0, "below the floor is invalid, not clamped up")
+  assertEqualInt(retentionDaysFrom("-90"), 0, "a sign is invalid")
+  assertEqualInt(retentionDaysFrom("90d"), 0, "text is invalid")
+  assertEqualInt(retentionDaysFrom("1.5"), 0, "a decimal is invalid")
+  assertEqualInt(retentionDaysFrom("999999999999"), 0, "an absurd number is invalid")
+  assertEqualInt(minRetentionDays(), 30, "the floor matches the database function")
 }

@@ -17,7 +17,7 @@ import extern System.String as DotNetString
 //
 // A session's network policy is one of three words: `restricted` (the
 // allowlisting proxy on an internal Docker network), `none` (no network) and
-// `full` (the default bridge, unrestricted egress). `full` is an EXPLICIT opt-in:
+// `full` (a dedicated non-internal network, unrestricted egress). `full` is an EXPLICIT opt-in:
 // no profile, an empty policy and an unrecognised value never become it.
 
 /// The three policy words.
@@ -66,10 +66,66 @@ pub func effectivePolicy(raw: in String): String {
   return effectivePolicyWith(raw, defaultNetworkPolicy())
 }
 
+/// The Docker network name a `full`-policy runner joins, from the raw
+/// `CLOUD_AGENTS_FULL_NETWORK` value, or "" when there is none that may be used. The
+/// compose stacks create it (non-internal, no other service attached, so a `full` runner
+/// has the internet and nothing of ours). It is NEVER the shared `default` bridge any more
+/// (#1374): `default`, `bridge`, `host`, `none` and a `container:` mode are refused here as
+/// well as by the Docker proxy, so a deployment that still says `default` fails loudly (see
+/// `fullNetworkProblem`) instead of putting runners next to the API.
+pub func fullNetworkFrom(raw: in String): String {
+  if raw.length == 0 {
+    return ""
+  }
+  if raw == "default" or raw == "bridge" or raw == "host" or raw == "none" or raw.startsWith("container:") {
+    return ""
+  }
+  if trimAscii(raw) != raw {
+    return ""
+  }
+  return raw
+}
+
+/// `fullNetworkFrom` for the running configuration.
+pub func fullNetworkName(): String {
+  val raw = Env.GetEnvironmentVariable("CLOUD_AGENTS_FULL_NETWORK")
+  if DotNetString.IsNullOrEmpty(raw) {
+    return ""
+  }
+  return fullNetworkFrom(raw)
+}
+
+/// Why a session with this policy cannot be started for want of a full network, or ""
+/// when it can. Only an effective `full` needs one. The container start path refuses the
+/// run with this text rather than silently isolating it ("none") or, worse, using the
+/// default bridge, so an operator who upgraded without setting CLOUD_AGENTS_FULL_NETWORK
+/// sees why every `full` run fails.
+pub func fullNetworkProblem(policyRaw: in String): String {
+  if effectivePolicy(policyRaw) != "full" {
+    return ""
+  }
+  if fullNetworkName().length > 0 {
+    return ""
+  }
+  return "this session's network policy is 'full' but CLOUD_AGENTS_FULL_NETWORK is not set to a usable Docker network name (unset, or one of default, bridge, host, none, container:*). Runners no longer join the shared default bridge (docs/runner-isolation.md); set it to the dedicated runner network the compose files create (cloud-agents-runner-full)"
+}
+
+/// One startup line about the `full` network, a WARNING when it is missing.
+pub func fullNetworkBanner(): String {
+  val name = fullNetworkName()
+  if name.length > 0 {
+    return "Full-policy runner network: " + name
+  }
+  return "WARNING: CLOUD_AGENTS_FULL_NETWORK is not set to a usable network name: sessions whose network policy is 'full' will be refused at start (runners no longer join the shared default bridge, docs/runner-isolation.md)"
+}
+
 /// Docker NetworkMode for a session's network policy. `""` (a policy with no
 /// words, i.e. no profile) takes the deployment default (`restricted` unless
-/// configured); "none" fully isolates the container; "full" keeps the default
-/// bridge (full egress) and is reached ONLY by an explicit "full".
+/// configured); "none" fully isolates the container; "full" joins the dedicated
+/// non-internal runner network (CLOUD_AGENTS_FULL_NETWORK) and is reached ONLY by an
+/// explicit "full". Never the shared default bridge (#1374): with no usable full network
+/// it fails closed to "none" (and the start path refuses the run with a message, see
+/// `fullNetworkProblem`).
 ///
 /// "restricted" must never fall through to full egress (#247). If the operator
 /// has provisioned an egress network — CLOUD_AGENTS_RESTRICTED_NETWORK, a Docker
@@ -90,7 +146,11 @@ pub func networkModeForPolicy(policyRaw: in String): String {
     }
     return net
   }
-  return ""
+  val full = fullNetworkName()
+  if full.length == 0 {
+    return "none"
+  }
+  return full
 }
 
 /// The host part of a URL (`http://api:8080/x` is `api`, `https://[::1]:1` is
@@ -101,10 +161,15 @@ pub func hostOfUrl(url: in String): String {
   if schemeAt >= 0 {
     rest = rest.substring(schemeAt + 3, rest.length - schemeAt - 3)
   }
-  val slash = rest.indexOf("/")
-  if slash >= 0 {
-    rest = rest.substring(0, slash)
+  // The authority ends at the first `/`, `?` or `#` (so `http://host?x=1` is `host`).
+  var authEnd = rest.length
+  for delim in ["/", "?", "#"] {
+    val found = rest.indexOf(delim)
+    if found >= 0 and found < authEnd {
+      authEnd = found
+    }
   }
+  rest = rest.substring(0, authEnd)
   val at = rest.indexOf("@")
   if at >= 0 {
     rest = rest.substring(at + 1, rest.length - at - 1)
@@ -257,7 +322,8 @@ func splitByComma(s: in String): slice[String] {
 /// otherwise shadow). Defaults to Cloudflare's public resolvers when unset.
 pub func runnerDnsServers(policyRaw: in String): slice[String] {
   val empty: slice[String] = []
-  // Only an effective "full" lands on the default bridge; no profile now defaults
+  // Only an effective "full" lands on the dedicated full network (explicit DNS keeps its
+  // resolution independent of the host's); no profile now defaults
   // to the restricted network, which has its own DNS.
   if effectivePolicy(policyRaw) != "full" {
     return empty

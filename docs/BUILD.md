@@ -432,9 +432,16 @@ psql -U postgres -v ON_ERROR_STOP=1 -v owner_password="'owner'" \
 export CLOUD_AGENTS_MIGRATE_DATABASE_URL=postgres://cloudagents_owner:owner@127.0.0.1:5432/cloudagents
 export LYRIC_CONFIG_DB_CONNECTION_URL=postgres://cloudagents_app:app@127.0.0.1:5432/cloudagents
 export CLOUD_AGENTS_REQUIRE_LIVE_PG=1   # optional: fail instead of skip
+export DOTNET_TieredCompilation=0        # optional: what CI does (see below)
 dotnet bin/CloudAgents.dll --migrate
 lyric test
 ```
+
+CI runs the `lyric test` shards (all of which have a live Postgres) with
+`DOTNET_TieredCompilation=0`, set on that step only in `.github/workflows/ci.yml`.
+Under tiered JIT a list-binding miscompile only showed after thousands of calls
+(`docs/lyric/gotchas.md`); with tiering off it fails on the first call, so a new
+unannotated binding reaching `Lyric.Db` fails CI instead of passing it.
 
 `--migrate` applies the migrations in `src/pg/schema.l` (`0001_baseline`,
 `0002_cutover`, `0003_profile_setup_script`, `0004_profile_delegate_allow`,

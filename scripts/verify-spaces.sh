@@ -154,14 +154,21 @@ call GET "/api/spaces/${SPACE}/needs-you"
 expect 200 "needs-you"
 assert_eq "$(printf '%s' "$BODY" | jq -er --arg id "$PROPOSAL" '[.items[] | select(.kind=="proposal" and .id==$id)] | length')" 1 "the open proposal is in needs-you"
 
-# 7. the owner decides it
+# 7. the owner decides it (an approval must quote the proposal's contentHash, which only a fetch gives)
 call POST "/api/spaces/${SPACE}/proposals/${PROPOSAL}/decide" '{"decision":"approved","reason":"   "}'
 expect 400 "deciding without a reason is refused"
 call POST "/api/spaces/${SPACE}/proposals/${PROPOSAL}/decide" '{"decision":"approved","reason":"Matches the plan; keep the list endpoint minimal."}'
+expect 400 "a decision body without reviewedHash is refused"
+call POST "/api/spaces/${SPACE}/proposals/${PROPOSAL}/decide" '{"decision":"approved","reason":"Matches the plan; keep the list endpoint minimal.","reviewedHash":""}'
+expect 409 "approving without the reviewed contentHash is refused"
+call GET "/api/spaces/${SPACE}/proposals?status=open"
+expect 200 "list open proposals"
+REVIEWED="$(printf '%s' "$BODY" | jq -er --arg id "$PROPOSAL" '.proposals[] | select(.id==$id) | .contentHash')"
+call POST "/api/spaces/${SPACE}/proposals/${PROPOSAL}/decide" "$(jq -nc --arg h "$REVIEWED" '{decision:"approved",reason:"Matches the plan; keep the list endpoint minimal.",reviewedHash:$h}')"
 expect 200 "owner approves the proposal with a reason"
 assert_eq "$(field .status 'proposal status')" decided "proposal is decided"
 assert_eq "$(field .reason 'stored reason')" "Matches the plan; keep the list endpoint minimal." "the reason is stored"
-call POST "/api/spaces/${SPACE}/proposals/${PROPOSAL}/decide" '{"decision":"rejected","reason":"too late"}'
+call POST "/api/spaces/${SPACE}/proposals/${PROPOSAL}/decide" '{"decision":"rejected","reason":"too late","reviewedHash":""}'
 expect 409 "a second decision is refused"
 
 # 8. the contract version incremented, and the agent can see it

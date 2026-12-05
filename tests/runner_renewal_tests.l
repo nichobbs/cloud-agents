@@ -558,7 +558,7 @@ test "the callback handler authenticates the bearer and answers a vault run 409"
   }
 }
 
-// ─── Concurrency: renewals of one run are serialised (migration 0017) ────────
+// ─── Concurrency: renewals of one run are serialised (migration 0019) ────────
 /// One renewal as a parallel caller makes it: its own connections, the shared fake GitHub.
 /// The first `await` moves the rest onto a pool thread: an async body with no await before its
 /// blocking calls would run inline inside `spawn`, one caller after another, and never overlap.

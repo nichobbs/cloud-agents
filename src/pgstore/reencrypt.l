@@ -4,7 +4,7 @@
 //!
 //! Every column that holds ciphertext, and only those, is listed in `targets()`:
 //! `credentials.value_encrypted` and `github_oauth_refresh.refresh_token` (user-owned),
-//! `tenant_graph_ingest_tokens.value_encrypted` (tenant-owned) and
+//! `tenant_graph_ingest_tokens.value_encrypted` and `tenant_github_apps.key_encrypted` (tenant-owned) and
 //! `web_sessions.github_token_encrypted` (global). A test enumerates the schema and fails when
 //! a new `*_encrypted` column is not listed here.
 //!
@@ -53,6 +53,10 @@ pub func targets(): slice[Target] {
       keyCol = "", valueCol = "value_encrypted"
     ),
     Target(
+      name = "tenant_github_apps", table = "tenant_github_apps", kind = "tenant", ownerCol = "tenant_id", keyCol = "",
+      valueCol = "key_encrypted"
+    ),
+    Target(
       name = "web_sessions", table = "web_sessions", kind = "global", ownerCol = "", keyCol = "token_hash",
       valueCol = "github_token_encrypted"
     )
@@ -68,14 +72,25 @@ record UnitResult {
   rows: Int
 }
 
-func label(blob: in String, curId: in String, prevId: in String): String {
-  val standing = CloudAgents.Crypto.blobStanding(blob, curId, prevId)
-  // Every value is decrypted once while counting, so the report also says whether it can be read
-  // (a tampered or corrupt value shows up as `unreadable`, not as a healthy count).
-  var readable = true
+/// What one decrypt of a stored value yielded: the plaintext and whether it could be read.
+record Decoded {
+  plain: String
+  readable: Bool
+}
+
+/// Decrypt `blob` ONCE (only when its standing says it is ours to read); the plaintext and the
+/// readability verdict both come from this single call.
+func decodeOnce(blob: in String, standing: in String): Decoded {
   if standing == "legacy" or standing == "current" or standing == "previous" {
-    readable = match CloudAgents.Crypto.decrypt(blob) { case Ok(_) -> true; case Err(_) -> false }
+    return match CloudAgents.Crypto.decrypt(blob) {
+      case Ok(p) -> Decoded(plain = p, readable = true)
+      case Err(_) -> Decoded(plain = "", readable = false)
+    }
   }
+  return Decoded(plain = "", readable = true)
+}
+
+func label(blob: in String, standing: in String, readable: in Bool): String {
   return CloudAgents.ReencryptPlan.labelOf(standing, CloudAgents.Crypto.blobKeyId(blob), readable)
 }
 
@@ -130,16 +145,16 @@ func processRows(
     if global {
       last = key
     }
-    val lbl = label(blob, curId, prevId)
+    // Every value is decrypted exactly once; that one result gives the readability (a tampered or
+    // corrupt value shows up as `unreadable`, not as a healthy count) and the plaintext to re-encrypt.
+    val standing = CloudAgents.Crypto.blobStanding(blob, curId, prevId)
+    val dec = decodeOnce(blob, standing)
+    val lbl = label(blob, standing, dec.readable)
     found = CloudAgents.ReencryptPlan.tallyAdd(found, lbl)
     val role = CloudAgents.ReencryptPlan.roleOf(lbl, curId, prevId)
     if not dryRun and CloudAgents.ReencryptPlan.needsRewrite(role) and (budget <= 0 or rewritten < budget) {
-      val plain = match CloudAgents.Crypto.decrypt(blob) {
-        case Ok(p) -> p
-        case Err(_) -> ""
-      }
-      val readable = match CloudAgents.Crypto.decrypt(blob) { case Ok(_) -> true; case Err(_) -> false }
-      if not readable {
+      val plain = dec.plain
+      if not dec.readable {
         failed = failed + 1
       } else {
         val fresh = match CloudAgents.Crypto.encrypt(plain) {

@@ -13,6 +13,8 @@ val secretToken = "ghs_BROKERSECRET0123456789"
 val goodReply = "{\"token\":\"ghs_BROKERSECRET0123456789\",\"expires_at\":\"2023-11-14T23:13:20Z\",\"repository_selection\":\"selected\"}"
 
 val testKey: String = generateKeyPem()
+val tenantKey: String = generateKeyPem()
+val noTenant: Option[TenantApp] = None
 
 record FakeGitHub {
   lookupStatus: Int
@@ -58,7 +60,7 @@ func app(): Option[AppConfig] {
 }
 
 func resolve(lookup: in Int, mint: in Int, requireApp: in Bool, needsRepo: in Bool, repoUrl: in String, extra: in String): RepoCredential {
-  return resolveRepoCredential(FakeGitHub(lookupStatus = lookup, mintStatus = mint, revokeStatus = 204), app(), requireApp, needsRepo, repoUrl, extra, 1700000000.toLong())
+  return resolveRepoCredential(FakeGitHub(lookupStatus = lookup, mintStatus = mint, revokeStatus = 204), noTenant, app(), requireApp, needsRepo, repoUrl, extra, 1700000000.toLong())
 }
 
 func label(c: in RepoCredential): String {
@@ -101,9 +103,9 @@ test "an observer or a profile with no repository grant gets no repository crede
 
 test "without an App the vault token is used as today, unless App tokens are required" {
   val none: Option[AppConfig] = None
-  val loose = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), none, false, true, "https://github.com/acme/web", "", 1700000000.toLong())
+  val loose = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), noTenant, none, false, true, "https://github.com/acme/web", "", 1700000000.toLong())
   assertEqual(label(loose), "vault", "falls back")
-  val strict = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), none, true, true, "https://github.com/acme/web", "", 1700000000.toLong())
+  val strict = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), noTenant, none, true, true, "https://github.com/acme/web", "", 1700000000.toLong())
   assertEqual(label(strict), "refused", "refused")
   assertTrue(textOf(strict).contains("CLOUD_AGENTS_REQUIRE_APP_TOKENS=1"), "says why: " + textOf(strict))
 }
@@ -207,7 +209,7 @@ func kindOf(c: in RepoCredential): String {
 
 test "a fallback records why: not configured, not installed, or repositories not covered" {
   val none: Option[AppConfig] = None
-  val unconfigured = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), none, false, true, "https://github.com/acme/web", "", 1700000000.toLong())
+  val unconfigured = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), noTenant, none, false, true, "https://github.com/acme/web", "", 1700000000.toLong())
   assertEqual(kindOf(unconfigured), "not_configured", "no App")
   assertEqual(kindOf(resolve(404, 200, false, true, "https://github.com/acme/web", "")), "no_installation", "not installed")
   assertEqual(kindOf(resolve(200, 200, false, true, "https://github.com/acme/web", "https://github.com/else/api|main")), "repos_not_covered", "two owners")
@@ -290,4 +292,74 @@ test "the startup warns when a switch is set to something other than 1" {
   Env.SetEnvironmentVariable("CLOUD_AGENTS_LEGACY_CREDENTIAL_INJECTION", "")
   assertFalse(joined(startupBanners()).contains("is set but not"), "an explicit 0 is not a typo")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_REQUIRE_APP_TOKENS", "")
+}
+
+// ─── Per-tenant App (docs/tenant-github-apps.md) ─────────────────────────────
+/// A GitHub that answers according to which key signed the App JWT: `goodKey` finds an
+/// installation and mints; `deniedKey` is rejected with 401; any other key has no
+/// installation (404).
+record KeyedGitHub {
+  goodKey: String
+  deniedKey: String
+}
+
+impl GitHubPort for KeyedGitHub {
+  func get(path: in String, jwt: in String): Result[String, String] {
+    if verifyJwt(jwt, goodKey) {
+      return Ok(value = "{\"id\":4242}")
+    }
+    if deniedKey.length > 0 and verifyJwt(jwt, deniedKey) {
+      return Err(error = errorText("GET", 401))
+    }
+    return Err(error = errorText("GET", 404))
+  }
+
+  func post(path: in String, jwt: in String, body: in String): Result[String, String] {
+    return Ok(value = goodReply)
+  }
+
+  func delete(path: in String, bearer: in String): Result[String, String] {
+    return Ok(value = "")
+  }
+}
+
+func tenant(requireTokens: in Bool): Option[TenantApp] {
+  return Some(value = TenantApp(cfg = AppConfig(appId = "654321", keyPem = tenantKey), requireTokens = requireTokens))
+}
+
+func keyed(good: in String, denied: in String, t: in Option[TenantApp], platform: in Option[AppConfig], requireApp: in Bool): RepoCredential {
+  return resolveRepoCredential(KeyedGitHub(goodKey = good, deniedKey = denied), t, platform, requireApp, true, "https://github.com/acme/web", "", 1700000000.toLong())
+}
+
+test "a tenant App is used when it is installed, even with no platform App" {
+  val noPlatform: Option[AppConfig] = None
+  assertEqual(label(keyed(tenantKey, "", tenant(false), noPlatform, false)), "app_token", "tenant App alone")
+  assertEqual(label(keyed(tenantKey, "", tenant(false), app(), false)), "app_token", "tenant App first")
+}
+
+test "a tenant App that is not installed falls through to the platform App, then the vault" {
+  assertEqual(label(keyed(testKey, "", tenant(false), app(), false)), "app_token", "platform App covers it")
+  val noPlatform: Option[AppConfig] = None
+  assertEqual(label(keyed("", "", tenant(false), noPlatform, false)), "vault", "nothing installed: vault")
+  assertEqual(kindOf(keyed("", "", tenant(false), noPlatform, false)), "no_installation", "and why")
+}
+
+test "a tenant App that fails hard refuses the run: the platform App is not a substitute" {
+  val r = keyed(testKey, tenantKey, tenant(false), app(), false)
+  assertEqual(label(r), "refused", "tenant App rejected (401) while the platform App would have worked")
+  assertTrue(textOf(r).contains("401"), "says why: " + textOf(r))
+}
+
+test "a tenant's requireTokens forbids the vault fallback for that tenant only" {
+  val noPlatform: Option[AppConfig] = None
+  assertEqual(label(keyed("", "", tenant(true), noPlatform, false)), "refused", "required by the tenant")
+  assertEqual(label(keyed(tenantKey, "", tenant(true), noPlatform, false)), "app_token", "still minted when installed")
+  assertEqual(label(keyed(testKey, "", tenant(true), app(), false)), "app_token", "the platform App is an App token, so it still counts")
+  assertEqual(label(keyed("", "", tenant(false), noPlatform, true)), "refused", "the deployment switch applies too")
+}
+
+test "no tenant App and no platform App behaves as before" {
+  val noPlatform: Option[AppConfig] = None
+  assertEqual(kindOf(keyed("", "", noTenant, noPlatform, false)), "not_configured", "vault")
+  assertEqual(label(keyed("", "", noTenant, noPlatform, true)), "refused", "refused when required")
 }

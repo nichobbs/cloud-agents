@@ -285,19 +285,32 @@ a JWT or the App key. **The run token is renewed during the run** (#1368): the g
 run only, App-token runs only (a vault-token run gets 409 and keeps its env token), `selectCredentials`
 policy, at most 24 renewals per run and only within 15 minutes of expiry, a new token for exactly the base
 grant's repositories, an append-only `app_token_renewal` grant row written BEFORE the token is served
-(migration `0016`), stash swap + revoke of the previous token); the helper falls back to `GITHUB_TOKEN` on
+(migration `0018`), stash swap + revoke of the previous token); the helper falls back to `GITHUB_TOKEN` on
 any failure. `gh` and other tools that read the `GITHUB_TOKEN` variable do not renew. A renewal row is never
 a run's base grant (`currentRunGrant` skips it). Renewals of one session are serialised by a per-session
-lease row (`run_renewal_leases`, migration `0017`, `CredentialGrants.acquireRenewalLease`; the lease is
+lease row (`run_renewal_leases`, migration `0019`, `CredentialGrants.acquireRenewalLease`; the lease is
 consumed in the same transaction as the grant row, no connection is held across the mint): a concurrent
 request waits up to 5 s, then gets `429 renewal_in_progress`.
+
+**Per-tenant GitHub Apps** (`docs/tenant-github-apps.md`): an organisation owner or admin can store the
+organisation's own App (`/api/orgs/{id}/github-app`, `tenant_github_apps`, migration `0016`; the key is
+encrypted and is a `Reencrypt.targets` entry). `RunnerBroker.resolveRepoCredential` tries the tenant App, then
+the platform App (only on `no_installation`/`not_covered`), then the vault token; any other failure of an App
+refuses the run, an unreadable stored App refuses the run, and the tenant's `requireTokens` forbids the vault
+fallback for that tenant (`docker_manager.l` ORs it into the deployment switch before credential selection).
 
 **Runner isolation** (`docs/runner-isolation.md`): the API holds no Docker socket and runs as uid 10001.
 `deploy/docker-proxy/` (Python, standard library only) is the only service with the socket: it allows the
 few calls the API makes (create, start, stop, wait, logs, inspect, remove a container; remove a workspace
 volume; ping), **rewrites every `POST /containers/create` body to the policy** (all capabilities dropped but
 CHOWN/DAC_OVERRIDE/FOWNER/SETUID/SETGID, `no-new-privileges`, memory/CPU/PID limits, forced log cap, no privileged mode, host binds only as `<attachments root>/<session id>` (lstat-checked, no symlinks) and one CA file, the runner images and volume patterns only) and acts only on containers it labelled
-`cloud-agents.managed`. A new Docker call in `docker_manager.l` needs its endpoint added to
+`cloud-agents.managed`. **Runner networks** are exactly `none`, `CLOUD_AGENTS_RESTRICTED_NETWORK` (internal,
+allowlisting proxy), `CLOUD_AGENTS_FULL_NETWORK` (the `full` policy: a dedicated NON-internal network with only
+the callback gateway on it, `cloud-agents-runner-full`) and the optional callback network, all via
+`DOCKER_PROXY_ALLOWED_NETWORKS`; the shared `default` bridge is not allowed (#1374): the proxy refuses to start with
+`default` listed and refuses a create that names or omits the network, and a `full` session with no usable
+`CLOUD_AGENTS_FULL_NETWORK` is refused at start with a message (`CloudAgents.NetworkPolicy.fullNetworkProblem`),
+never silently isolated or put on the bridge. `scripts/check-compose-paths.sh` keeps compose and policy in agreement. A new Docker call in `docker_manager.l` needs its endpoint added to
 `deploy/docker-proxy/policy.py` with a test; a new bind or network a runner needs goes in the policy
 (`DOCKER_PROXY_*`), never as a wider allowlist. `Lyric.Docker`'s create sets only image, env, binds,
 network mode and DNS: everything else comes from the proxy. A cloned repository's `.mcp.json` is not
@@ -333,12 +346,16 @@ graph-ingest-token changes, and the kill switch's `freeze`/`unfreeze`, with a
 one-line `AUDIT security_event ...` stdout copy. The service role holds `INSERT`
 and `SELECT` only (the startup self-check enforces it), writes go through
 `CloudAgents.SecurityEvents` (best-effort, own unit, never changes a response;
-failure rows are capped at 600 a minute), and every string is sanitised
+failure rows are capped at 600 a minute, 60 a minute per source), and every string is sanitised
 (`CloudAgents.Audit.sanitize`). The source is the unverified `X-Forwarded-For`.
 Add an action by extending `CloudAgents.Audit.Action`, its name and `allActions`,
 and call a `record*` function after the real action; never record a value, a
 bearer or a body. Read it at `GET /api/security-events` (operator: all; org
-owner or admin: their org) and `/api/security-events/detections`.
+owner or admin: their org) and `/api/security-events/detections`. Retention: the
+operator-polled `POST /api/maintenance/prune-security-events` calls the owner-owned
+`SECURITY DEFINER` function `prune_security_events` (migration `0017`; never younger than
+30 days, 10000 rows a call) with `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` (opt-in: unset,
+blank, `0` or invalid = keep everything; set e.g. 400 to turn it on); the service role itself still cannot delete.
 
 **Feature spaces** (`docs/spaces.md`): a shared workspace for several sessions around one
 plan, contract and decision queue (`/api/spaces`, `CloudAgents.PgStore.Spaces`,

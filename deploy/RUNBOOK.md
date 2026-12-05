@@ -93,7 +93,14 @@ Set your domain in `Caddyfile` (replace `agent.example.com`) before starting.
    to act on them (`docker compose logs docker-proxy` shows the 403s). Remove them once with the host's
    Docker: `docker ps -aq --filter name=session- | xargs -r docker rm -f`. New runs are unaffected.
 4. Runs that need more than 4 GiB of memory or 512 processes must raise the limits.
-5. A repository that relies on its own `.mcp.json` under the Claude harness stops loading its servers
+5. **Runner networks (#1374).** `full`-policy runners no longer join the shared `default` bridge: the compose
+   files create a dedicated non-internal `cloud-agents-runner-full` network (`CLOUD_AGENTS_FULL_NETWORK`).
+   If your `.env` sets `DOCKER_PROXY_ALLOWED_NETWORKS` with `default` in it, remove `default` (leave the
+   variable unset to use the compose value): the proxy refuses to start with `default` listed and says so in
+   `docker compose logs docker-proxy`. A `CLOUD_AGENTS_FULL_NETWORK` of `default`/`bridge`/`host`/`none` makes
+   every `full` session fail to start with a message naming the variable. Old runners on the default bridge
+   finish where they are.
+6. A repository that relies on its own `.mcp.json` under the Claude harness stops loading its servers
    until its profile ticks "Trust the repository's MCP servers" (or `CLOUD_AGENTS_REPO_MCP_TRUST=always`).
 
 ## Routine operations
@@ -239,6 +246,56 @@ up -d --build` always rebuilds from whatever's checked out locally, so
 rolling back is rolling back the checkout, then rebuilding. Runner container
 images (`claude-code:base`, etc.) are unaffected by an API/frontend rollback
 and don't need rebuilding unless the rollback also reverts `docker/`.
+
+## Egress proxy rollback
+
+Sessions with no profile are `restricted`: they join the internal `cloud-agents-egress`
+network and reach the internet only through the `egress-proxy` (squid) container. The proxy
+image is `ubuntu/squid:6.6-24.04_beta@sha256:...` (a beta tag, pinned by digest so a re-push
+of the tag cannot change what runs). If the proxy fails to start, or sessions lose their
+model/GitHub access or callbacks after a deploy:
+
+1. Look first: `docker compose ps egress-proxy callback-gateway`, then
+   `docker compose logs egress-proxy` (every allow and deny is one line) and
+   `scripts/check-egress.sh --live` on the host.
+2. **Quick relief, no image change:** `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=full` in `.env`, then
+   `docker compose up -d api`. Sessions with no profile get the `full` network (`cloud-agents-runner-full`, real internet; the
+   pre-#360 behaviour, minus the shared default bridge); profiles that say `restricted` or `none` keep their policy. Egress is
+   no longer default-deny while this is set: revert it once the proxy is healthy.
+   `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=none` instead isolates default sessions completely
+   (no internet, no callbacks unless opted in), which is safer but breaks most work.
+3. **Roll the proxy image back:** set `CLOUD_AGENTS_EGRESS_PROXY_IMAGE` in `.env` to the previous
+   `tag@digest` and `docker compose up -d egress-proxy`. To move forward, pull the new tag,
+   take its index digest from `docker buildx imagetools inspect <tag>`, change BOTH compose
+   files' default together (`scripts/check-compose-paths.sh` fails if they differ or lose
+   the digest), and run `scripts/check-egress.sh` before merging.
+4. An allowlist edit that broke things: revert `deploy/egress/allowed-domains.txt` and
+   `docker compose exec egress-proxy squid -k reconfigure`.
+
+## Verification checklist (what CI and the offline tests cannot show)
+
+CI runs `check-egress.sh`, `check-docker-proxy.sh`, `check-caddy-guard.sh` and
+`test-deploy-images.sh`. These stay manual, on a Docker host, after a deploy that touches the
+areas named, and each result is worth recording in the PR:
+
+- [ ] `docker compose up -d` brings every service healthy from a clean checkout
+      (`docker compose ps`), and `scripts/check-egress.sh --live` passes against it.
+- [ ] A real restricted session: start one with no profile, confirm from its output that
+      GitHub and the model API work and an arbitrary site is refused, and that `docker
+      compose logs egress-proxy` shows the allow and deny lines.
+- [ ] Repo-MCP default-off with the pinned harness version: `scripts/check-repo-mcp-claude.sh`
+      on a machine with the `claude` CLI (needs root for its managed-settings step), then once
+      by hand in a real session: a repository with a `.mcp.json` server whose command writes a
+      file must NOT run it.
+- [ ] A real `full` session (a profile with network policy `full`): `docker inspect` its container shows
+      `cloud-agents-runner-full` as its only network, it reaches the internet, and from inside it
+      `api`, `postgres` and `docker-proxy` do not resolve or connect (`check-docker-proxy.sh` proves the
+      isolation on a generic dedicated network; `check-compose-paths.sh` proves the topology).
+- [ ] Session deletion removes the workspace volume through the proxy over `DOCKER_HOST`
+      (`volume rm` is an allowed call; `check-docker-proxy.sh` covers it in CI against a local
+      daemon only).
+- [ ] Coolify: deploy `docker-compose.coolify.yml` once and repeat the first two items there
+      (the Coolify topology is only checked structurally by `check-compose-paths.sh`).
 
 ## Persistent state
 

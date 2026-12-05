@@ -131,7 +131,7 @@ test "Test migration 0014 applies and records its version" {
     return
   }
   migrate()
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0017_run_renewal_leases", "0017 is the latest migration")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0019_run_renewal_leases", "0019 is the latest migration")
   val conn = serviceConn()
   defer {
     conn.close()
@@ -448,7 +448,7 @@ func proposal(spaceId: in String, kind: in String, body: in String, sc: in Cloud
   return CloudAgents.Spaces.Model.Proposal(
     id = "", spaceId = spaceId, kind = kind, status = "", title = "T " + kind, detail = "d",
     optionsJson = "[]", recommendation = "", proposedBody = body, raisedBySession = "sess-1",
-    raisedByUser = sc.userId, decision = "", decidedBy = "", reason = "", createdAt = "", decidedAt = ""
+    raisedByUser = sc.userId, decision = "", decidedBy = "", reason = "", createdAt = "", decidedAt = "", contentHash = ""
   )
 }
 

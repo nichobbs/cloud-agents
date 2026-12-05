@@ -31,6 +31,7 @@ import CloudAgents.PgStore.Messages
 import CloudAgents.PgStore.Prompts
 import CloudAgents.PgStore.SessionData
 import CloudAgents.PgStore.SessionEvents
+import CloudAgents.PgStore.TenantGithubApps
 import CloudAgents.PgStore.TokenCache
 import CloudAgents.PgStore.Webhooks
 
@@ -2210,6 +2211,17 @@ pub func appendSessionEvents(
   return CloudAgents.PgStore.SessionEvents.appendSessionEvents(sessionId, sc, events)
 }
 
+/// `appendSessionEvents` for events that went through redaction: also records, per event, whether
+/// it was redacted, the kinds and counts and the redaction version (docs/capture-redaction.md §3).
+pub func appendSessionEventsRedacted(
+  sessionId: in String,
+  sc: in CloudAgents.Pg.TenantScope,
+  events: in slice[CloudAgents.Capture.CaptureEvent],
+  detections: in slice[CloudAgents.Capture.Detection],
+): Result[Int, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.SessionEvents.appendSessionEventsRedacted(sessionId, sc, events, detections)
+}
+
 /// A session's captured events with seq strictly greater than `afterSeq`,
 /// oldest first — decoded back into CaptureEvents so a reader can
 /// `CloudAgents.Capture.verifyChain` them. Pass "" for "from the beginning":
@@ -2614,4 +2626,31 @@ pub func tenantGraphIngestTokenStatus(sc: in CloudAgents.Pg.TenantScope): Result
 /// The tenant's decrypted bearer, server-side use only; `None` when unset.
 pub func tenantGraphIngestToken(sc: in CloudAgents.Pg.TenantScope): Result[Option[String], CredentialError] {
   return CloudAgents.PgStore.GraphIngest.tenantGraphIngestToken(sc)
+}
+
+// ─── Per-tenant GitHub App (docs/tenant-github-apps.md) ──────────────────────
+/// Store (or replace) the tenant's GitHub App; the key is encrypted at rest.
+pub func putTenantGithubApp(
+  appId: in String, keyPem: in String, requireTokens: in Bool, sc: in CloudAgents.Pg.TenantScope
+): Result[Unit, CredentialError] {
+  return CloudAgents.PgStore.TenantGithubApps.putTenantGithubApp(appId, keyPem, requireTokens, sc)
+}
+
+/// Remove the tenant's GitHub App; rows affected (0 = none stored).
+pub func deleteTenantGithubApp(sc: in CloudAgents.Pg.TenantScope): Result[Int, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.TenantGithubApps.deleteTenantGithubApp(sc)
+}
+
+/// The tenant's App without its key; never decrypts.
+pub func tenantGithubAppStatus(
+  sc: in CloudAgents.Pg.TenantScope
+): Result[Option[CloudAgents.PgStore.TenantGithubApps.TenantGithubAppStatus], CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.TenantGithubApps.tenantGithubAppStatus(sc)
+}
+
+/// The tenant's App with its key decrypted, for the run-credential broker only.
+pub func tenantGithubApp(
+  sc: in CloudAgents.Pg.TenantScope
+): Result[Option[CloudAgents.PgStore.TenantGithubApps.TenantGithubApp], CredentialError] {
+  return CloudAgents.PgStore.TenantGithubApps.tenantGithubApp(sc)
 }

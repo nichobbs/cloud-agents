@@ -18,7 +18,7 @@ the result), `deploy/egress/` (the proxy config and allowlist), the compose file
 |---|---|
 | `restricted` | the **internal** Docker network named by `CLOUD_AGENTS_RESTRICTED_NETWORK`, whose only way out is the allowlisting proxy; `HTTP(S)_PROXY`, `NO_PROXY` and `NODE_USE_ENV_PROXY` set |
 | `none` | no network at all |
-| `full` | Docker's default bridge: unrestricted internet |
+| `full` | the dedicated **non-internal** runner network named by `CLOUD_AGENTS_FULL_NETWORK` (`cloud-agents-runner-full` in the compose files): unrestricted internet, and no API, database or Docker proxy on it (never the shared default bridge, #1374) |
 
 A session with **no profile**, or a profile whose policy is empty, gets
 `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, which is `restricted` unless set. The
@@ -29,7 +29,8 @@ resolution (`effectivePolicyWith`) is deliberately closed:
 - an unknown policy string on a profile is `none`, never `full` (the API validates
   profiles and the database constrains the column, so this only guards a bad row);
 - `restricted` with no egress network configured is `none` (no network), as before,
-  not the bridge.
+  not a bridge. `full` with no usable `CLOUD_AGENTS_FULL_NETWORK` refuses the run with a message
+  (it is never silently isolated or placed on the default bridge).
 
 ## What ships
 
@@ -123,6 +124,23 @@ Data can still leave through:
   inside the tunnel, and the proxy cannot see inside it.
 - **Timing and volume** over any allowed connection.
 
+The general rule behind every item: **any allowlisted host that accepts content from
+its caller is an exfiltration channel for whatever credential or file the container
+holds, and Squid cannot tell a legitimate request to it from a hostile one.** So an
+entry is a standing trust decision, not a convenience. Keep the list minimal (add a
+host only for a concrete need, name the exact host rather than a parent domain, and
+prefer a read-only mirror to a registry that takes publishes), and treat a credential
+granted to a restricted profile as readable by anyone who can steer the agent.
+
+`NO_PROXY` (`CloudAgents.NetworkPolicy.noProxyList`) carries the callback API's host
+and the proxy's host, taken from their URLs by `hostOfUrl`, plus `localhost`,
+`127.0.0.1` and the operator's `CLOUD_AGENTS_EGRESS_NO_PROXY`. A bracketed IPv6
+literal is added bare (`::1`), a form some HTTP clients do not parse; a client that
+ignores such an entry would send that request to the proxy, which refuses it
+(IP-literal destinations and private ranges are refused), so the failure is a refused
+callback, not a bypass. The harness CLIs' handling of an IPv6 `NO_PROXY` entry has not
+been verified; use a hostname for the callback API (the compose files do).
+
 Mitigations that do work: keep tokens out of restricted profiles (profiles grant
 credentials by name), prefer scoped, short-lived tokens, and review the proxy log. A
 deployment that needs more must break TLS (a proxy CA in the images), which this
@@ -197,9 +215,8 @@ exercise), so mapping is operational today.
   variable to use the default name) before `docker compose up`.
 - **Callbacks.** `CLOUD_AGENTS_CALLBACK_API_URL` defaults to
   `http://callback-gateway:8080` in the compose files, which resolves on the agent
-  network. A profile using `full` lands on the default bridge, where that name does
-  not resolve: set a URL reachable from the bridge if `full` sessions need the MCP
-  callbacks. Runners no longer reach the API directly (`http://api:8080` is not on
+  network. The callback gateway is also on the full runner network, so the same name
+  resolves for `full` sessions (and only the callback routes are forwarded there too). Runners no longer reach the API directly (`http://api:8080` is not on
   their network).
 - **Proxy image and healthcheck.** The proxy's healthcheck is `squid -k check`; a
   proxy that is up but not ready is unhealthy. Override the image with

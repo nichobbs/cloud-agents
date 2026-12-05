@@ -134,14 +134,16 @@ pub func retryAfterValue(status: in Int, stamped: in String): String {
   return "60"
 }
 
-/// The refusal for a failed authentication from `mechanism`. Only credential GUESSING
-/// (`guess`: a bad, unknown or revoked credential, see `SourceThrottle.isGuessFailure`)
-/// is counted against the request's source and answered 429 once that source has used
-/// its failed-attempt budget; a missing bearer, a policy refusal of a valid identity
-/// or an unconfigured deployment is only recorded and answered 401. Otherwise 401
-/// with `unauthorizedMessage`; the 429 (and recorded once per
-/// minute as `auth_throttled`). The failure event itself is recorded only on the 401 path,
-/// so a hammering source writes one row a minute, not one per request.
+/// The refusal for a failed authentication from `mechanism`.
+///
+/// Credential GUESSING (`guess`: a bad, unknown or revoked credential, see
+/// `SourceThrottle.isGuessFailure`) is charged to the request's source and answered
+/// 429 once that source is over its failed-attempt budget; that refusal is recorded as
+/// `auth_throttled`, at most once per source per minute, and writes no failure event.
+/// Everything else (a guess still within budget, a missing bearer, a policy refusal of
+/// a valid identity, an unconfigured deployment) is recorded as a failure event and
+/// answered 401 with `unauthorizedMessage`. So a hammering source writes one row a
+/// minute, not one per request.
 func failedAuthRefusal(
   mechanism: in CloudAgents.Audit.Mechanism,
   reason: in CloudAgents.Audit.Reason,
@@ -193,9 +195,6 @@ func headerOf(req: in Web.Request, name: in String): String {
   }
 }
 
-/// `admitRequest` with the request's cookie, Origin and CSRF facts. A request with no
-/// `Authorization` bearer and a browser-session cookie is authenticated by the session
-/// (docs/browser-sessions.md); every request that carries a bearer is exactly as it was.
 /// An environment variable's value, or "" when unset.
 func envText(name: in String): String {
   val v = Env.GetEnvironmentVariable(name)
@@ -205,6 +204,9 @@ func envText(name: in String): String {
   return v
 }
 
+/// `admitRequest` with the request's cookie, Origin and CSRF facts. A request with no
+/// `Authorization` bearer and a browser-session cookie is authenticated by the session
+/// (docs/browser-sessions.md); every request that carries a bearer is exactly as it was.
 pub func admitRequestFull(
   method: in String,
   path: in String,
@@ -1474,6 +1476,37 @@ impl Web.Handler for RouteClearGraphIngestToken {
   }
 }
 
+record RouteGetGithubApp {
+}
+
+impl Web.Handler for RouteGetGithubApp {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.getGithubAppHandler(pparam(req, "oid")))
+  }
+}
+
+record RouteSetGithubApp {
+}
+
+impl Web.Handler for RouteSetGithubApp {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Orgs.SetGithubAppRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Orgs.setGithubAppHandler(pparam(req, "oid"), decoded))
+  }
+}
+
+record RouteClearGithubApp {
+}
+
+impl Web.Handler for RouteClearGithubApp {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.clearGithubAppHandler(pparam(req, "oid")))
+  }
+}
+
 record RouteAcceptInvitation {
 }
 
@@ -2642,6 +2675,15 @@ impl Web.Handler for RouteDrainGraphIngestOutbox {
   }
 }
 
+record RoutePruneSecurityEvents {
+}
+
+impl Web.Handler for RoutePruneSecurityEvents {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.SecurityEvents.pruneHandler())
+  }
+}
+
 record RouteScheduleJobCallback {
 }
 
@@ -3116,6 +3158,7 @@ pub func main(): Unit {
   println(CloudAgents.WebSessionHandlers.acceptBearerBanner())
   println(CloudAgents.WebSessionHandlers.cookieModeBanner())
   println(CloudAgents.NetworkPolicy.dockerTransportBannerNow())
+  println(CloudAgents.NetworkPolicy.fullNetworkBanner())
   println(CloudAgents.RunnerEnv.repoMcpTrustBannerNow())
   for line in CloudAgents.RunnerBroker.startupBanners() {
     println(line)
@@ -3275,6 +3318,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/orgs/{oid}/graph-ingest-token", RouteGetGraphIngestToken())
   router = Web.addPost(router, "/api/orgs/{oid}/graph-ingest-token", RouteSetGraphIngestToken())
   router = Web.addDelete(router, "/api/orgs/{oid}/graph-ingest-token", RouteClearGraphIngestToken())
+  router = Web.addGet(router, "/api/orgs/{oid}/github-app", RouteGetGithubApp())
+  router = Web.addPost(router, "/api/orgs/{oid}/github-app", RouteSetGithubApp())
+  router = Web.addDelete(router, "/api/orgs/{oid}/github-app", RouteClearGithubApp())
   router = Web.addPost(router, "/api/invitations/accept", RouteAcceptInvitation())
 
   // Credential store: per-user secrets injected into runner containers.
@@ -3422,6 +3468,7 @@ pub func main(): Unit {
   // GitHub organisation memberships older than an hour are re-checked
   // (docs/phase11-postgres-tenancy.md §6.2); operator-polled like the rest.
   router = Web.addPost(router, "/api/maintenance/membership-sync", RouteMembershipSync())
+  router = Web.addPost(router, "/api/maintenance/prune-security-events", RoutePruneSecurityEvents())
 
   // Session highlights: the summarizer-extracted notable items feed
   // (CloudAgents.Highlights) — list + user-triggered refresh.

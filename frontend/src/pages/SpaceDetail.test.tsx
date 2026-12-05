@@ -31,7 +31,7 @@ const base = {
 
 const proposal = (over: object) => ({
   id: 'p', spaceId: 'sp1', kind: 'plan_change', status: 'open', title: 'T', detail: '', optionsJson: '', recommendation: '',
-  proposedBody: '', raisedBySession: 's1', raisedByUser: '', decision: '', decidedBy: '', reason: '', createdAt: '1', decidedAt: '',
+  proposedBody: '', raisedBySession: 's1', raisedByUser: '', decision: '', decidedBy: '', reason: '', createdAt: '1', decidedAt: '', contentHash: 'hash-' + String((over as { id?: string }).id ?? 'p'),
   ...over,
 });
 
@@ -87,7 +87,7 @@ describe('SpaceDetail', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Show details' }));
     expect(screen.getByText('PG body')).toBeInTheDocument();
     fireEvent.click(approve);
-    await waitFor(() => expect(api.decideProposal).toHaveBeenCalledWith('sp1', 'p1', 'approved', 'Because'));
+    await waitFor(() => expect(api.decideProposal).toHaveBeenCalledWith('sp1', 'p1', 'approved', 'Because', 'hash-p1'));
     await waitFor(() => expect(refresh).toHaveBeenCalled());
   });
 

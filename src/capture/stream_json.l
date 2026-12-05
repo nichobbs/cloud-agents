@@ -25,6 +25,7 @@ import Std.Collections
 import Std.Json
 import CloudAgents.Crypto
 import CloudAgents.Text
+import CloudAgents.Capture.Redact
 
 // ─── Model (spec §3) ─────────────────────────────────────────────────────────
 /// One captured stream-json event. `payload` is the raw NDJSON line verbatim;
@@ -45,6 +46,46 @@ pub record CaptureBatch {
   pub events: slice[CaptureEvent]
   pub nextSeq: Long
   pub lastHash: String
+  /// What redaction replaced in this batch, one entry per (event, kind): never a value.
+  pub detections: slice[Detection]
+}
+
+/// A kind of secret found in one event: how many replacements of it (docs/capture-redaction.md §4).
+pub record Detection {
+  pub seq: Long
+  pub kind: String
+  pub count: Int
+}
+
+/// One `Detection` per distinct kind in `kinds`, in first-seen order.
+pub func detectionsFor(seq: in Long, kinds: in slice[String]): slice[Detection] {
+  val found: List[Detection] = newList()
+  var seen: slice[String] = []
+  var i = 0
+  while i < kinds.length.toInt() {
+    var already = false
+    var s = 0
+    while s < seen.length.toInt() {
+      if seen[s] == kinds[i] {
+        already = true
+      }
+      s = s + 1
+    }
+    if not already {
+      seen = seen.append(kinds[i])
+      var count = 0
+      var j = 0
+      while j < kinds.length.toInt() {
+        if kinds[j] == kinds[i] {
+          count = count + 1
+        }
+        j = j + 1
+      }
+      found.add(Detection(seq = seq, kind = kinds[i], count = count))
+    }
+    i = i + 1
+  }
+  return found.toArray()
 }
 
 /// The `eventType` given to a line that is not valid JSON, or is JSON with no
@@ -117,7 +158,20 @@ func typeFromDoc(doc: in JsonDoc): String {
 /// Total: returns a batch, never an error. The caller (runner) buffers any
 /// partial trailing line so chunks split on line boundaries.
 pub func parseStreamJson(ndjson: in String, startSeq: in Long, prevHash: in String): CaptureBatch {
+  return parseWith(ndjson, startSeq, prevHash, true)
+}
+
+/// The parse WITHOUT redaction: every payload is the line as written. Only
+/// `src/capture/` and tests may call it (a test enforces this), to pin the fidelity
+/// of the parse itself. Anything that stores, serves or hands off a line uses
+/// `parseStreamJson`.
+pub func parseStreamJsonVerbatim(ndjson: in String, startSeq: in Long, prevHash: in String): CaptureBatch {
+  return parseWith(ndjson, startSeq, prevHash, false)
+}
+
+func parseWith(ndjson: in String, startSeq: in Long, prevHash: in String, redact: in Bool): CaptureBatch {
   val events: List[CaptureEvent] = newList()
+  val detections: List[Detection] = newList()
   var seq = startSeq
   var prev = prevHash
   // Split on "\n" with the proven character-scan idiom
@@ -133,8 +187,21 @@ pub func parseStreamJson(ndjson: in String, startSeq: in Long, prevHash: in Stri
     }
     val rawLen = stop - start
     if rawLen > 0 {
-      val line = stripCr(ndjson.substring(start, rawLen))
-      if line.length.toInt() > 0 {
+      val raw = stripCr(ndjson.substring(start, rawLen))
+      if raw.length.toInt() > 0 {
+        // Redact BEFORE the type is read and before the hash is taken, so the chain
+        // is over the redacted line (docs/capture-redaction.md §2).
+        var line = raw
+        if redact {
+          val r = redactLine(raw)
+          line = r.line
+          val found = detectionsFor(seq, r.kinds)
+          var d = 0
+          while d < found.length.toInt() {
+            detections.add(found[d])
+            d = d + 1
+          }
+        }
         val etype = eventTypeOf(line)
         val h = chainHash(prev, seq, etype, line)
         events.add(CaptureEvent(seq = seq, eventType = etype, payload = line, prevHash = prev, hash = h))
@@ -148,7 +215,7 @@ pub func parseStreamJson(ndjson: in String, startSeq: in Long, prevHash: in Stri
       start = nl + 1
     }
   }
-  return CaptureBatch(events = events.toArray(), nextSeq = seq, lastHash = prev)
+  return CaptureBatch(events = events.toArray(), nextSeq = seq, lastHash = prev, detections = detections.toArray())
 }
 
 // ─── verifyChain (spec §4) ───────────────────────────────────────────────────

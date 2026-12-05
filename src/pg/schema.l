@@ -65,13 +65,16 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0012_profile_repo_mcp_trust", statements = profileRepoMcpTrustStatements()),
     PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements()),
     PgMigration(version = "0014_spaces", statements = spaceStatements()),
-    PgMigration(version = "0016_run_credential_renewals", statements = runCredentialRenewalStatements()),
-    PgMigration(version = "0017_run_renewal_leases", statements = runRenewalLeaseStatements())
+    PgMigration(version = "0015_capture_redaction", statements = captureRedactionStatements()),
+    PgMigration(version = "0016_tenant_github_apps", statements = tenantGithubAppStatements()),
+    PgMigration(version = "0017_security_events_retention", statements = securityEventRetentionStatements()),
+    PgMigration(version = "0018_run_credential_renewals", statements = runCredentialRenewalStatements()),
+    PgMigration(version = "0019_run_renewal_leases", statements = runRenewalLeaseStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0017_run_renewal_leases"
+  return "0019_run_renewal_leases"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1023,6 +1026,16 @@ func graphIngestTokenStatements(): slice[String] {
   )
 }
 
+/// 0016: a per-tenant GitHub App (docs/tenant-github-apps.md). One row per tenant; the
+/// private key is encrypted at rest and never read back by an endpoint.
+func tenantGithubAppStatements(): slice[String] {
+  return tenantTable(
+    "tenant_github_apps",
+    "app_id text NOT NULL, key_encrypted text NOT NULL, require_tokens boolean NOT NULL DEFAULT false, " +
+      "updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id)"
+  )
+}
+
 /// 0007: the security audit trail (docs/security-events.md). A GLOBAL table, like
 /// `invitations` and `import_tokens`: a failed authentication has no tenant, and
 /// the operator reads across tenants, so row-level security keyed on one tenant
@@ -1242,7 +1255,7 @@ func runCredentialGrantFallbackStatements(): slice[String] {
   ]
 }
 
-/// Migration 0016: a grant row can record a renewed GitHub App token (source `app_token_renewal`,
+/// Migration 0018: a grant row can record a renewed GitHub App token (source `app_token_renewal`,
 /// docs/runner-credentials.md "Renewal"): one append-only row per token served to a run.
 /// Privileges are unchanged: INSERT and SELECT only.
 func runCredentialRenewalStatements(): slice[String] {
@@ -1253,7 +1266,7 @@ func runCredentialRenewalStatements(): slice[String] {
   ]
 }
 
-/// Migration 0017: one short lease per session that serialises GitHub token renewals
+/// Migration 0019: one short lease per session that serialises GitHub token renewals
 /// (`CloudAgents.RunnerBroker.renewRunTokenWith`, docs/runner-credentials.md "Renewal"). The
 /// holder reads the run's grant rows, decides, mints and records the renewal while it holds the
 /// lease, so two simultaneous callbacks cannot both pass the per-run cap or the one-token-per-window
@@ -1290,6 +1303,16 @@ func importTokenExpiryStatements(): slice[String] {
 /// rest of the tenant tables, carries no foreign keys: ids are matched in the store. The
 /// CHECK constraints mirror the vocabularies in `CloudAgents.Spaces.Model`. A session is in
 /// at most one space (`space_sessions` is keyed by session).
+/// 0015: what redaction did to a captured event (docs/capture-redaction.md §3). The chained
+/// columns are unchanged; these three describe the redaction that produced them. No hash of the
+/// original line is kept (beside the redacted payload it would be a guessing oracle).
+func captureRedactionStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.session_events ADD COLUMN redacted boolean NOT NULL DEFAULT false, " +
+      "ADD COLUMN redacted_kinds text NOT NULL DEFAULT '', ADD COLUMN redaction_version integer NOT NULL DEFAULT 0"
+  ]
+}
+
 func spaceStatements(): slice[String] {
   return concat(
     [
@@ -1345,4 +1368,29 @@ func spaceStatements(): slice[String] {
       ]
     ]
   )
+}
+
+/// 0017: retention for the append-only security audit trail (docs/security-events.md
+/// section 10). The service role still holds INSERT and SELECT only on
+/// `security_events` (the startup self-check keeps enforcing that); the one way it
+/// can remove rows is this function, which is SECURITY DEFINER, owned by the table
+/// owner (`security_events` has no row-level security, so no extra role or grant is
+/// needed), with a fixed search_path, EXECUTE for the service role only, and three
+/// hard limits that a caller cannot argue with: rows younger than 30 days are never
+/// deleted whatever `p_retention_days` says, at most 10000 rows go per call, and
+/// the oldest rows go first. A compromised service role can therefore remove only
+/// evidence already more than 30 days old, a bounded batch at a time.
+func securityEventRetentionStatements(): slice[String] {
+  return [
+    "CREATE FUNCTION public.prune_security_events(p_retention_days integer, p_limit integer) " +
+      "RETURNS bigint LANGUAGE sql SECURITY DEFINER " +
+      "SET search_path = pg_catalog, pg_temp AS $fn$ " +
+      "WITH d AS (DELETE FROM public.security_events AS e WHERE e.id IN (" +
+      "SELECT q.id FROM public.security_events AS q WHERE q.occurred_at < pg_catalog.now() - " +
+      "pg_catalog.make_interval(days => GREATEST(p_retention_days, 30)) " +
+      "ORDER BY q.id LIMIT LEAST(GREATEST(p_limit, 0), 10000)) RETURNING 1) " +
+      "SELECT pg_catalog.count(*) FROM d $fn$",
+    "REVOKE ALL ON FUNCTION public.prune_security_events(integer, integer) FROM PUBLIC",
+    "GRANT EXECUTE ON FUNCTION public.prune_security_events(integer, integer) TO cloudagents_app"
+  ]
 }

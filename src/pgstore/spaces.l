@@ -507,7 +507,15 @@ func toProposal(r: in DbRow): CloudAgents.Spaces.Model.Proposal {
     decidedBy = CloudAgents.PgStore.col(r, "decided_by"),
     reason = CloudAgents.PgStore.col(r, "reason"),
     createdAt = CloudAgents.PgStore.col(r, "created_at"),
-    decidedAt = CloudAgents.PgStore.col(r, "decided_at")
+    decidedAt = CloudAgents.PgStore.col(r, "decided_at"),
+    contentHash = CloudAgents.Spaces.Model.proposalContentHash(
+      CloudAgents.PgStore.col(r, "kind"),
+      CloudAgents.PgStore.col(r, "title"),
+      CloudAgents.PgStore.col(r, "detail"),
+      CloudAgents.PgStore.col(r, "options_json"),
+      CloudAgents.PgStore.col(r, "recommendation"),
+      CloudAgents.PgStore.col(r, "proposed_body")
+    )
   )
 }
 
@@ -663,7 +671,8 @@ pub func raiseProposal(
       decidedBy = "",
       reason = "",
       createdAt = toString(ts),
-      decidedAt = ""
+      decidedAt = "",
+      contentHash = CloudAgents.Spaces.Model.proposalContentHash(p.kind, p.title, p.detail, p.optionsJson, p.recommendation, p.proposedBody)
     )
   )
 }
@@ -683,6 +692,22 @@ pub func listProposals(
     acc = acc.append(toProposal(r))
   }
   return Ok(value = acc)
+}
+
+/// One proposal of the space, or None when it does not exist there or the caller is not a member.
+pub func getProposal(
+  spaceId: in String, proposalId: in String, sc: in CloudAgents.Pg.TenantScope
+): Result[Option[CloudAgents.Spaces.Model.Proposal], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT " + proposalCols() + " FROM space_proposals x WHERE x.space_id = @p0 AND x.id = @p2 AND " + memberOfRow("x", "@p1"), [spaceId, sc.userId, proposalId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  return Ok(value = Some(value = toProposal(rows[0])))
 }
 
 /// Decide an open proposal. None (nothing changed, handler answers 409/404) when

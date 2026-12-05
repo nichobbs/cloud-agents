@@ -102,7 +102,7 @@ pub func record(g: in CloudAgents.RunnerCredentials.GrantRecord): Result[Unit, C
   return Ok(value = ())
 }
 
-// ─── The renewal lease (migration 0017) ──────────────────────────────────────
+// ─── The renewal lease (migration 0019) ──────────────────────────────────────
 /// Take the session's renewal lease for `ttlSeconds` (database clock). Returns the token to
 /// release or finish with, or "" when another renewal holds an unexpired lease. One
 /// `INSERT .. ON CONFLICT DO UPDATE .. WHERE expired` statement: a concurrent taker blocks on the

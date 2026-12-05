@@ -14,6 +14,7 @@ import Std.Environment
 import Std.Testing
 import Std.Uuid
 import Web
+import CloudAgents
 import CloudAgents.Audit
 import CloudAgents.Auth
 import CloudAgents.Db
@@ -24,6 +25,7 @@ import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.SecurityEvents
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.SecurityEvents
+import extern System.Environment as Env
 
 func live(): Bool {
   val ok = CloudAgents.Pg.serviceConfigured() and
@@ -352,6 +354,56 @@ test "failure events are capped per minute, successes are not, and the cap is da
   assertEqual(outcome, "rate_capped", "the writer reports a capped event")
   val under = CloudAgents.SecurityEvents.recordEventCapped(ev("", tag, ActAuthSuccess, "extra", OutSuccess, "3.3.3.3"), cap, 1000000)
   assertEqual(under, "stored", "a success under any cap is stored")
+}
+
+test "one flooding source cannot use up the failure budget other sources need" {
+  if not live() {
+    return
+  }
+  val before = match CloudAgents.PgStore.SecurityEvents.recentFailureCount() {
+    case Ok(n) -> n
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val tag = "src-" + uid()
+  val flooder = "10." + tag
+  val honest = "11." + tag
+  // Global room for 5 more rows; per-source cap of 2.
+  val globalCap = before + 5
+  var stored = 0
+  var i = 0
+  while i < 6 {
+    val r = CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCap(ev("", tag, ActAuthFailure, "f" + toString(i), OutFailure, flooder), globalCap, 1000000, 2)
+    val ok = match r {
+      case Ok(b) -> b
+      case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
+    }
+    if ok {
+      stored = stored + 1
+    }
+    i = i + 1
+  }
+  assertEqualInt(stored, 2, "the flooding source stops at its own cap, not the global one")
+  val other = CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCap(ev("", tag, ActAuthFailure, "honest", OutFailure, honest), globalCap, 1000000, 2)
+  val otherOk = match other {
+    case Ok(b) -> b
+    case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
+  }
+  assertTrue(otherOk, "another source's failure is still recorded")
+  // An event with no source is charged to the global budget only.
+  var noSource = 0
+  var j = 0
+  while j < 3 {
+    val r = CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCap(ev("", tag, ActAuthFailure, "n" + toString(j), OutFailure, ""), globalCap, 1000000, 2)
+    val ok = match r {
+      case Ok(b) -> b
+      case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
+    }
+    if ok {
+      noSource = noSource + 1
+    }
+    j = j + 1
+  }
+  assertEqualInt(noSource, 2, "sourceless events are limited only by the 5-row global room (3 used so far)")
 }
 
 // ─── Reads: authorisation matrix and isolation ──────────────────────────────
@@ -795,4 +847,171 @@ test "an operator narrowed to a tenant still sees the operator-token detection, 
   assertTrue(narrowed.contains(away), "the tenant filter does not hide tenant-less operator rows: " + narrowed)
   actAs(owner, org, "github_oauth")
   assertFalse(detectionsBody("").contains(away), "an org owner never sees it")
+}
+
+// ─── Retention (migration 0017) ──────────────────────────────────────────────
+func daysAgoMinutes(days: in Int): Int {
+  return days * 24 * 60
+}
+
+func markerRows(marker: in String): Int {
+  val rows = match CloudAgents.PgStore.SecurityEvents.listEvents(
+    VisOperator(tenantFilter = ""),
+    EventFilter(action = "", outcome = "", actor = marker, before = "", limit = 100)
+  ) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  return rows.length.toInt()
+}
+
+func prune(days: in Int, limit: in Int): Int {
+  return match CloudAgents.PgStore.SecurityEvents.pruneOlderThan(days, limit) {
+    case Ok(n) -> n
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "retention deletes only rows past the window and never rows younger than 30 days" {
+  if not live() {
+    return
+  }
+  val marker = "ret-" + uid()
+  seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(500))
+  seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(40))
+  seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(10))
+  assertEqualInt(markerRows(marker), 3, "three rows seeded")
+  // A 1-day window is below the floor: it behaves as 30 days, so the 10-day-old row survives.
+  assertTrue(prune(1, 100) >= 2, "the 500-day and 40-day rows go")
+  assertEqualInt(markerRows(marker), 1, "only the 10-day-old row is left")
+  val ignored = prune(0, 100)
+  assertEqualInt(markerRows(marker), 1, "a zero window is also floored at 30 days: " + toString(ignored))
+}
+
+test "retention honours a longer window and a batch limit, oldest first" {
+  if not live() {
+    return
+  }
+  val marker = "ret2-" + uid()
+  seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(900))
+  seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(100))
+  assertEqualInt(prune(200, 0), 0, "a zero limit deletes nothing")
+  assertEqualInt(markerRows(marker), 2, "both rows still present")
+  assertEqualInt(prune(200, 1), 1, "limit 1 deletes one row")
+  assertEqualInt(markerRows(marker), 1, "the oldest (900 days) went first")
+  assertEqualInt(prune(200, 100), 0, "the 100-day row is inside a 200-day window")
+  assertEqualInt(markerRows(marker), 1, "the 100-day row is kept")
+}
+
+test "the prune function is hardened and the service role still cannot delete directly" {
+  if not live() {
+    return
+  }
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  val noParams: slice[String] = []
+  // Catalog query: the `@>` array operator is not a placeholder, which Db.sql rejects, so raw text (fixed, no parameters).
+  val rows = match conn.query(LyricDb.unsafeRawSql("SELECT (p.prosecdef AND pg_get_userbyid(p.proowner) = 'cloudagents_owner' " + "AND p.proconfig @> ARRAY['search_path=pg_catalog, pg_temp'] " + "AND NOT EXISTS (SELECT 1 FROM aclexplode(p.proacl) a WHERE a.grantee = 0) " + "AND has_function_privilege('cloudagents_app', p.oid, 'EXECUTE') " + "AND NOT has_table_privilege('cloudagents_app', 'public.security_events', 'DELETE'))::text AS v " + "FROM pg_proc p WHERE p.proname = 'prune_security_events'"), noParams) {
+    case Ok(r) -> r
+    case Err(e) -> panic("hardening query failed: " + e.message)
+  }
+  assertEqualInt(rows.length.toInt(), 1, "one function")
+  assertEqual(LyricDb.dbGetString(rows[0], "v"), "true", "definer, owner-owned, fixed search_path, no PUBLIC execute, service role cannot DELETE")
+}
+
+func pruneEnv(value: in String): Unit {
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS", value)
+}
+
+func pruneClearEnv(): Unit {
+  pruneEnv("")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN", "")
+}
+
+func pruneBody(): String {
+  return match CloudAgents.SecurityEvents.pruneHandler() {
+    case Ok(b) -> b
+    case Err(_) -> panic("the operator may run the retention job")
+  }
+}
+
+test "the retention endpoint is operator-only; with a window set it prunes, with none set it deletes nothing" {
+  if not live() {
+    return
+  }
+  val marker = "ret3-" + uid()
+  seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(500))
+  seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(100))
+  actAs(newUser("plain"), "", "github_oauth")
+  pruneEnv("400")
+  match CloudAgents.SecurityEvents.pruneHandler() {
+    case Ok(_) -> panic("a non-operator must not run the retention job")
+    case Err(_) -> ()
+  }
+  assertEqualInt(markerRows(marker), 2, "nothing was deleted for a non-operator")
+  CloudAgents.Auth.setCurrentUserId(CloudAgents.Auth.operatorUserId())
+  // Opt-in: with no window configured (unset, blank, 0, invalid, below the floor) nothing is deleted.
+  pruneEnv("")
+  assertTrue(pruneBody().contains("\"retention_days\":0,\"pruned\":0"), "unset: pruning is off")
+  pruneEnv("   ")
+  assertTrue(pruneBody().contains("\"retention_days\":0,\"pruned\":0"), "blank: pruning is off")
+  pruneEnv("0")
+  assertTrue(pruneBody().contains("\"pruned\":0"), "0: pruning is off")
+  pruneEnv("abc")
+  assertTrue(pruneBody().contains("\"pruned\":0"), "invalid: nothing deleted")
+  pruneEnv("29")
+  assertTrue(pruneBody().contains("\"pruned\":0"), "below the floor: nothing deleted")
+  assertEqualInt(markerRows(marker), 2, "no row was deleted while pruning was off")
+  pruneEnv("400")
+  val body = pruneBody()
+  pruneClearEnv()
+  assertTrue(body.contains("\"retention_days\":400"), "the configured window: " + body)
+  assertEqualInt(markerRows(marker), 1, "the 500-day row went, the 100-day row stayed")
+}
+
+test "POST /api/maintenance/prune-security-events: admission by credential, then the handler's answer" {
+  if not live() {
+    return
+  }
+  val path = "/api/maintenance/prune-security-events"
+  val maintToken = "MAINT-TOKEN-FIXTURE-0123456789-" + uid()
+  val opToken = "OP-FIXTURE-" + uid()
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", opToken)
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN", maintToken)
+  val src = "203.0.113.230-" + uid().substring(0, 8)
+  // Anonymous and wrong credentials are refused before the handler runs.
+  assertEqualInt(refusedStatus(CloudAgents.admitRequest("POST", path, "", "", src, "poller/1")), 401, "anonymous refused")
+  assertEqualInt(refusedStatus(CloudAgents.admitRequest("POST", path, "Bearer WRONG-FIXTURE", "", src, "poller/1")), 401, "wrong bearer refused")
+  // With the scoped token set, the operator token is not accepted on maintenance routes.
+  assertEqualInt(refusedStatus(CloudAgents.admitRequest("POST", path, "Bearer " + opToken, "", src, "poller/1")), 401, "operator token refused while a maintenance token is set")
+  // The maintenance token (the poller's only credential) is admitted and acts as the operator identity.
+  val marker = "ret4-" + uid()
+  seed("", marker, "auth_failure", "failure", "github_oauth", "", daysAgoMinutes(500))
+  assertEqualInt(refusedStatus(CloudAgents.admitRequest("POST", path, "Bearer " + maintToken, "", src, "poller/1")), 0, "the maintenance token is admitted")
+  assertEqual(CloudAgents.Auth.currentUserId(), CloudAgents.Auth.operatorUserId(), "and acts as the operator identity")
+  pruneEnv("")
+  assertEqual(pruneBody(), "{\"retention_days\":0,\"pruned\":0}", "pruning off: the documented answer")
+  assertEqualInt(markerRows(marker), 1, "pruning off deleted nothing")
+  pruneEnv("400")
+  val on = pruneBody()
+  pruneClearEnv()
+  assertTrue(on.startsWith("{\"retention_days\":400,\"pruned\":"), "pruning on: the documented shape: " + on)
+  assertEqualInt(markerRows(marker), 0, "the 500-day row was pruned")
+  // An ordinary identity reaching the handler is refused (a non-operator cannot prune).
+  actAs(newUser("plain2"), "", "github_oauth")
+  match CloudAgents.SecurityEvents.pruneHandler() {
+    case Ok(_) -> panic("a non-operator must not prune")
+    case Err(e) -> assertEqualInt(e.status, 401, "a non-operator identity is refused")
+  }
+}
+
+func refusedStatus(r: in Option[Web.ApiError]): Int {
+  return match r {
+    case None -> 0
+    case Some(e) -> e.status
+  }
 }

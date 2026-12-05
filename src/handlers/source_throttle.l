@@ -35,17 +35,31 @@ pub protected type Buckets {
   var prev: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
   var curStart: Long = 0.toLong()
 
-  /// The bucket of `key` as of `now` (fresh when untracked).
-  entry bucketOf(key: in String, now: in Long): CloudAgents.Throttle.Bucket {
+  /// Start a new generation when the current one is `windowMillis` old (or the clock
+  /// went backwards): the current table becomes the previous one, and nothing is
+  /// ever cleared earlier than that. The ONE place the rotation happens.
+  func rotate(now: in Long): Unit {
     if now < curStart or now - curStart >= CloudAgents.Throttle.windowMillis() {
       prev = cur
       cur = CloudAgents.KeyCache.newTable()
       curStart = now
     }
-    var text = CloudAgents.KeyCache.textIn(cur, key)
-    if text.length.toInt() == 0 {
-      text = CloudAgents.KeyCache.textIn(prev, key)
+  }
+
+  /// The stored bucket text for `key`: the current generation first, then the
+  /// previous one ("" when untracked). The ONE place the two generations are read.
+  func lookup(key: in String): String {
+    val inCur = CloudAgents.KeyCache.textIn(cur, key)
+    if inCur.length.toInt() > 0 {
+      return inCur
     }
+    return CloudAgents.KeyCache.textIn(prev, key)
+  }
+
+  /// The bucket of `key` as of `now` (fresh when untracked).
+  entry bucketOf(key: in String, now: in Long): CloudAgents.Throttle.Bucket {
+    rotate(now)
+    val text = lookup(key)
     return match CloudAgents.Throttle.decodeBucket(text) {
       case Some(b) -> CloudAgents.Throttle.advance(b, now)
       case None -> CloudAgents.Throttle.freshBucket(now)
@@ -60,15 +74,8 @@ pub protected type Buckets {
   /// current generation already holds `maxEntries`. A promoted key can take the
   /// current generation past `maxEntries`, so the table holds at most twice that.
   entry chargeOrRefuse(key: in String, now: in Long, budget: in Int, maxEntries: in Int): Int {
-    if now < curStart or now - curStart >= CloudAgents.Throttle.windowMillis() {
-      prev = cur
-      cur = CloudAgents.KeyCache.newTable()
-      curStart = now
-    }
-    var text = CloudAgents.KeyCache.textIn(cur, key)
-    if text.length.toInt() == 0 {
-      text = CloudAgents.KeyCache.textIn(prev, key)
-    }
+    rotate(now)
+    val text = lookup(key)
     val known = text.length.toInt() > 0
     val base = match CloudAgents.Throttle.decodeBucket(text) {
       case Some(b) -> CloudAgents.Throttle.advance(b, now)
@@ -87,15 +94,8 @@ pub protected type Buckets {
 
   /// Give back one charge (a validation that succeeded was not a failure).
   entry refund(key: in String, now: in Long): Unit {
-    if now < curStart or now - curStart >= CloudAgents.Throttle.windowMillis() {
-      prev = cur
-      cur = CloudAgents.KeyCache.newTable()
-      curStart = now
-    }
-    var text = CloudAgents.KeyCache.textIn(cur, key)
-    if text.length.toInt() == 0 {
-      text = CloudAgents.KeyCache.textIn(prev, key)
-    }
+    rotate(now)
+    val text = lookup(key)
     match CloudAgents.Throttle.decodeBucket(text) {
       case Some(b) -> {
         val a = CloudAgents.Throttle.advance(b, now)

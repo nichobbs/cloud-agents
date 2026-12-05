@@ -52,7 +52,9 @@ compose file for what differs and why.
      id/secret, also set the whitelist one (or keep `CLOUD_AGENTS_WHITELIST`
      set): an empty whitelist on either path admits no one unless
      `CLOUD_AGENTS_OPEN_SIGNUP=1`.
-   - `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `CLOUD_AGENTS_RESTRICTED_NETWORK`,
+   - `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `CLOUD_AGENTS_RESTRICTED_NETWORK`, `CLOUD_AGENTS_FULL_NETWORK`
+     (the dedicated non-internal network `full`-policy runners join; the compose file creates it. Do not
+     put `default` in `DOCKER_PROXY_ALLOWED_NETWORKS` or here: both refuse it),
      `CLOUD_AGENTS_EGRESS_PROXY`, `CLOUD_AGENTS_EGRESS_NO_PROXY` (all optional, with
      working defaults: **sessions with no profile are `restricted` by default**, and the
      compose file ships an allowlisting `egress-proxy` plus an internal
@@ -60,9 +62,8 @@ compose file for what differs and why.
      `deploy/egress/allowed-domains.txt` for extra hosts; `full` is a per-profile
      opt-in. See `docs/egress-policy.md`, including the upgrade notes.)
    - `CLOUD_AGENTS_RUNNER_DNS` (optional; see `.env.example` — the default
-     ("full"-policy) network mode puts runner containers on Docker's
-     default `bridge` network, which uses the HOST's own `/etc/resolv.conf`
-     rather than Docker's embedded DNS. On a host whose resolver is a
+     ("full"-policy) runner network is a bridge that can inherit the HOST's own
+     `/etc/resolv.conf` rather than Docker's embedded DNS. On a host whose resolver is a
      loopback stub (`systemd-resolved`'s 127.0.0.53, common on Ubuntu — and
      the default on most Coolify hosts), that leaves runner containers
      unable to resolve external hosts (surfaces as `claude` reporting
@@ -132,6 +133,7 @@ below), reaching the API directly at `http://api:8080`:
 | `/api/maintenance/observe` | `MAINTENANCE_OBSERVE_SECONDS` (60) | `MAINTENANCE_OBSERVE_TIMEOUT_SECONDS` (10800) | runs queued ledger observer passes |
 | `/api/maintenance/ledger-sync` | `MAINTENANCE_LEDGER_SYNC_SECONDS` (300) | `MAINTENANCE_LEDGER_SYNC_TIMEOUT_SECONDS` (3600) | reconciles ledger items with GitHub |
 | `/api/maintenance/membership-sync` | `MAINTENANCE_MEMBERSHIP_SYNC_SECONDS` (300) | `MAINTENANCE_MEMBERSHIP_SYNC_TIMEOUT_SECONDS` (1800) | re-checks GitHub organisation memberships over an hour old, so a member removed on GitHub loses access within the hour |
+| `/api/maintenance/prune-security-events` | `MAINTENANCE_PRUNE_SECURITY_EVENTS_SECONDS` (3600) | `MAINTENANCE_PRUNE_SECURITY_EVENTS_TIMEOUT_SECONDS` (1800) | deletes security audit events older than `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` (opt-in: unset, blank, `0` or an invalid value keeps everything; a whole number of at least 30 turns pruning on, 400 is a sensible start), at most 100000 rows a call |
 
 Set an interval to `0` to disable that endpoint. Each endpoint has its own
 loop, so a long call (`trigger-jobs` runs due jobs inline) never delays the

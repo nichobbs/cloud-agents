@@ -112,6 +112,10 @@ installation, the token covers them all. If they span owners (or any repository 
 repository that cannot be covered. We do not mint several tokens and pick one, and we do
 not give a partial token the agent would silently fail with mid-run.
 
+**An organisation's own App.** An owner or admin can register the organisation's own GitHub App
+(`POST /api/orgs/{id}/github-app`); its runs try that App first, then the platform App, then the
+vault token. See `docs/tenant-github-apps.md` for the resolution order and what refuses a run.
+
 ### D2. The minimum permissions, and why
 
 | Permission | Level | Why |
@@ -326,14 +330,14 @@ simultaneous requests are serialised:
    minimum permissions (`GitHubApp.mintForRepos`; a failure is `502 mint_failed`, and never a
    fall back to the vault token). A server with no App configured answers `409 app_not_configured`.
 7. Records an **append-only `run_credential_grants` row** with source `app_token_renewal` (the same
-   run number, the repositories, permissions, new expiry, installation, digest; migration `0016`),
+   run number, the repositories, permissions, new expiry, installation, digest; migration `0018`),
    plus a `runner_credentials` security event. **A renewal whose row cannot be written is not
    served**: the new token is revoked at GitHub and the answer is `500 grant_not_recorded`.
 8. Swaps the token in the in-memory stash and **revokes the previous token**
    (`RunnerBroker.swapRunTokenWith`), so the run's end path revokes the newest one. After an API
    restart nothing is stashed: the renewal is still served and recorded, the old token just expires.
 
-**Concurrency (migration `0017`, `run_renewal_leases`).** Reading the run's grant rows, deciding, minting
+**Concurrency (migration `0019`, `run_renewal_leases`).** Reading the run's grant rows, deciding, minting
 and recording used to be unsynchronised, so two simultaneous callbacks (a duplicated or leaked callback
 token, a client retry) could both see 23 renewals or the same expiring token, both mint and both record:
 past the cap, two live tokens in one window. A renewal now takes the session's lease first
