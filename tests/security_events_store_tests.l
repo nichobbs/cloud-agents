@@ -849,7 +849,7 @@ test "an operator narrowed to a tenant still sees the operator-token detection, 
   assertFalse(detectionsBody("").contains(away), "an org owner never sees it")
 }
 
-// ─── Retention (migration 0016) ──────────────────────────────────────────────
+// ─── Retention (migration 0017) ──────────────────────────────────────────────
 func daysAgoMinutes(days: in Int): Int {
   return days * 24 * 60
 }

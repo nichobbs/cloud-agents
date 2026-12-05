@@ -430,7 +430,7 @@ func raise(spaceId: in String, kind: in String, title: in String, body: in Strin
   val p = CloudAgents.Spaces.Model.Proposal(
     id = "", spaceId = spaceId, kind = kind, status = "", title = title, detail = "d", optionsJson = "[]",
     recommendation = "", proposedBody = body, raisedBySession = "", raisedByUser = CloudAgents.Auth.requestScope().userId,
-    decision = "", decidedBy = "", reason = "", createdAt = "", decidedAt = ""
+    decision = "", decidedBy = "", reason = "", createdAt = "", decidedAt = "", contentHash = ""
   )
   return match CloudAgents.PgStore.Spaces.raiseProposal(p, CloudAgents.Auth.requestScope()) {
     case Ok(r) -> r.id
@@ -540,7 +540,7 @@ test "Test getPlanHandler and getContractHandler return latest plus history for 
   mustSaveDraft(id, "second body")
   assertEqualInt(statusOf(approvePlanHandler(id, "1")), 200, "approve v1")
   val cp = raise(id, "contract_change", "c1", "contract one")
-  assertEqualInt(statusOf(decideProposalHandler(id, cp, DecideProposalRequest(decision = "approved", reason = "ok"))), 200, "contract approved")
+  assertEqualInt(statusOf(decideProposalHandler(id, cp, DecideProposalRequest(decision = "approved", reason = "ok", reviewedHash = ack(id, cp)))), 200, "contract approved")
   actAs(w.b, w.org)
   val plan = okBody(getPlanHandler(id))
   assertTrue(plan.contains("first body") and plan.contains("second body"), "history carries both versions: " + plan)
@@ -561,12 +561,12 @@ test "Test decideProposalHandler requires a reason" {
   val w = world()
   val id = mustCreate("Reason space")
   val pid = raise(id, "contract_change", "c", "body")
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = ""))), 400, "empty reason")
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "   "))), 400, "blank reason")
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "maybe", reason = "why"))), 400, "unknown decision")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "", reviewedHash = ack(id, pid)))), 400, "empty reason")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "   ", reviewedHash = ack(id, pid)))), 400, "blank reason")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "maybe", reason = "why", reviewedHash = ack(id, pid)))), 400, "unknown decision")
   assertEqual(proposals(id)[0].status, "open", "still open")
   assertEqualInt(contracts(id).length.toInt(), 0, "no contract written")
-  val ok = okBody(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "because the API needs it")))
+  val ok = okBody(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "because the API needs it", reviewedHash = ack(id, pid))))
   assertTrue(ok.contains("because the API needs it"), "the reason is echoed: " + ok)
   assertEqual(proposals(id)[0].reason, "because the API needs it", "the reason is stored")
 }
@@ -604,13 +604,13 @@ test "Test decideProposalHandler caps the reason at 8000 characters" {
   val id = mustCreate("Reason cap")
   mustAddMember(id, w.a, "contributor")
   val pid = raise(id, "contract_change", "c", "body")
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = xs(8001)))), 400, "just over")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = xs(8001), reviewedHash = ack(id, pid)))), 400, "just over")
   assertEqual(proposals(id)[0].status, "open", "still open after the refusal")
   assertEqualInt(contracts(id).length.toInt(), 0, "no contract written")
   actAs(w.a, w.org)
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = xs(8001)))), 403, "contributor over the cap is 403, not 400")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = xs(8001), reviewedHash = ack(id, pid)))), 403, "contributor over the cap is 403, not 400")
   actAs(w.owner, w.org)
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = xs(8000)))), 200, "exactly at the cap")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = xs(8000), reviewedHash = ack(id, pid)))), 200, "exactly at the cap")
   assertEqualInt(proposals(id)[0].reason.length.toInt(), 8000, "the whole reason stored")
 }
 
@@ -621,10 +621,11 @@ test "Test decideProposalHandler is 409 the second time" {
   val w = world()
   val id = mustCreate("Twice space")
   val pid = raise(id, "contract_change", "c", "the contract")
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "first"))), 200, "winner")
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "second"))), 409, "loser approve")
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "rejected", reason = "third"))), 409, "loser reject")
-  assertEqualInt(statusOf(decideProposalHandler(id, "no-such", DecideProposalRequest(decision = "approved", reason = "x"))), 409, "unknown proposal")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "first", reviewedHash = ack(id, pid)))), 200, "winner")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "second", reviewedHash = ack(id, pid)))), 409, "loser approve")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "rejected", reason = "third", reviewedHash = ack(id, pid)))), 409, "loser reject")
+  assertEqualInt(statusOf(decideProposalHandler(id, "no-such", DecideProposalRequest(decision = "approved", reason = "x", reviewedHash = ack(id, "no-such")))), 404, "unknown proposal approval is 404 (the proposal is fetched for its hash)")
+  assertEqualInt(statusOf(decideProposalHandler(id, "no-such", DecideProposalRequest(decision = "rejected", reason = "x", reviewedHash = ""))), 409, "unknown proposal rejection stays 409")
   assertEqualInt(contracts(id).length.toInt(), 1, "exactly one contract version")
   val p = proposals(id)[0]
   assertEqual(p.decision, "approved", "decision kept")
@@ -641,14 +642,14 @@ test "Test decideProposalHandler and withdrawProposalHandler are owner only" {
   mustAddMember(id, w.b, "viewer")
   val pid = raise(id, "contract_change", "c", "body")
   actAs(w.a, w.org)
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r"))), 403, "contributor decide")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r", reviewedHash = ack(id, pid)))), 403, "contributor decide")
   assertEqualInt(statusOf(withdrawProposalHandler(id, pid)), 403, "contributor withdraw")
   actAs(w.b, w.org)
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r"))), 403, "viewer decide")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r", reviewedHash = ack(id, pid)))), 403, "viewer decide")
   val outsider = newUser("outsider")
   joinOrg(w.org, outsider)
   actAs(outsider, w.org)
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r"))), 404, "non-member decide")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r", reviewedHash = ack(id, pid)))), 404, "non-member decide")
   assertEqualInt(statusOf(withdrawProposalHandler(id, pid)), 404, "non-member withdraw")
   actAs(w.owner, w.org)
   assertEqual(proposals(id)[0].status, "open", "nothing changed")
@@ -656,7 +657,7 @@ test "Test decideProposalHandler and withdrawProposalHandler are owner only" {
   assertEqualInt(statusOf(withdrawProposalHandler(id, pid)), 200, "owner withdraws")
   assertEqual(proposals(id)[0].status, "withdrawn", "withdrawn")
   assertEqualInt(statusOf(withdrawProposalHandler(id, pid)), 409, "withdrawing twice is 409")
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r"))), 409, "cannot decide a withdrawn one")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "r", reviewedHash = ack(id, pid)))), 409, "cannot decide a withdrawn one")
 }
 
 test "Test listProposalsHandler filters by status" {
@@ -668,7 +669,7 @@ test "Test listProposalsHandler filters by status" {
   val open = raise(id, "question", "still-open-q", "")
   val done = raise(id, "question", "decided-q", "")
   val gone = raise(id, "question", "withdrawn-q", "")
-  assertEqualInt(statusOf(decideProposalHandler(id, done, DecideProposalRequest(decision = "rejected", reason = "no"))), 200, "decide")
+  assertEqualInt(statusOf(decideProposalHandler(id, done, DecideProposalRequest(decision = "rejected", reason = "no", reviewedHash = ack(id, done)))), 200, "decide")
   assertEqualInt(statusOf(withdrawProposalHandler(id, gone)), 200, "withdraw")
   val all = okBody(listProposalsHandler(id, ""))
   assertTrue(all.contains("still-open-q") and all.contains("decided-q") and all.contains("withdrawn-q"), "all: " + all)
@@ -742,6 +743,14 @@ test "Test needsYouHandler lists blocking ledger entries before open proposals" 
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
   assertEqualInt(direct.length.toInt(), 0, "membership gate in SQL")
+}
+
+/// The proposal's current content hash as the caller sees it ("" when it cannot be read).
+func ack(spaceId: in String, proposalId: in String): String {
+  return match CloudAgents.PgStore.Spaces.getProposal(spaceId, proposalId, CloudAgents.Auth.requestScope()) {
+    case Ok(Some(p)) -> p.contentHash
+    case _ -> ""
+  }
 }
 
 // ── Task 8: transcript read, pause and redirect ──────────────────────────────
@@ -1169,7 +1178,7 @@ test "Test createSession is allowed for a non-planner area once a plan_change pr
   val id = mustCreate("Plan change gate")
   assertEqualInt(createStatus(CloudAgents.Handlers.createSession(newReq(id, "frontend"))), 409, "planning: refused")
   val pid = raise(id, "plan_change", "the plan", "plan body")
-  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "ok"))), 200, "approve")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "ok", reviewedHash = ack(id, pid)))), 200, "approve")
   assertTrue(okBody(getSpaceHandler(id)).contains("\"status\":\"active\""), "space is active")
   val sid = createdId(CloudAgents.Handlers.createSession(newReq(id, "frontend")))
   assertTrue(spaceOf(sid) == Some(value = id), "attached after the plan_change approval")
@@ -1443,4 +1452,24 @@ test "Test setSpaceStatusHandler validation: invalid value 400 and same status 4
   assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = ""))), 400, "empty value")
   assertEqualInt(statusOf(setSpaceStatusHandler(id, SetSpaceStatusRequest(status = "active"))), 409, "same status")
   statusIs(id, "active", "unchanged")
+}
+
+test "Test decideProposalHandler approval needs the proposal's current contentHash" {
+  if not live() {
+    return
+  }
+  val w = world()
+  val id = mustCreate("Ack space")
+  actAs(w.owner, w.org)
+  val pid = raise(id, "contract_change", "Needs ack", "body v1")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "ok", reviewedHash = ""))), 409, "no hash")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "ok", reviewedHash = "deadbeef"))), 409, "wrong hash")
+  assertEqualInt(statusOf(decideProposalHandler(id, "no-such-proposal", DecideProposalRequest(decision = "approved", reason = "ok", reviewedHash = "x"))), 404, "unknown proposal")
+  val h = ack(id, pid)
+  assertTrue(h.length == 64, "the list and get carry a sha-256 hex hash: " + h)
+  // A rejection needs no acknowledgement.
+  val other = raise(id, "contract_change", "Reject me", "body v2")
+  assertEqualInt(statusOf(decideProposalHandler(id, other, DecideProposalRequest(decision = "rejected", reason = "no", reviewedHash = ""))), 200, "reject without hash")
+  assertEqualInt(statusOf(decideProposalHandler(id, pid, DecideProposalRequest(decision = "approved", reason = "ok", reviewedHash = h))), 200, "right hash")
+  assertTrue(okBody(listProposalsHandler(id, "")).contains("\"contentHash\":\"" + h + "\""), "the list shows the hash")
 }

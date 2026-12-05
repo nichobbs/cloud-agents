@@ -66,12 +66,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0013_import_token_expiry", statements = importTokenExpiryStatements()),
     PgMigration(version = "0014_spaces", statements = spaceStatements()),
     PgMigration(version = "0015_capture_redaction", statements = captureRedactionStatements()),
-    PgMigration(version = "0016_security_events_retention", statements = securityEventRetentionStatements())
+    PgMigration(version = "0016_tenant_github_apps", statements = tenantGithubAppStatements()),
+    PgMigration(version = "0017_security_events_retention", statements = securityEventRetentionStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0016_security_events_retention"
+  return "0017_security_events_retention"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1023,6 +1024,16 @@ func graphIngestTokenStatements(): slice[String] {
   )
 }
 
+/// 0016: a per-tenant GitHub App (docs/tenant-github-apps.md). One row per tenant; the
+/// private key is encrypted at rest and never read back by an endpoint.
+func tenantGithubAppStatements(): slice[String] {
+  return tenantTable(
+    "tenant_github_apps",
+    "app_id text NOT NULL, key_encrypted text NOT NULL, require_tokens boolean NOT NULL DEFAULT false, " +
+      "updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id)"
+  )
+}
+
 /// 0007: the security audit trail (docs/security-events.md). A GLOBAL table, like
 /// `invitations` and `import_tokens`: a failed authentication has no tenant, and
 /// the operator reads across tenants, so row-level security keyed on one tenant
@@ -1332,7 +1343,7 @@ func spaceStatements(): slice[String] {
   )
 }
 
-/// 0016: retention for the append-only security audit trail (docs/security-events.md
+/// 0017: retention for the append-only security audit trail (docs/security-events.md
 /// section 10). The service role still holds INSERT and SELECT only on
 /// `security_events` (the startup self-check keeps enforcing that); the one way it
 /// can remove rows is this function, which is SECURITY DEFINER, owned by the table

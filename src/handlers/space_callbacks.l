@@ -125,7 +125,8 @@ func withoutBody(p: in CloudAgents.Spaces.Model.Proposal): CloudAgents.Spaces.Mo
     decidedBy = p.decidedBy,
     reason = p.reason,
     createdAt = p.createdAt,
-    decidedAt = p.decidedAt
+    decidedAt = p.decidedAt,
+    contentHash = p.contentHash
   )
 }
 
@@ -384,7 +385,8 @@ func propose(sessionId: in String, body: in String): Result[String, String] {
     decidedBy = "",
     reason = "",
     createdAt = "",
-    decidedAt = ""
+    decidedAt = "",
+    contentHash = ""
   )
   match CloudAgents.PgStore.Spaces.raiseProposal(proposal, r.sc) {
     case Ok(p) -> return Ok(value = withoutBody(p).toJson())

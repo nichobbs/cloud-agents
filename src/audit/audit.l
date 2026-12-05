@@ -47,6 +47,8 @@ pub enum Action {
   case ActOrgInvitationAccept
   case ActGraphIngestTokenSet
   case ActGraphIngestTokenClear
+  case ActGithubAppSet
+  case ActGithubAppClear
   case ActFreeze
   case ActUnfreeze
   case ActWebSessionCreate
@@ -80,6 +82,8 @@ pub func actionName(a: in Action): String {
     case ActOrgInvitationAccept -> "org_invitation_accept"
     case ActGraphIngestTokenSet -> "graph_ingest_token_set"
     case ActGraphIngestTokenClear -> "graph_ingest_token_clear"
+    case ActGithubAppSet -> "github_app_set"
+    case ActGithubAppClear -> "github_app_clear"
     case ActFreeze -> "freeze"
     case ActUnfreeze -> "unfreeze"
     case ActWebSessionCreate -> "web_session_create"
@@ -114,6 +118,8 @@ pub func allActions(): slice[Action] {
     ActOrgInvitationAccept,
     ActGraphIngestTokenSet,
     ActGraphIngestTokenClear,
+    ActGithubAppSet,
+    ActGithubAppClear,
     ActFreeze,
     ActUnfreeze,
     ActWebSessionCreate,
@@ -550,7 +556,7 @@ pub func clampDetectionParams(p: in DetectionParams): DetectionParams {
 
 // ─── Retention ───────────────────────────────────────────────────────────────
 /// Rows younger than this are never pruned: the database function enforces the
-/// same floor (migration 0016), so a smaller configured window cannot go below it.
+/// same floor (migration 0017), so a smaller configured window cannot go below it.
 pub func minRetentionDays(): Int {
   return 30
 }
