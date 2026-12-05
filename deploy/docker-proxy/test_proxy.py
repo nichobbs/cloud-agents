@@ -157,7 +157,7 @@ class ProxyEndToEnd(unittest.TestCase):
         values = dict(pol.DEFAULTS)
         values["host_ro_dirs"] = "/var/lib/cloud-agents/attachments"
         values["max_containers"] = "3"
-        values["networks"] = "default,none,cloud-agents-egress"
+        values["networks"] = "none,cloud-agents-egress,cloud-agents-runner-full"
         cls.server = prx.ProxyServer(("127.0.0.1", 0), pol.Policy(values), ("unix", cls.sock))
         cls.port = cls.server.server_address[1]
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -207,7 +207,7 @@ class ProxyEndToEnd(unittest.TestCase):
         self.assertEqual(self.seen(), [])
 
     def test_a_chunked_create_body_is_read(self):
-        sent = json.dumps({"Image": "codex:base", "Env": []}).encode()
+        sent = json.dumps({"Image": "codex:base", "Env": [], "HostConfig": {"NetworkMode": "none"}}).encode()
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         conn.putrequest("POST", "/containers/create")
         conn.putheader("Transfer-Encoding", "chunked")
@@ -278,7 +278,7 @@ class ProxyEndToEnd(unittest.TestCase):
         del self.daemon.containers[cid]
 
     def test_a_container_created_through_the_proxy_is_usable(self):
-        status, data, _ = request(self.port, "POST", "/containers/create", json.dumps({"Image": "codex:base"}).encode())
+        status, data, _ = request(self.port, "POST", "/containers/create", json.dumps({"Image": "codex:base", "HostConfig": {"NetworkMode": "none"}}).encode())
         cid = json.loads(data)["Id"]
         status, _, _ = request(self.port, "POST", "/containers/%s/start" % cid, None)
         self.assertEqual(status, 204)
@@ -295,7 +295,7 @@ class ProxyEndToEnd(unittest.TestCase):
         created = []
         try:
             for _ in range(4):
-                status, data, _ = request(self.port, "POST", "/containers/create", json.dumps({"Image": "codex:base"}).encode())
+                status, data, _ = request(self.port, "POST", "/containers/create", json.dumps({"Image": "codex:base", "HostConfig": {"NetworkMode": "none"}}).encode())
                 if status == 201:
                     created.append(json.loads(data)["Id"])
                 else:
@@ -381,7 +381,7 @@ class ProxyEndToEnd(unittest.TestCase):
         statuses = []
 
         def create():
-            statuses.append(request(server.server_address[1], "POST", "/containers/create", json.dumps({"Image": "codex:base"}).encode())[0])
+            statuses.append(request(server.server_address[1], "POST", "/containers/create", json.dumps({"Image": "codex:base", "HostConfig": {"NetworkMode": "none"}}).encode())[0])
 
         try:
             threads = [threading.Thread(target=create) for _ in range(12)]

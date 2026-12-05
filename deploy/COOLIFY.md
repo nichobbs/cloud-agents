@@ -52,7 +52,9 @@ compose file for what differs and why.
      id/secret, also set the whitelist one (or keep `CLOUD_AGENTS_WHITELIST`
      set): an empty whitelist on either path admits no one unless
      `CLOUD_AGENTS_OPEN_SIGNUP=1`.
-   - `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `CLOUD_AGENTS_RESTRICTED_NETWORK`,
+   - `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `CLOUD_AGENTS_RESTRICTED_NETWORK`, `CLOUD_AGENTS_FULL_NETWORK`
+     (the dedicated non-internal network `full`-policy runners join; the compose file creates it. Do not
+     put `default` in `DOCKER_PROXY_ALLOWED_NETWORKS` or here: both refuse it),
      `CLOUD_AGENTS_EGRESS_PROXY`, `CLOUD_AGENTS_EGRESS_NO_PROXY` (all optional, with
      working defaults: **sessions with no profile are `restricted` by default**, and the
      compose file ships an allowlisting `egress-proxy` plus an internal
@@ -60,9 +62,8 @@ compose file for what differs and why.
      `deploy/egress/allowed-domains.txt` for extra hosts; `full` is a per-profile
      opt-in. See `docs/egress-policy.md`, including the upgrade notes.)
    - `CLOUD_AGENTS_RUNNER_DNS` (optional; see `.env.example` — the default
-     ("full"-policy) network mode puts runner containers on Docker's
-     default `bridge` network, which uses the HOST's own `/etc/resolv.conf`
-     rather than Docker's embedded DNS. On a host whose resolver is a
+     ("full"-policy) runner network is a bridge that can inherit the HOST's own
+     `/etc/resolv.conf` rather than Docker's embedded DNS. On a host whose resolver is a
      loopback stub (`systemd-resolved`'s 127.0.0.53, common on Ubuntu — and
      the default on most Coolify hosts), that leaves runner containers
      unable to resolve external hosts (surfaces as `claude` reporting

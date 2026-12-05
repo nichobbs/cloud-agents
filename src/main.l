@@ -3135,6 +3135,7 @@ pub func main(): Unit {
   println(CloudAgents.WebSessionHandlers.acceptBearerBanner())
   println(CloudAgents.WebSessionHandlers.cookieModeBanner())
   println(CloudAgents.NetworkPolicy.dockerTransportBannerNow())
+  println(CloudAgents.NetworkPolicy.fullNetworkBanner())
   println(CloudAgents.RunnerEnv.repoMcpTrustBannerNow())
   for line in CloudAgents.RunnerBroker.startupBanners() {
     println(line)

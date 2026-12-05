@@ -47,7 +47,7 @@ volumes:
 **Network-policy environment variables (optional).** A session profile's
 `network_policy` maps to the runner container's network access:
 
-- `full` — default Docker bridge, full egress; **an explicit per-profile opt-in**
+- `full` — the dedicated non-internal runner network (`CLOUD_AGENTS_FULL_NETWORK`, `cloud-agents-runner-full`; never the shared default bridge since #1374), full egress; **an explicit per-profile opt-in**
   (a session with no profile gets `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `restricted`
   unless set; see `docs/egress-policy.md`). This network
   doesn't use Docker's embedded DNS (only a user-defined network gets that) —

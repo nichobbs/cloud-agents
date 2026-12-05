@@ -69,6 +69,9 @@ on:
       - 'deploy/maintenance.sh'
       - 'scripts/test-deploy-images.sh'
       - 'deploy/egress/**'
+      - 'deploy/Caddyfile'
+      - 'deploy/Caddyfile.coolify'
+      - 'scripts/check-caddy-guard.sh'
       - 'scripts/check-egress.sh'
       - 'deploy/docker-proxy/**'
       - 'scripts/check-docker-proxy.sh'
@@ -267,6 +270,19 @@ jobs:
 
       - name: Check the restricted network blocks everything except the allowlist
         run: ./scripts/check-egress.sh
+
+  # The public Caddy listener never serves /api/maintenance* (#1351): validates both
+  # Caddyfiles and asserts, against a live Caddy in front of stub upstreams, that mixed-case,
+  # double-slash, dot-segment and percent-encoded spellings are all answered 404 by Caddy.
+  caddy-maintenance-guard:
+    name: Caddy maintenance 404 guard
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Check the public listener refuses the maintenance prefix
+        run: ./scripts/check-caddy-guard.sh
 
   # The Docker proxy and the runner isolation policy (docs/runner-isolation.md): builds the proxy, starts it
   # as the compose files do in front of this runner's dockerd, and asserts with `docker inspect` that a

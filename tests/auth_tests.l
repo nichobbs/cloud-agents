@@ -339,10 +339,28 @@ func maintAllowed(o: in AuthOutcome): Bool {
 test "Maintenance route predicate" {
   assertTrue(isMaintenanceRoute("/api/maintenance/reap"), "reap")
   assertTrue(isMaintenanceRoute("/api/maintenance/membership-sync"), "membership-sync")
-  assertTrue(isMaintenanceRoute("/api/maintenance"), "bare prefix gets the strict check")
+  assertTrue(isMaintenanceRoute("/api/maintenance"), "the bare prefix is a maintenance route")
   assertTrue(isMaintenanceRoute("/api/maintenance/"), "trailing slash")
   assertFalse(isMaintenanceRoute("/api/sessions"), "ordinary route")
   assertFalse(isMaintenanceRoute("/api/health"), "health")
+}
+
+// #1351: the public Caddy listener answers 404 for /api/maintenance* with a
+// CASE-INSENSITIVE, slash-normalising matcher (scripts/check-caddy-guard.sh proves
+// it live). The app-side predicate is an exact, case-sensitive prefix match on the
+// path the router sees: pin that, so a change to either side is a deliberate one.
+// A differently-cased (or re-slashed) path is simply NOT a maintenance route to this
+// predicate: it takes the ordinary authentication path, and no handler is registered under
+// that spelling (route matching is exact too), so the app does not serve it. That is not a
+// "stricter" check, it is a different one: the guarantee that no spelling is served from
+// the public listener comes from Caddy's case-insensitive 404, not from this predicate.
+test "Maintenance route predicate is an exact case-sensitive prefix" {
+  assertFalse(isMaintenanceRoute("/API/MAINTENANCE/x"), "upper case")
+  assertFalse(isMaintenanceRoute("/Api/Maintenance/x"), "mixed case")
+  assertFalse(isMaintenanceRoute("//api/maintenance/x"), "leading double slash")
+  assertFalse(isMaintenanceRoute("/api//maintenance/x"), "inner double slash")
+  assertFalse(isMaintenanceRoute("/x/api/maintenance"), "not a prefix")
+  assertTrue(isMaintenanceRoute("/api/maintenancex"), "a look-alike with the same prefix is one too (a plain startsWith)")
 }
 
 test "Maintenance token usability is fail closed" {

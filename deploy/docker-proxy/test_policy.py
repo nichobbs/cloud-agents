@@ -18,7 +18,7 @@ def make_policy(**overrides):
     values = dict(pol.DEFAULTS)
     values["host_ro_dirs"] = ATT_ROOT
     values["host_ro_files"] = "/etc/ssl/corp-ca.pem"
-    values["networks"] = "default,none,cloud-agents-egress"
+    values["networks"] = "none,cloud-agents-egress,cloud-agents-runner-full"
     values.update(overrides)
     return pol.Policy(values)
 
@@ -198,6 +198,8 @@ class CreateRewrite(unittest.TestCase):
             "container network": with_host(NetworkMode="container:abc"),
             "bridge by name": with_host(NetworkMode="bridge"),
             "unlisted network": with_host(NetworkMode="other-net"),
+            "the shared default bridge by name": with_host(NetworkMode="default"),
+            "the shared default bridge by omission": with_host(NetworkMode=""),
             "cap_add sys_admin": with_host(CapAdd=["SYS_ADMIN"]),
             "cap_add all": with_host(CapAdd=["ALL"]),
             "cap_add net_admin": with_host(CapAdd=["CAP_NET_ADMIN"]),
@@ -301,10 +303,10 @@ class CreateRewrite(unittest.TestCase):
             "claude-home-default:/home/claude-user", "codex-home-default:/home/codex-user", "opencode-home-default:/home/opencode-user",
             "gemini-home-default:/home/gemini-user", "antigravity-home-default:/home/antigravity-user",
         ]
-        for network in ("", "none", "default", "cloud-agents-egress"):
+        for network in ("none", "cloud-agents-egress", "cloud-agents-runner-full"):
             out = self.rewrite(with_host(Binds=binds, NetworkMode=network))
             self.assertEqual(len(out["HostConfig"]["Binds"]), len(binds))
-            self.assertEqual(out["HostConfig"]["NetworkMode"], "" if network == "default" else network)
+            self.assertEqual(out["HostConfig"]["NetworkMode"], network)
 
     def test_a_client_cap_add_inside_the_policy_is_accepted_and_replaced(self):
         out = self.rewrite(with_host(CapAdd=["CHOWN", "cap_setuid"], SecurityOpt=["no-new-privileges:true"]))
@@ -436,9 +438,20 @@ class Configuration(unittest.TestCase):
         self.assertEqual(p.memory, 4 * 1024 ** 3)
         self.assertEqual(p.pids, 512)
         self.assertEqual(p.nano_cpus, 2000000000)
-        self.assertEqual(p.networks, frozenset(["", "none"]))
+        self.assertEqual(p.networks, frozenset(["none"]))
         self.assertFalse(p.readonly_rootfs)
         self.assertTrue(p.require_label)
+
+    def test_default_bridge_in_the_allowlist_fails_loudly_and_says_what_to_do(self):
+        # An upgraded deployment whose env still lists `default` must not start the proxy (#1374).
+        values = dict(pol.DEFAULTS)
+        values["networks"] = "default,none,cloud-agents-egress"
+        with self.assertRaises(pol.ConfigError) as ctx:
+            pol.Policy(values)
+        self.assertIn("DOCKER_PROXY_ALLOWED_NETWORKS", str(ctx.exception))
+        self.assertIn("CLOUD_AGENTS_FULL_NETWORK", str(ctx.exception))
+        with self.assertRaises(pol.ConfigError):
+            pol.load_policy("/nonexistent", {"DOCKER_PROXY_ALLOWED_NETWORKS": "default,none"})
 
     def test_strict_parsing_refuses_garbage(self):
         bad = [
@@ -447,6 +460,7 @@ class Configuration(unittest.TestCase):
             ("pids", "8"), ("pids", "70000"), ("pids", "-5"), ("pids", "5.5"),
             ("images", ""), ("images", "Bad Image"), ("images", "x:"), ("images", "UPPER:tag"),
             ("networks", "host"), ("networks", "container"), ("networks", "bad net"), ("networks", "bridge"),
+            ("networks", "default"), ("networks", "none,default"),
             ("host_ro_dirs", "relative/path"), ("host_ro_dirs", "/"), ("host_ro_dirs", "/a/../b"), ("host_ro_dirs", "/a//b"),
             ("host_ro_dirs", "/a b"), ("host_ro_dirs", "/a/"), ("host_ro_files", "relative"), ("log_max_size", "huge"),
             ("log_max_size", "0m"), ("log_max_file", "0"), ("log_max_file", "99"), ("max_containers", "0"), ("max_containers", "x"),
@@ -467,7 +481,7 @@ class Configuration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "policy.json")
             with open(path, "w") as fh:
-                json.dump({"memory": "2g", "pids": 300, "networks": ["default", "none", "x-net"]}, fh)
+                json.dump({"memory": "2g", "pids": 300, "networks": ["none", "x-net"]}, fh)
             p = pol.load_policy(path, {})
             self.assertEqual(p.memory, 2 * 1024 ** 3)
             self.assertEqual(p.pids, 300)

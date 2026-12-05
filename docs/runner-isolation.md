@@ -83,7 +83,7 @@ container, a compromised proxy image supply chain beyond the pinned base.
 | A compromised API deletes another session's workspace volume | yes | removal is refused while an unmanaged (non-runner) container mounts it. **Still possible** for another session's volume that only managed runners (or nothing) use: names carry no ownership the proxy can check |
 | A compromised API mounts ANOTHER user's workspace or home volume read-write | yes | **still possible**: the proxy checks the name pattern, not who owns it. Names carry user and session ids; the proxy cannot know which belong together |
 | A compromised API starts many containers or creates many volumes | yes | containers: capped by `DOCKER_PROXY_MAX_CONTAINERS` (default 64, 429 beyond). container creates are serialised with their budget check, so concurrent creates cannot overshoot the cap. Volumes: **not capped** (a bind auto-creates a volume); disk exhaustion is a residual |
-| A runner reaches other containers on the default bridge | yes | **still true** unless the runner network allowlist pins a dedicated network (`DOCKER_PROXY_ALLOWED_NETWORKS`); the default bridge is the Lyric.Docker default |
+| A runner reaches other containers on the default bridge | yes | closed (#1374): the shared `default` bridge is not an allowed runner network. `restricted` runners join the internal `cloud-agents-egress` network, `full` runners the dedicated non-internal `cloud-agents-runner-full` network (`CLOUD_AGENTS_FULL_NETWORK`) whose only service is the callback-only gateway: not the API, postgres, the docker proxy or the frontend. The proxy refuses to start if `default` is listed and refuses a create that names it or omits the network |
 | A compromised API plants a symlink in the attachments directory | not applicable | refused: every component is `lstat`ed, symlinks are refused (below); a swap between check and the daemon's resolution is a documented residual |
 
 ## Options considered
@@ -184,7 +184,7 @@ a bug or an attack shows up as an error; any other value is replaced by the poli
 | `HostConfig.NanoCpus` | forced (default **2 CPUs**) |
 | `HostConfig.ReadonlyRootfs` | policy value, default **false** (see below) |
 | `HostConfig.PidMode`, `IpcMode`, `UTSMode`, `UsernsMode`, `CgroupnsMode` | forced to the daemon default (private); host or container modes refused |
-| `HostConfig.NetworkMode` | `""` (the default bridge, used by the explicit `full` policy), `none`, or a network the operator lists (`cloud-agents-egress`, the callback network); `host`, `container:*` and the rest refused |
+| `HostConfig.NetworkMode` | `none`, or a network the operator lists (`cloud-agents-egress`, `cloud-agents-runner-full`, the callback network). **Not** `""`/`default` (the shared default bridge, #1374), `bridge`, `host`, `container:*` or anything unlisted: 403 |
 | `HostConfig.Binds` | each bind is `source:target[:ro\|rw]`. A **named volume** matching a runner pattern (`session-…-workspace`, `user-…-<harness>-home`, `<harness>-home-default`) may bind only to its own fixed targets (`/workspace`, `/workspace/observed`, `/home/<harness>-user`). A **host path** is allowed only read-only, only under an operator-listed prefix (`…/attachments`, the CA bundle file), only to `/workspace/.attachments` or `/etc/host-ca.pem`. Any other source, any `..`, a relative path, an unlisted target, or an option other than `ro`/`rw` is refused |
 | `HostConfig.Dns` | a list of IP literals |
 | `Devices`, `DeviceCgroupRules`, `Mounts`, `Tmpfs`, `VolumesFrom`, `Links`, `PortBindings`, `PublishAllPorts`, `Sysctls`, `Ulimits`, `ExtraHosts`, `GroupAdd`, `CgroupParent`, `Runtime`, `Init`, `LogConfig`, `RestartPolicy`, `AutoRemove`, `Cmd`, `Entrypoint`, `User`, `WorkingDir`, `Labels`, `ExposedPorts`, `Tty`, `Hostname`… | **refused** if sent (the API sends none of them) |
@@ -290,7 +290,8 @@ the credentials they are handed (`docs/runner-credentials.md`), not trust prompt
   overwrites `/workspace/.claude/settings.json` each run (so a committed one is replaced), but
   does not delete a committed `settings.local.json`, which has higher precedence. Residual for
   claude; the managed `enableAllProjectMcpServers: false` still holds because managed settings
-  outrank it. Hooks in a committed `settings.local.json` are not blocked.
+  outrank it (measured), but it does NOT veto an `enabledMcpjsonServers` entry in that file, so
+  the entrypoint rewrites `settings.local.json` after the clone. Hooks in a committed `settings.local.json` are not blocked.
 - **devcontainer** (`.devcontainer`): never read; the runner does not use it.
 - **`AGENTS.md`/`CLAUDE.md` and other instruction files**: prompt content, not code; a
   prompt-injection surface, not an execution one, and out of scope here.
@@ -323,9 +324,13 @@ the credentials they are handed (`docs/runner-credentials.md`), not trust prompt
 - **A compromised proxy.** It holds the socket; it is small, non-root, read-only, network
   isolated, and has no secrets, but a bug in it is a host compromise. It is the one component
   to review closely.
-- **The default bridge for `full` sessions.** A run with the explicit `full` network policy can
-  reach the host's other bridge containers and the internet; this change does not alter that
-  (see `docs/egress-policy.md`).
+- **The `full` network (#1374, resolved).** A run with the explicit `full` network policy joins the
+  dedicated `cloud-agents-runner-full` network (non-internal: real internet). It no longer shares a
+  bridge with the API, postgres, the docker proxy or the frontend, so it cannot reach them (Docker keeps
+  separate bridges apart; `scripts/check-docker-proxy.sh` proves a container on a dedicated network cannot
+  reach a service on another). What remains: other `full` runners share that network (and the callback
+  gateway, which forwards callback routes only), and a runner can still reach the Docker host through the
+  network's gateway address and any host-published port (egress firewalling of the host is the operator's).
 - **Residual repository-controlled execution** listed above.
 - **Per-profile resource limits**, a read-only root filesystem for the shipped images, user
   namespaces and a custom seccomp profile.
@@ -372,8 +377,44 @@ the credentials they are handed (`docs/runner-credentials.md`), not trust prompt
 ## Not verified without a real deployment
 
 - The proxy against a long-lived real daemon under load, and `wait` for runs of hours.
-- That Claude Code honours `enableAllProjectMcpServers` in managed settings exactly as
-  documented in every version; the shell logic is tested, the CLI's behaviour is not.
+- That Claude Code honours `enableAllProjectMcpServers` in managed settings in every
+  version. It WAS run against Claude Code 2.1.336 (`scripts/check-repo-mcp-claude.sh`, which
+  launches the real `claude mcp list` and watches whether a repo `.mcp.json` server starts):
+  a trusted repo starts (control); with the policy applied it does not, including against
+  hostile pre-seeded `settings.local.json`, `~/.claude/settings.json` and `~/.claude.json`
+  approvals; and a managed `enableAllProjectMcpServers: false` overrides a repo `true`.
+  Measured limits of that version: a managed `false` does **not** stop a server the repo
+  lists in `enabledMcpjsonServers` (so the entrypoint's removal of every enabled list is
+  load-bearing, not redundant), and `disabledMcpjsonServers` beats `enabledMcpjsonServers`.
+  Re-run the script when the pinned Claude Code version changes (manual step: it needs the
+  `claude` CLI, which CI does not install).
+- **The shared default bridge is disallowed (#1374).** Both compose files now ship
+  `DOCKER_PROXY_ALLOWED_NETWORKS=none,<restricted>,<full>[,<callback>]` (the three names the API is
+  given: `CLOUD_AGENTS_RESTRICTED_NETWORK`, `CLOUD_AGENTS_FULL_NETWORK`, `CLOUD_AGENTS_CALLBACK_NETWORK`)
+  and create the dedicated `runner_full` network (name `cloud-agents-runner-full`, non-internal, pinned
+  like `agent_egress`). A `full` policy resolves to `CLOUD_AGENTS_FULL_NETWORK`
+  (`CloudAgents.NetworkPolicy.networkModeForPolicy`); the callback gateway is also on that network so
+  `full` runners keep their MCP callbacks (`http://callback-gateway:8080`), and being its only member it
+  also makes Compose create the network (Compose does not create a network no service uses). The
+  proxy default is `none` alone, `default` in the list is a `ConfigError` at start, and a create with
+  `NetworkMode` `default`, `""` or omitted is a 403. `scripts/check-compose-paths.sh` fails when the compose
+  files and the policy disagree on either name, list `default`, or put anything but the gateway on the
+  full network.
+
+  **Upgrading.** The failure is deliberately loud, never a silent fall-back to the shared bridge:
+  an env that still has `DOCKER_PROXY_ALLOWED_NETWORKS=default,...` makes `docker-proxy` exit at
+  start with a message naming the variable and `CLOUD_AGENTS_FULL_NETWORK` (the API then cannot
+  reach Docker, so nothing starts quietly in the wrong place); an env that sets
+  `CLOUD_AGENTS_FULL_NETWORK=default` (or `bridge`, `host`, `none`, `container:*`), or an API deployed
+  without the variable next to a non-compose setup, makes every session whose policy is `full` fail to
+  start with the same explanation (and the API logs a WARNING at startup);
+  `restricted` and `none` sessions are unaffected. Operators of the compose files change nothing
+  but remove any `default` they had put in `DOCKER_PROXY_ALLOWED_NETWORKS`; operators who run the
+  API outside these compose files create a non-internal network, allow it in the proxy and set
+  `CLOUD_AGENTS_FULL_NETWORK` to it. A runner created on the old default bridge before the upgrade
+  keeps running there until it exits; new runs use the new network.
+- `docker compose up` end to end, Coolify, and `volume rm` over `DOCKER_HOST`: see the
+  manual checklist in `deploy/RUNBOOK.md` ("Verification checklist").
 - The Coolify topology end to end (the compose file is checked structurally only).
 - The capability set on arm64 hosts and on rootless Docker.
 

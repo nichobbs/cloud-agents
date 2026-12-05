@@ -143,6 +143,80 @@ if [ -z "$default_std" ] || [ "$default_std" != "$default_coolify" ]; then
 else
   echo "ok: both compose files default the proxy image to $default_std"
 fi
+# The proxy image is a beta tag, and tags are mutable: it must also carry a digest (#1362).
+case "$default_std" in
+  *@sha256:????????????????????????????????????????????????????????????????) echo "ok: the proxy image default is pinned by digest" ;;
+  *) echo "the proxy image default '$default_std' is not pinned by @sha256 digest" >&2; FAIL=1 ;;
+esac
+
+# The network the API puts a no-profile session on (CLOUD_AGENTS_RESTRICTED_NETWORK, which
+# CloudAgents.NetworkPolicy.networkModeForPolicy returns for the default `restricted` policy;
+# unit-tested in tests/network_policy_tests.l) must be the internal agent network the compose
+# file creates, or every default session joins a network that does not exist (#1362).
+for entry in "docker-compose.yml:$json_std" "docker-compose.coolify.yml:$json_coolify"; do
+  label="${entry%%:*}"; json="${entry#*:}"
+  if ! python3 - "$label" "$json" <<'PYEOF'
+import json, sys
+label, cfg = sys.argv[1], json.loads(sys.argv[2])
+env = cfg["services"]["api"].get("environment") or {}
+if isinstance(env, list):
+    env = dict(e.split("=", 1) for e in env if "=" in e)
+api_net = env.get("CLOUD_AGENTS_RESTRICTED_NETWORK")
+net = cfg["networks"]["agent_egress"]
+if not api_net or api_net != net.get("name") or net.get("internal") is not True:
+    print(f"BAD ({label}): api CLOUD_AGENTS_RESTRICTED_NETWORK={api_net!r} vs agent_egress name={net.get('name')!r} internal={net.get('internal')!r}", file=sys.stderr); sys.exit(1)
+print(f"ok ({label}): api restricted network {api_net!r} is the internal agent_egress network")
+PYEOF
+  then FAIL=1; fi
+done
+
+# Runner networks (#1374). The compose files, the API and the Docker proxy must agree on both runner
+# networks, and the shared `default` bridge must be on neither side: the API names the restricted
+# (internal) and the full-policy (non-internal) networks, the proxy allows exactly those plus `none`
+# (and parses the very value the compose file passes, so a value the proxy would refuse at start fails
+# here), and the full network has no member but the callback-only gateway: no API, postgres, proxy.
+echo "== runner networks =="
+for entry in "docker-compose.yml:$json_std" "docker-compose.coolify.yml:$json_coolify"; do
+  label="${entry%%:*}"; json="${entry#*:}"
+  if ! python3 - "$label" "$json" "$REPO_ROOT/deploy/docker-proxy" <<'PYEOF'
+import json, sys
+label, cfg, proxy_dir = sys.argv[1], json.loads(sys.argv[2]), sys.argv[3]
+sys.path.insert(0, proxy_dir)
+import policy
+def bad(msg):
+    print("BAD (%s): %s" % (label, msg), file=sys.stderr); sys.exit(1)
+def envdict(svc):
+    env = cfg["services"][svc].get("environment") or {}
+    if isinstance(env, list):
+        env = dict(e.split("=", 1) for e in env if "=" in e)
+    return env
+api = envdict("api")
+restricted, full = api.get("CLOUD_AGENTS_RESTRICTED_NETWORK"), api.get("CLOUD_AGENTS_FULL_NETWORK")
+if not full:
+    bad("api CLOUD_AGENTS_FULL_NETWORK is not set")
+if full in ("default", "bridge", "host", "none") or full.startswith("container:") or full == restricted:
+    bad("api CLOUD_AGENTS_FULL_NETWORK=%r is not a dedicated network" % full)
+allowed_text = envdict("docker-proxy").get("DOCKER_PROXY_ALLOWED_NETWORKS", "")
+if "default" in [x.strip() for x in allowed_text.split(",")]:
+    bad("DOCKER_PROXY_ALLOWED_NETWORKS=%r lists the shared default bridge" % allowed_text)
+try:
+    allowed = policy.parse_networks(allowed_text)
+except policy.ConfigError as e:
+    bad("the proxy would refuse DOCKER_PROXY_ALLOWED_NETWORKS=%r: %s" % (allowed_text, e))
+want = frozenset(["none", restricted, full] + ([api["CLOUD_AGENTS_CALLBACK_NETWORK"]] if api.get("CLOUD_AGENTS_CALLBACK_NETWORK") else []))
+if allowed != want or "" in allowed:
+    bad("proxy allows %s, want exactly %s" % (sorted(allowed), sorted(want)))
+nets = cfg["networks"]
+rf = nets.get("runner_full") or bad("no runner_full network")
+if rf.get("name") != full or rf.get("internal"):
+    bad("runner_full name=%r internal=%r vs api CLOUD_AGENTS_FULL_NETWORK=%r (must be non-internal)" % (rf.get("name"), rf.get("internal"), full))
+members = sorted(n for n, sv in cfg["services"].items() if "runner_full" in (sv.get("networks") or {}))
+if members != ["callback-gateway"]:
+    bad("runner_full members are %s, want [callback-gateway] only" % members)
+print("ok (%s): runners join %r (restricted, internal) or %r (full, only the gateway on it); proxy allows %s, never default" % (label, restricted, full, sorted(allowed)))
+PYEOF
+  then FAIL=1; fi
+done
 
 # Docker topology (docs/runner-isolation.md): the API holds no Docker socket and does not run as
 # root; the mediating proxy is the only service with the socket; the control network holds the

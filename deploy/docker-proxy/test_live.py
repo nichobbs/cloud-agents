@@ -21,6 +21,10 @@ URL = os.environ.get("DOCKER_PROXY_LIVE_URL", "")
 IMAGE = os.environ.get("DOCKER_PROXY_LIVE_IMAGE", "")
 RO_DIR = os.environ.get("DOCKER_PROXY_LIVE_RO_DIR", "")
 PROXY_CONTAINER = os.environ.get("DOCKER_PROXY_LIVE_CONTAINER", "")
+# The two dedicated runner networks the script created and allowed (the compose files' agent_egress and
+# runner_full), and a network that exists but is NOT allowed.
+FULL_NETWORK = os.environ.get("DOCKER_PROXY_LIVE_FULL_NETWORK", "")
+RESTRICTED_NETWORK = os.environ.get("DOCKER_PROXY_LIVE_RESTRICTED_NETWORK", "")
 
 EXPECTED_CAPS = ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETGID", "SETUID"]
 
@@ -124,6 +128,24 @@ class Live(unittest.TestCase):
         self.assertNotEqual(docker("inspect", cid, check=False).returncode, 0, "the container is gone")
         self.cleanup.remove(cid)
 
+    def test_volume_removal_passes_through_for_a_workspace_volume_and_is_refused_for_others(self):
+        # The API deletes a session's workspace volume through the proxy (#1374): a runner create
+        # makes the volume; removing it needs the container gone first, then DELETE /volumes/<name>.
+        cid = self.create()
+        self.assertEqual(docker("volume", "inspect", self.volume, check=False).returncode, 0, "the create made the volume")
+        self.assertEqual(call("DELETE", "/v1.40/containers/%s?force=true" % cid)[0], 204)
+        self.cleanup.remove(cid)
+        self.assertEqual(call("DELETE", "/v1.40/volumes/%s" % self.volume)[0], 204)
+        self.assertNotEqual(docker("volume", "inspect", self.volume, check=False).returncode, 0, "the volume is gone")
+        # A volume that is not a runner workspace volume is refused and survives.
+        other = "ca-live-other-%s" % uuid.uuid4().hex[:8]
+        docker("volume", "create", other)
+        try:
+            self.assertEqual(call("DELETE", "/v1.40/volumes/%s" % other)[0], 403)
+            self.assertEqual(docker("volume", "inspect", other, check=False).returncode, 0, "the foreign volume survives")
+        finally:
+            docker("volume", "rm", "-f", other, check=False)
+
     def test_hostile_creates_are_refused_and_nothing_is_created(self):
         before = container_count()
         hostile = [
@@ -147,6 +169,29 @@ class Live(unittest.TestCase):
             status, payload = call("POST", "/v1.40/containers/create", body)
             self.assertIn(status, (400, 403), (body, payload))
         self.assertEqual(container_count(), before, "no container was created by a refused request")
+
+    def test_the_shared_default_bridge_is_refused_and_the_dedicated_runner_networks_are_accepted(self):
+        # #1374: a runner may no longer land on the shared default bridge, by name or by omission.
+        before = container_count()
+        for mode in ("default", "", "bridge"):
+            status, payload = call("POST", "/v1.40/containers/create", runner_body(self.volume, NetworkMode=mode))
+            self.assertEqual(status, 403, (mode, payload))
+        body = runner_body(self.volume)
+        del body["HostConfig"]["NetworkMode"]
+        status, payload = call("POST", "/v1.40/containers/create", body)
+        self.assertEqual(status, 403, ("NetworkMode omitted", payload))
+        self.assertEqual(container_count(), before, "no container was created on the default bridge")
+        # The dedicated networks are accepted and the daemon really attaches the runner to them.
+        for network in (FULL_NETWORK, RESTRICTED_NETWORK):
+            if not network:
+                continue
+            cid = self.create(NetworkMode=network)
+            info = inspect(cid)
+            self.assertEqual(info["HostConfig"]["NetworkMode"], network)
+            self.assertEqual(list(info["NetworkSettings"]["Networks"]), [network])
+        # An existing network the operator did not list is refused.
+        status, payload = call("POST", "/v1.40/containers/create", runner_body(self.volume, NetworkMode=PROXY_CONTAINER + "-unlisted"))
+        self.assertEqual(status, 403, payload)
 
     def test_a_real_symlink_planted_in_the_attachments_directory_is_refused(self):
         # RO_DIR/evil is a symlink to / (made by the script as the "API" would). The daemon would follow it.
