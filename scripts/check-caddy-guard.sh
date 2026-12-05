@@ -5,9 +5,10 @@
 # each (site address rewritten to plain :80) in front of stub upstreams named `api` and
 # `frontend` that answer 200 "UPSTREAM" for every path, and asserts that every spelling of
 # the maintenance prefix is answered 404 by Caddy itself and never reaches a stub. The paths
-# include mixed case (Caddy's path matcher is case-insensitive; the app's
-# CloudAgents.Auth.isMaintenanceRoute is case-sensitive and therefore the STRICTER fallback,
-# pinned by tests/auth_tests.l), double slashes, dot segments and percent-encoding.
+# include mixed case (Caddy's path matcher is case-insensitive, so Caddy refuses those too; the
+# app's CloudAgents.Auth.isMaintenanceRoute is an exact, case-sensitive prefix match and does not
+# treat a mixed-case path as a maintenance route at all, which tests/auth_tests.l pins; Caddy's
+# guard is the layer that covers every spelling), double slashes, dot segments and percent-encoding.
 #
 # Needs a Docker daemon (skips with exit 0 when there is none). CADDY_IMAGE overrides caddy:2.
 set -uo pipefail
@@ -36,13 +37,17 @@ cleanup() {
 trap cleanup EXIT
 
 docker network create "$NET" >/dev/null || exit 2
-# A stub that answers every request, whatever the path, 200 "UPSTREAM" (busybox nc loop), so
-# a 404 below can only have come from Caddy's guard and not from the upstream.
-STUB_LOOP='while true; do printf "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nUPSTREAM\n" | nc -l -p "$0" >/dev/null 2>&1; done'
+# A stub that answers every request, whatever the path, 200 "UPSTREAM", so a 404 below can only
+# have come from Caddy's guard and not from the upstream. `nc -ll` keeps ONE listener open and forks
+# a handler per connection (busybox's plain `nc -l` closes its socket after each connection, leaving
+# a window with nothing listening in which a request is refused and Caddy answers 502, which made the
+# controls and the "unexpected" branch flaky). The handler reads the request headers before it answers.
+STUB_HANDLER='while IFS= read -r l; do [ "$l" = "$(printf "\r")" ] && break; done; printf "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nUPSTREAM\n"'
+STUB_LOOP='exec nc -ll -p "$0" -e sh -c "$1"'
 docker run -d --name "caddy-guard-api-$SUF" --network "$NET" --network-alias api \
-  "$STUB_IMAGE" sh -c "$STUB_LOOP" 8080 >/dev/null || exit 2
+  "$STUB_IMAGE" sh -c "$STUB_LOOP" 8080 "$STUB_HANDLER" >/dev/null || exit 2
 docker run -d --name "caddy-guard-fe-$SUF" --network "$NET" --network-alias frontend \
-  "$STUB_IMAGE" sh -c "$STUB_LOOP" 80 >/dev/null || exit 2
+  "$STUB_IMAGE" sh -c "$STUB_LOOP" 80 "$STUB_HANDLER" >/dev/null || exit 2
 
 # Paths sent byte-for-byte (curl --path-as-is). Every one must be refused with a 404.
 BLOCKED=(

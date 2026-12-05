@@ -553,9 +553,11 @@ pub func minMaintenanceTokenLength(): Int {
   return 32
 }
 
-/// Whether `path` is under the maintenance prefix. Deliberately broader than
-/// "/api/maintenance/" (also catches "/api/maintenance" and look-alikes), so
-/// any near-miss gets the stricter check rather than the ordinary one.
+/// Whether `path` starts with the exact, case-sensitive prefix "/api/maintenance"
+/// (so also the bare prefix and look-alikes such as "/api/maintenancex", which
+/// then take the maintenance authentication). A differently-cased or re-slashed
+/// path is not matched here and takes the ordinary path; the public listener's
+/// 404 for every spelling is Caddy's job (scripts/check-caddy-guard.sh).
 pub func isMaintenanceRoute(path: in String): Bool {
   return path.startsWith("/api/maintenance")
 }
