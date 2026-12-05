@@ -387,6 +387,14 @@ pub func failureEventsPerMinute(): Int {
   return 600
 }
 
+/// Failure rows ONE source may write per rolling minute (within the global
+/// `failureEventsPerMinute`), so a single flooding source cannot exhaust the whole
+/// budget and hide other sources' failed authentications. Events with no source
+/// are charged to the global budget only.
+pub func failureEventsPerSourcePerMinute(): Int {
+  return 60
+}
+
 /// Success rows written per rolling minute before further ones are logged to
 /// stdout only: a SEPARATE budget from failures, so neither flood can starve the
 /// other. Successful authentication is also de-duplicated (below), so this is a
@@ -544,4 +552,41 @@ pub func clampDetectionParams(p: in DetectionParams): DetectionParams {
     burstMinutes = clampInt(p.burstMinutes, 1, 1440),
     horizonHours = clampInt(p.horizonHours, 1, 720)
   )
+}
+
+// ─── Retention ───────────────────────────────────────────────────────────────
+/// Rows younger than this are never pruned: the database function enforces the
+/// same floor (migration 0017), so a smaller configured window cannot go below it.
+pub func minRetentionDays(): Int {
+  return 30
+}
+
+/// The retention window in days for the configured text, `0` meaning "do not
+/// delete anything". Pruning is OPT-IN for an append-only audit trail: unset or
+/// blank is `0` (keep everything), as is an explicit `0`. Only a whole number of
+/// at least `minRetentionDays()` turns pruning on; anything else (text, a sign,
+/// a decimal, a number below the floor or too large to be sensible) is INVALID
+/// and deletes nothing, so a typo can never shorten the window or purge the trail.
+pub func retentionDaysFrom(raw: in String): Int {
+  val t = raw.trim()
+  if t.length.toInt() == 0 {
+    return 0
+  }
+  if t.length.toInt() > 5 {
+    return 0
+  }
+  var n = 0
+  var i = 0
+  while i < t.length.toInt() {
+    val c = t.codeUnitAt(i)
+    if c < 48 or c > 57 {
+      return 0
+    }
+    n = n * 10 + (c - 48)
+    i = i + 1
+  }
+  if n < minRetentionDays() {
+    return 0
+  }
+  return n
 }

@@ -335,12 +335,16 @@ graph-ingest-token changes, and the kill switch's `freeze`/`unfreeze`, with a
 one-line `AUDIT security_event ...` stdout copy. The service role holds `INSERT`
 and `SELECT` only (the startup self-check enforces it), writes go through
 `CloudAgents.SecurityEvents` (best-effort, own unit, never changes a response;
-failure rows are capped at 600 a minute), and every string is sanitised
+failure rows are capped at 600 a minute, 60 a minute per source), and every string is sanitised
 (`CloudAgents.Audit.sanitize`). The source is the unverified `X-Forwarded-For`.
 Add an action by extending `CloudAgents.Audit.Action`, its name and `allActions`,
 and call a `record*` function after the real action; never record a value, a
 bearer or a body. Read it at `GET /api/security-events` (operator: all; org
-owner or admin: their org) and `/api/security-events/detections`.
+owner or admin: their org) and `/api/security-events/detections`. Retention: the
+operator-polled `POST /api/maintenance/prune-security-events` calls the owner-owned
+`SECURITY DEFINER` function `prune_security_events` (migration `0017`; never younger than
+30 days, 10000 rows a call) with `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` (opt-in: unset,
+blank, `0` or invalid = keep everything; set e.g. 400 to turn it on); the service role itself still cannot delete.
 
 **Feature spaces** (`docs/spaces.md`): a shared workspace for several sessions around one
 plan, contract and decision queue (`/api/spaces`, `CloudAgents.PgStore.Spaces`,

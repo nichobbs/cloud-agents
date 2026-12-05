@@ -124,6 +124,23 @@ Data can still leave through:
   inside the tunnel, and the proxy cannot see inside it.
 - **Timing and volume** over any allowed connection.
 
+The general rule behind every item: **any allowlisted host that accepts content from
+its caller is an exfiltration channel for whatever credential or file the container
+holds, and Squid cannot tell a legitimate request to it from a hostile one.** So an
+entry is a standing trust decision, not a convenience. Keep the list minimal (add a
+host only for a concrete need, name the exact host rather than a parent domain, and
+prefer a read-only mirror to a registry that takes publishes), and treat a credential
+granted to a restricted profile as readable by anyone who can steer the agent.
+
+`NO_PROXY` (`CloudAgents.NetworkPolicy.noProxyList`) carries the callback API's host
+and the proxy's host, taken from their URLs by `hostOfUrl`, plus `localhost`,
+`127.0.0.1` and the operator's `CLOUD_AGENTS_EGRESS_NO_PROXY`. A bracketed IPv6
+literal is added bare (`::1`), a form some HTTP clients do not parse; a client that
+ignores such an entry would send that request to the proxy, which refuses it
+(IP-literal destinations and private ranges are refused), so the failure is a refused
+callback, not a bypass. The harness CLIs' handling of an IPv6 `NO_PROXY` entry has not
+been verified; use a hostname for the callback API (the compose files do).
+
 Mitigations that do work: keep tokens out of restricted profiles (profiles grant
 credentials by name), prefer scoped, short-lived tokens, and review the proxy log. A
 deployment that needs more must break TLS (a proxy CA in the images), which this

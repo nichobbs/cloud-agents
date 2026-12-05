@@ -148,11 +148,18 @@ the trail, and every request of an already-seen (mechanism, actor, source).
   is printed per budget per minute. Under a race a budget can be overshot by the
   number of concurrent writers, never unboundedly. Tested with small budgets in
   `tests/security_events_store_tests.l`.
-- **The failure budget can be exhausted.** An unauthenticated caller can send
-  enough failures to fill it, after which failure rows are **not guaranteed**
-  for the rest of that minute. The stdout line is written for every event
-  regardless and is the complete copy; ship it. No `rate_capped` row is
-  written (that would be another insert an attacker could trigger).
+- **One source cannot exhaust the failure budget.** Inside the 600-row failure
+  budget each source (the unverified `X-Forwarded-For` entry) may write at most
+  **60 failure rows** a minute (`failureEventsPerSourcePerMinute`), checked in the
+  same `INSERT`, so a single flooding source stops at 60 and the other sources'
+  failed authentications are still recorded. An event with no source is charged
+  to the global budget only.
+- **The failure budget can still be exhausted by many sources.** A flood spread
+  over 10 or more distinct sources (or a deployment where the source header is
+  forgeable, section 6) can fill the global budget, after which failure rows are
+  **not guaranteed** for the rest of that minute. The stdout line is written for
+  every event regardless and is the complete copy; ship it. No `rate_capped` row
+  is written (that would be another insert an attacker could trigger).
 
 ## 6. Source address honesty
 
@@ -244,13 +251,40 @@ detections slow, not wrong (reviewed, accepted).
 
 ## 10. Retention
 
-There is none in this change: the service role cannot delete, by design.
-Archiving or pruning is an owner-role operation (connect with
-`CLOUD_AGENTS_MIGRATE_DATABASE_URL`, `COPY ... TO` or `INSERT INTO archive ...
-SELECT`, then `DELETE FROM security_events WHERE occurred_at < ...`). A scheduled
-retention job, run as the owner role and not part of the API process, is future
-work. Until then the table grows by the number of recorded events (a few rows per
-user per session window plus failures, capped at 600 a minute).
+The service role still cannot `UPDATE`, `DELETE` or `TRUNCATE` the table, and the
+startup self-check still refuses to serve if it can (section 2). Pruning goes
+through one narrow door instead (migration `0017_security_events_retention`):
+
+- **`public.prune_security_events(p_retention_days, p_limit)`**, `SECURITY DEFINER`,
+  owned by the owner role (the table has no row-level security, so the owner
+  needs no extra grant), fixed `search_path`, `EXECUTE` revoked from `PUBLIC` and
+  granted to the service role only. It deletes the **oldest** rows older than the
+  window and nothing else. Two limits are inside the function, so even a
+  compromised service role cannot push past them: a window below **30 days** is
+  treated as 30 (recent evidence can never be deleted), and one call removes at
+  most **10000** rows.
+- **`POST /api/maintenance/prune-security-events`** (operator or maintenance
+  token, like every `/api/maintenance/*` route; polled hourly by
+  `deploy/maintenance.sh`) reads the window from
+  `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` and calls the function up to 10
+  times a request (at most 100000 rows), answering `{"retention_days":N,"pruned":P}`
+  and printing `AUDIT security_events_pruned ...` when it deleted anything.
+- **The window**: pruning is **opt-in**. Unset or blank means off (nothing is
+  deleted, so a deploy never destroys audit data); `0` is off too. To turn it on
+  set a whole number of at least 30 (400 days is a sensible start). Text, a sign,
+  a decimal, a number below 30 or an absurdly large one is invalid and **deletes
+  nothing** (a note is logged), so a typo can never shorten the window.
+
+The startup self-check needs no change: it asserts the service role holds no
+table-level `UPDATE`/`DELETE`/`TRUNCATE`, which stays true; a function the role
+may execute is not a table privilege. (Do not "fix" the check to forbid the
+function: it is the supported prune path. A new function that deletes from this
+table must keep the same floor and batch limits.) To archive before deleting,
+copy rows out as the owner role first; the job does not archive. The pruning
+itself is not an event row (it would be an insert an attacker could provoke by
+nothing, but a deletion record in the table it prunes protects little); the
+stdout `AUDIT` line is the record, and the maintenance token's own
+authentication is an ordinary success event.
 
 ## 11. Not covered
 
@@ -258,6 +292,6 @@ user per session window plus failures, capped at 600 a minute).
 - A verified peer address (section 6).
 - Cross-instance de-duplication: the key table is per process, so with several
   API instances an identity can be recorded once per instance per window.
-- Alerting, retention, tamper-evidence beyond privileges (no hash chain: the
+- Alerting, archiving, tamper-evidence beyond privileges (no hash chain: the
   owner role can still change history).
 - The kill switch itself (`freeze`/`unfreeze`).
