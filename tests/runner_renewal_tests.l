@@ -139,6 +139,8 @@ func resetPort(expiry: in String): Unit {
   portLog.write("expiry", expiry)
   portLog.write("failmint", "")
   portLog.write("slowmint", "")
+  portLog.write("mint404", "")
+  portLog.write("posts", "")
 }
 
 impl GitHubPort for FakePort {
@@ -147,6 +149,10 @@ impl GitHubPort for FakePort {
   }
 
   func post(path: in String, jwt: in String, body: in String): Result[String, String] {
+    portLog.append("posts", "x")
+    if portLog.read("mint404").length.toInt() > 0 {
+      return Err(error = "POST https://api.github.com/x failed: (404) unexpected status")
+    }
     if portLog.read("failmint").length.toInt() > 0 {
       return Err(error = "fake GitHub is down")
     }
@@ -530,7 +536,7 @@ test "an organisation's own App renews a run when the platform has none" {
   }
   val w = world("app_token", true)
   val none: Option[AppConfig] = None
-  val tenant: Option[TenantApp] = Some(value = TenantApp(cfg = AppConfig(appId = "777", keyPem = testKey), requireTokens = false))
+  val tenant: Option[TenantApp] = Some(value = TenantApp(cfg = AppConfig(appId = "777", keyPem = testKey), requireTokens = false, strictIsolation = false))
   val res = renewRunTokenWith(FakePort(), tenant, none, w.sessionId, w.sc, nearExpiry)
   match res {
     case Renewed(token, _) -> assertEqual(token, "ghs_RENEWED_1", "minted through the organisation's App")
@@ -751,4 +757,24 @@ test "a lease held by a crashed renewal blocks only until it expires" {
   leaseRow(w, "now() - interval '1 minute'")
   assertEqual(refusedCode(renew(w, nearExpiry)), "renewed", "an expired lease is taken over")
   assertEqualInt(renewalRows(w), 1, "one renewal")
+}
+
+test "strict isolation: a renewal never tries the platform App, a non-strict tenant's does" {
+  if not live() {
+    return
+  }
+  val w = world("app_token", true)
+  portLog.write("mint404", "1")
+  val strictApp: Option[TenantApp] = Some(value = TenantApp(cfg = AppConfig(appId = "777", keyPem = testKey), requireTokens = false, strictIsolation = true))
+  val strictRes = renewRunTokenWith(FakePort(), strictApp, app(), w.sessionId, w.sc, nearExpiry)
+  assertEqual(refusedCode(strictRes), "mint_failed", "the tenant App no longer covers it")
+  assertEqualInt(portLog.read("posts").length.toInt(), 1, "only the tenant App was asked")
+  portLog.write("posts", "")
+  val openApp: Option[TenantApp] = Some(value = TenantApp(cfg = AppConfig(appId = "777", keyPem = testKey), requireTokens = false, strictIsolation = false))
+  val w2 = world("app_token", true)
+  portLog.write("mint404", "1")
+  portLog.write("posts", "")
+  val openRes = renewRunTokenWith(FakePort(), openApp, app(), w2.sessionId, w2.sc, nearExpiry)
+  assertEqual(refusedCode(openRes), "mint_failed", "the platform App no longer covers it either")
+  assertEqualInt(portLog.read("posts").length.toInt(), 2, "the tenant App, then the platform App")
 }

@@ -293,9 +293,12 @@ consumed in the same transaction as the grant row, no connection is held across 
 request waits up to 5 s, then gets `429 renewal_in_progress`.
 
 **Per-tenant GitHub Apps** (`docs/tenant-github-apps.md`): an organisation owner or admin can store the
-organisation's own App (`/api/orgs/{id}/github-app`, `tenant_github_apps`, migration `0016`; the key is
-encrypted and is a `Reencrypt.targets` entry). `RunnerBroker.resolveRepoCredential` tries the tenant App, then
-the platform App (only on `no_installation`/`not_covered`), then the vault token; any other failure of an App
+organisation's own App (`/api/orgs/{id}/github-app`, or a user's `/api/me/github-app` for their personal
+tenant; `tenant_github_apps`, migrations `0016`/`0020`; the key is encrypted and is a `Reencrypt.targets`
+entry; saving checks it against GitHub's `GET /app`, a rejection or id mismatch stores nothing, an outage
+stores it unverified). `RunnerBroker.resolveRepoCredential` tries the tenant App, then
+the platform App (only on `no_installation`/`not_covered`, and never when the tenant sets `strictIsolation`),
+then the vault token; the key is decrypted only for a run that needs a repository credential; any other failure of an App
 refuses the run, an unreadable stored App refuses the run, and the tenant's `requireTokens` forbids the vault
 fallback for that tenant (`docker_manager.l` ORs it into the deployment switch before credential selection).
 

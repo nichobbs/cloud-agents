@@ -46,6 +46,7 @@ pub record SetGithubAppRequest {
   pub appId: String
   pub privateKey: String
   pub requireTokens: Bool
+  pub strictIsolation: Bool
 }
 
 @generate(Json)
@@ -386,15 +387,14 @@ func githubAppScopeAudited(orgId: in String, action: in CloudAgents.Audit.Action
 func githubAppStatusJson(s: in Option[CloudAgents.PgStore.TenantGithubApps.TenantGithubAppStatus]): String {
   return match s {
     case Some(v) -> "{\"configured\":true,\"appId\":" + str(v.appId) + ",\"requireTokens\":" +
-      (if v.requireTokens { "true" } else { "false" }) + ",\"updatedAt\":" + str(v.updatedAt) + "}"
+      (if v.requireTokens { "true" } else { "false" }) + ",\"strictIsolation\":" +
+      (if v.strictIsolation { "true" } else { "false" }) + ",\"updatedAt\":" + str(v.updatedAt) + "}"
     case None -> "{\"configured\":false}"
   }
 }
 
-/// `GET /api/orgs/{id}/github-app`: whether the organisation has its own App. Owner/admin
-/// only. The key is never returned.
-pub func getGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
-  val sc = githubAppScope(orgId)?
+/// The App status, or a database failure.
+func getGithubAppFor(sc: in CloudAgents.Pg.TenantScope): Result[String, Web.ApiError] {
   return match CloudAgents.Repository.tenantGithubAppStatus(sc) {
     case Ok(s) -> Ok(value = githubAppStatusJson(s))
     case Err(e) -> {
@@ -404,11 +404,19 @@ pub func getGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
   }
 }
 
-/// `POST /api/orgs/{id}/github-app`: set or replace the App. The id must be a valid App id
-/// and the key a PEM RSA key that signs and verifies a test JWT; the key is encrypted at
-/// rest and the response never echoes it. Owner/admin only.
-pub func setGithubAppHandler(orgId: in String, req: in SetGithubAppRequest): Result[String, Web.ApiError] {
-  val sc = githubAppScopeAudited(orgId, CloudAgents.Audit.ActGithubAppSet)?
+/// `GET /api/orgs/{id}/github-app`: whether the organisation has its own App. Owner/admin
+/// only. The key is never returned.
+pub func getGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
+  val sc = githubAppScope(orgId)?
+  return getGithubAppFor(sc)
+}
+
+/// Validate, check against GitHub, store and audit an App in `sc`'s tenant; `target` is the
+/// audit target. A definite GitHub rejection or an id/key mismatch is a 400 and stores nothing;
+/// an unreachable GitHub stores the App and the answer says `verified:false` with a note.
+func storeGithubApp(
+  sc: in CloudAgents.Pg.TenantScope, target: in String, req: in SetGithubAppRequest, port: in CloudAgents.GitHubApp.GitHubPort
+): Result[String, Web.ApiError] {
   val appId = req.appId.trim()
   val pem = req.privateKey.replace("\\n", "\n").trim()
   if not CloudAgents.RunnerCredentials.isValidAppId(appId) {
@@ -420,28 +428,55 @@ pub func setGithubAppHandler(orgId: in String, req: in SetGithubAppRequest): Res
   if pem.length > maxGithubAppKeyLen {
     return Err(Web.badRequest("privateKey is too long (max 8192 characters)"))
   }
-  match CloudAgents.GitHubApp.selfCheck(CloudAgents.GitHubApp.AppConfig(appId = appId, keyPem = pem)) {
+  val cfg = CloudAgents.GitHubApp.AppConfig(appId = appId, keyPem = pem)
+  match CloudAgents.GitHubApp.selfCheck(cfg) {
     case Ok(_) -> ()
     case Err(_) -> return Err(Web.badRequest("privateKey is not a usable PEM RSA private key"))
   }
-  match CloudAgents.Repository.putTenantGithubApp(appId, pem, req.requireTokens, sc) {
+  var verified = false
+  var note = ""
+  match CloudAgents.GitHubApp.checkAppLive(port, cfg, CloudAgents.Repository.nowMillisLong() / 1000.toLong()) {
+    case AppVerified -> {
+      verified = true
+    }
+    case AppRejected(message) -> return Err(Web.badRequest(message))
+    case AppMismatch -> return Err(Web.badRequest("the private key belongs to a different GitHub App than this id"))
+    case AppUnverified(message) -> {
+      note = message
+    }
+  }
+  match CloudAgents.Repository.putTenantGithubApp(appId, pem, req.requireTokens, req.strictIsolation, sc) {
     case Ok(_) -> ()
     case Err(e) -> {
       println("ERROR: github app store: " + CloudAgents.Repository.credentialErrorMessage(e))
       return Err(Web.internalError("failed to store the GitHub App"))
     }
   }
-  CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActGithubAppSet, "org:" + orgId)
-  return getGithubAppHandler(orgId)
+  CloudAgents.SecurityEvents.recordOrgOk(sc.tenantId, CloudAgents.Audit.ActGithubAppSet, target)
+  val status = getGithubAppFor(sc)?
+  // `status` ends with "}": add the check outcome as two more fields.
+  val body = status.substring(0, status.length.toInt() - 1)
+  return Ok(value = body + ",\"verified\":" + (if verified { "true" } else { "false" }) + ",\"verifyNote\":" + str(note) + "}")
 }
 
-/// `DELETE /api/orgs/{id}/github-app`: remove it (runs then use the platform App or the
-/// vault token). Owner/admin only.
-pub func clearGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
-  val sc = githubAppScopeAudited(orgId, CloudAgents.Audit.ActGithubAppClear)?
+/// `POST /api/orgs/{id}/github-app`: set or replace the App, checked against GitHub. The id
+/// must be a valid App id and the key a PEM RSA key that signs and verifies a test JWT; the
+/// key is encrypted at rest and the response never echoes it. Owner/admin only.
+pub func setGithubAppHandlerWith(
+  orgId: in String, req: in SetGithubAppRequest, port: in CloudAgents.GitHubApp.GitHubPort
+): Result[String, Web.ApiError] {
+  val sc = githubAppScopeAudited(orgId, CloudAgents.Audit.ActGithubAppSet)?
+  return storeGithubApp(sc, "org:" + orgId, req, port)
+}
+
+pub func setGithubAppHandler(orgId: in String, req: in SetGithubAppRequest): Result[String, Web.ApiError] {
+  return setGithubAppHandlerWith(orgId, req, CloudAgents.GitHubApp.RealGitHubPort())
+}
+
+func clearGithubAppFor(sc: in CloudAgents.Pg.TenantScope, target: in String): Result[String, Web.ApiError] {
   return match CloudAgents.Repository.deleteTenantGithubApp(sc) {
     case Ok(_) -> {
-      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActGithubAppClear, "org:" + orgId)
+      CloudAgents.SecurityEvents.recordOrgOk(sc.tenantId, CloudAgents.Audit.ActGithubAppClear, target)
       Ok(value = okJson())
     }
     case Err(e) -> {
@@ -449,4 +484,39 @@ pub func clearGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
       Err(Web.internalError("database unavailable"))
     }
   }
+}
+
+/// `DELETE /api/orgs/{id}/github-app`: remove it (runs then use the platform App or the
+/// vault token). Owner/admin only.
+pub func clearGithubAppHandler(orgId: in String): Result[String, Web.ApiError] {
+  val sc = githubAppScopeAudited(orgId, CloudAgents.Audit.ActGithubAppClear)?
+  return clearGithubAppFor(sc, "org:" + orgId)
+}
+
+// ─── The user's own GitHub App, for their personal tenant ────────────────────
+// The same table and broker, keyed on `personal:<user id>`: only the caller can reach their
+// own personal tenant, so there is no membership check.
+func personalAppScope(): CloudAgents.Pg.TenantScope {
+  return CloudAgents.Pg.personalScope(CloudAgents.Auth.currentUserId())
+}
+
+/// `GET /api/me/github-app`.
+pub func getMyGithubAppHandler(): Result[String, Web.ApiError] {
+  return getGithubAppFor(personalAppScope())
+}
+
+/// `POST /api/me/github-app`, with the same checks as the organisation's.
+pub func setMyGithubAppHandlerWith(
+  req: in SetGithubAppRequest, port: in CloudAgents.GitHubApp.GitHubPort
+): Result[String, Web.ApiError] {
+  return storeGithubApp(personalAppScope(), "personal", req, port)
+}
+
+pub func setMyGithubAppHandler(req: in SetGithubAppRequest): Result[String, Web.ApiError] {
+  return setMyGithubAppHandlerWith(req, CloudAgents.GitHubApp.RealGitHubPort())
+}
+
+/// `DELETE /api/me/github-app`.
+pub func clearMyGithubAppHandler(): Result[String, Web.ApiError] {
+  return clearGithubAppFor(personalAppScope(), "personal")
 }

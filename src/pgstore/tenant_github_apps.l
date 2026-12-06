@@ -22,12 +22,14 @@ pub record TenantGithubApp {
   pub appId: String
   pub keyPem: String
   pub requireTokens: Bool
+  pub strictIsolation: Bool
 }
 
 /// What a status read shows: no key.
 pub record TenantGithubAppStatus {
   pub appId: String
   pub requireTokens: Bool
+  pub strictIsolation: Bool
   pub updatedAt: String
 }
 
@@ -55,20 +57,22 @@ func exec(sc: in CloudAgents.Pg.TenantScope, sqlText: in String, params: in slic
 
 /// Store (or replace) the tenant's App; the key is encrypted at rest.
 pub func putTenantGithubApp(
-  appId: in String, keyPem: in String, requireTokens: in Bool, sc: in CloudAgents.Pg.TenantScope
+  appId: in String, keyPem: in String, requireTokens: in Bool, strictIsolation: in Bool, sc: in CloudAgents.Pg.TenantScope
 ): Result[Unit, CloudAgents.Repository.CredentialError] {
   val encrypted = match CloudAgents.Crypto.encrypt(keyPem) {
     case Ok(blob) -> blob
     case Err(e) -> return Err(error = cryptoErr(e))
   }
   val flag = if requireTokens { "true" } else { "false" }
+  val isolation = if strictIsolation { "true" } else { "false" }
   match exec(
     sc,
-    "INSERT INTO tenant_github_apps (app_id, key_encrypted, require_tokens, updated_by, updated_at) " +
-      "VALUES (@p0, @p1, @p2::boolean, @p3, now()) ON CONFLICT (tenant_id) DO UPDATE SET " +
+    "INSERT INTO tenant_github_apps (app_id, key_encrypted, require_tokens, strict_isolation, updated_by, updated_at) " +
+      "VALUES (@p0, @p1, @p2::boolean, @p4::boolean, @p3, now()) ON CONFLICT (tenant_id) DO UPDATE SET " +
       "app_id = EXCLUDED.app_id, key_encrypted = EXCLUDED.key_encrypted, require_tokens = EXCLUDED.require_tokens, " +
+      "strict_isolation = EXCLUDED.strict_isolation, " +
       "updated_by = EXCLUDED.updated_by, updated_at = now()",
-    [appId, encrypted, flag, sc.userId]
+    [appId, encrypted, flag, sc.userId, isolation]
   ) {
     case Ok(_) -> return Ok(value = ())
     case Err(e) -> return Err(error = dbErr(e))
@@ -89,14 +93,15 @@ pub func tenantGithubAppStatus(
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(
-    u, "SELECT app_id, require_tokens::text AS require_tokens, " + CloudAgents.Pg.msOut("updated_at") + " AS updated_at FROM tenant_github_apps", []
+    u, "SELECT app_id, require_tokens::text AS require_tokens, strict_isolation::text AS strict_isolation, " + CloudAgents.Pg.msOut("updated_at") + " AS updated_at FROM tenant_github_apps", []
   )?
   CloudAgents.PgStore.commit(u)?
   if rows.length == 0 {
     return Ok(value = None)
   }
   return Ok(value = Some(value = TenantGithubAppStatus(
-    appId = c(rows[0], "app_id"), requireTokens = c(rows[0], "require_tokens") == "true", updatedAt = c(rows[0], "updated_at")
+    appId = c(rows[0], "app_id"), requireTokens = c(rows[0], "require_tokens") == "true",
+    strictIsolation = c(rows[0], "strict_isolation") == "true", updatedAt = c(rows[0], "updated_at")
   )))
 }
 
@@ -113,7 +118,7 @@ pub func tenantGithubApp(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val rows = match CloudAgents.PgStore.q(u, "SELECT app_id, key_encrypted, require_tokens::text AS require_tokens FROM tenant_github_apps", []) {
+  val rows = match CloudAgents.PgStore.q(u, "SELECT app_id, key_encrypted, require_tokens::text AS require_tokens, strict_isolation::text AS strict_isolation FROM tenant_github_apps", []) {
     case Ok(r) -> r
     case Err(e) -> return Err(error = dbErr(e))
   }
@@ -126,7 +131,8 @@ pub func tenantGithubApp(
   }
   return match CloudAgents.Crypto.decrypt(c(rows[0], "key_encrypted")) {
     case Ok(pem) -> Ok(value = Some(value = TenantGithubApp(
-      appId = c(rows[0], "app_id"), keyPem = pem, requireTokens = c(rows[0], "require_tokens") == "true"
+      appId = c(rows[0], "app_id"), keyPem = pem, requireTokens = c(rows[0], "require_tokens") == "true",
+      strictIsolation = c(rows[0], "strict_isolation") == "true"
     )))
     case Err(e) -> Err(error = cryptoErr(e))
   }

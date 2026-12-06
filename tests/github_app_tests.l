@@ -391,3 +391,47 @@ test "a JWT signed from an OpenSSL key, in either PEM form, is byte-identical to
     }
   }
 }
+
+// ─── checkAppLive ────────────────────────────────────────────────────────────
+record LiveApp {
+  mode: String
+}
+
+impl GitHubPort for LiveApp {
+  func get(path: in String, jwt: in String): Result[String, String] {
+    if path != "/app" {
+      return Err(error = "unexpected path " + path)
+    }
+    if self.mode == "ok" {
+      return Ok(value = "{\"id\":4242,\"client_id\":\"Iv1.client\"}")
+    }
+    if self.mode == "401" {
+      return Err(error = "GET https://api.github.com/app failed: (401) unexpected status")
+    }
+    return Err(error = "GET https://api.github.com/app failed: The remote name could not be resolved")
+  }
+  func post(path: in String, jwt: in String, body: in String): Result[String, String] {
+    return Err(error = "not used")
+  }
+  func delete(path: in String, bearer: in String): Result[String, String] {
+    return Ok(value = "")
+  }
+}
+
+func liveLabel(mode: in String, appId: in String): String {
+  val cfg = AppConfig(appId = appId, keyPem = generateKeyPem())
+  return match checkAppLive(LiveApp(mode = mode), cfg, 1700000000.toLong()) {
+    case AppVerified -> "verified"
+    case AppRejected(_) -> "rejected"
+    case AppMismatch -> "mismatch"
+    case AppUnverified(_) -> "unverified"
+  }
+}
+
+test "checkAppLive: the numeric id or the client id verifies; anything else is told apart" {
+  assertEqual(liveLabel("ok", "4242"), "verified", "numeric id")
+  assertEqual(liveLabel("ok", "Iv1.client"), "verified", "client id")
+  assertEqual(liveLabel("ok", "9999"), "mismatch", "another App's id")
+  assertEqual(liveLabel("401", "4242"), "rejected", "GitHub refused the JWT")
+  assertEqual(liveLabel("down", "4242"), "unverified", "GitHub unreachable")
+}

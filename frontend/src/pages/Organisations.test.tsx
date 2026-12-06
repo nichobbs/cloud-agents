@@ -23,9 +23,11 @@ const api = vi.hoisted(() => ({
   freeze: vi.fn(),
   unfreeze: vi.fn(),
 }));
+const ghApp = vi.hoisted(() => ({ get: vi.fn(), set: vi.fn(), clear: vi.fn() }));
 vi.mock('../lib/orgs', async importOriginal => ({
   ...(await importOriginal<typeof import('../lib/orgs')>()),
   orgsApi: api,
+  githubAppApi: ghApp,
 }));
 
 import { Organisations } from './Organisations';
@@ -44,6 +46,7 @@ beforeEach(() => {
     { userId: 'gh-2', githubLogin: 'hubot', role: 'member', source: 'native', suspended: false },
   ]);
   api.invitations.mockResolvedValue([]);
+  ghApp.get.mockResolvedValue({ configured: false });
   api.freezeStatus.mockResolvedValue({ frozen: false, effectiveScope: '', canManage: true, tenantId: 'org-1', globalActive: false, freezes: [] });
 });
 
@@ -192,5 +195,23 @@ describe('Organisations page', () => {
       expect(screen.queryByRole('button', { name: 'Freeze organisation' })).not.toBeInTheDocument();
       expect(screen.queryByRole('button', { name: 'Unfreeze organisation' })).not.toBeInTheDocument();
     });
+  });
+});
+
+describe('GitHub App panel placement', () => {
+  it('shows the personal tenant panel on the personal organisation and the org panel to owners', async () => {
+    render(<Organisations />);
+    expect(await screen.findByLabelText('GitHub App settings')).toBeInTheDocument();
+    expect(ghApp.get).toHaveBeenCalledWith({ kind: 'personal' });
+    fireEvent.click(screen.getByRole('button', { name: /Team/ }));
+    await waitFor(() => expect(ghApp.get).toHaveBeenCalledWith({ kind: 'org', orgId: 'org-1' }));
+  });
+
+  it('does not show the panel to a plain member', async () => {
+    orgs = [personal, { ...team, role: 'member' }];
+    render(<Organisations />);
+    fireEvent.click(screen.getByRole('button', { name: /Team/ }));
+    await waitFor(() => expect(api.members).toHaveBeenCalled());
+    expect(ghApp.get).not.toHaveBeenCalledWith({ kind: 'org', orgId: 'org-1' });
   });
 });

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useOrgs } from '../context/OrgContext';
 import { getLogin } from '../lib/auth';
 import { SUSPENDED_REASON, inviteLink, orgsApi } from '../lib/orgs';
+import { GithubAppPanel } from './GithubAppPanel';
 import type { FreezeStatus, Org, OrgInvitation, OrgMember, OrgRole } from '../lib/orgs';
 
 
@@ -285,7 +286,10 @@ function OrgDetail({
       </div>
 
       {isPersonal ? (
-        <div style={mutedStyle}>Your personal organisation has no members to manage.</div>
+        <>
+          <div style={mutedStyle}>Your personal organisation has no members to manage.</div>
+          <GithubAppPanel scope={{ kind: 'personal' }} onError={onError} />
+        </>
       ) : (
         <>
           {freeze?.frozen && (
@@ -380,6 +384,8 @@ function OrgDetail({
               the member&apos;s next sign-in.
             </div>
           )}
+
+          {canInvite && <GithubAppPanel scope={{ kind: 'org', orgId: org.id }} onError={onError} />}
 
           {canInvite && (
             <>
