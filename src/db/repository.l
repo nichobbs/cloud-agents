@@ -2631,9 +2631,9 @@ pub func tenantGraphIngestToken(sc: in CloudAgents.Pg.TenantScope): Result[Optio
 // ─── Per-tenant GitHub App (docs/tenant-github-apps.md) ──────────────────────
 /// Store (or replace) the tenant's GitHub App; the key is encrypted at rest.
 pub func putTenantGithubApp(
-  appId: in String, keyPem: in String, requireTokens: in Bool, sc: in CloudAgents.Pg.TenantScope
+  appId: in String, keyPem: in String, requireTokens: in Bool, strictIsolation: in Bool, sc: in CloudAgents.Pg.TenantScope
 ): Result[Unit, CredentialError] {
-  return CloudAgents.PgStore.TenantGithubApps.putTenantGithubApp(appId, keyPem, requireTokens, sc)
+  return CloudAgents.PgStore.TenantGithubApps.putTenantGithubApp(appId, keyPem, requireTokens, strictIsolation, sc)
 }
 
 /// Remove the tenant's GitHub App; rows affected (0 = none stored).

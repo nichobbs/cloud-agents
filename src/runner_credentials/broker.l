@@ -62,6 +62,9 @@ pub union RepoCredential {
 pub record TenantApp {
   pub cfg: CloudAgents.GitHubApp.AppConfig
   pub requireTokens: Bool
+  /// Never fall through to the platform App: this tenant's runs use its own App or the
+  /// vault token (unless `requireTokens`), nothing else.
+  pub strictIsolation: Bool
 }
 
 /// Decide the repository credential. `needsRepo`: whether the run gets one at all
@@ -86,25 +89,29 @@ pub func resolveRepoCredential(
   }
   var cands: slice[CloudAgents.GitHubApp.AppConfig] = []
   var require = requireApp
+  var strict = false
   match tenantApp {
     case Some(t) -> {
       cands = cands.append(t.cfg)
       if t.requireTokens {
         require = true
       }
+      strict = t.strictIsolation
     }
     case None -> ()
   }
-  match app {
-    case Some(c) -> {
-      cands = cands.append(c)
+  if not strict {
+    match app {
+      case Some(c) -> {
+        cands = cands.append(c)
+      }
+      case None -> ()
     }
-    case None -> ()
   }
   if cands.length == 0 {
     if require {
       return RepoRefused(
-        message = "CLOUD_AGENTS_REQUIRE_APP_TOKENS=1 but the GitHub App is not configured (CLOUD_AGENTS_GITHUB_APP_ID and a private key): the user's own GitHub token is never given to a runner, so this run was not started"
+        message = "GitHub App tokens are required for this run (by the deployment's CLOUD_AGENTS_REQUIRE_APP_TOKENS setting or by the organisation's GitHub App setting) but no GitHub App is available to it: the user's own GitHub token is never given to a runner, so this run was not started"
       )
     }
     return VaultFallback(kind = "not_configured", reason = "the GitHub App is not configured")
@@ -554,17 +561,21 @@ func renewHeld(
   // The same candidates, in the same order, as the start of the run: the organisation's own App,
   // then the platform App. Only a coverage failure moves on; any other failure stops there.
   var cands: slice[CloudAgents.GitHubApp.AppConfig] = []
+  var strict = false
   match tenantApp {
     case Some(t) -> {
       cands = cands.append(t.cfg)
+      strict = t.strictIsolation
     }
     case None -> ()
   }
-  match app {
-    case Some(c) -> {
-      cands = cands.append(c)
+  if not strict {
+    match app {
+      case Some(c) -> {
+        cands = cands.append(c)
+      }
+      case None -> ()
     }
-    case None -> ()
   }
   if cands.length == 0 {
     return refusedRenewal(409, "app_not_configured", "no GitHub App is configured for this run, so its token cannot be renewed")
@@ -720,7 +731,8 @@ pub func renewRunToken(sessionId: in String, sc: in CloudAgents.Pg.TenantScope):
   }
   val tenantApp = match tenantRow {
     case Some(t) -> Some(value = TenantApp(
-      cfg = CloudAgents.GitHubApp.AppConfig(appId = t.appId, keyPem = t.keyPem), requireTokens = t.requireTokens
+      cfg = CloudAgents.GitHubApp.AppConfig(appId = t.appId, keyPem = t.keyPem), requireTokens = t.requireTokens,
+      strictIsolation = t.strictIsolation
     ))
     case None -> None
   }

@@ -107,7 +107,7 @@ test "without an App the vault token is used as today, unless App tokens are req
   assertEqual(label(loose), "vault", "falls back")
   val strict = resolveRepoCredential(FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204), noTenant, none, true, true, "https://github.com/acme/web", "", 1700000000.toLong())
   assertEqual(label(strict), "refused", "refused")
-  assertTrue(textOf(strict).contains("CLOUD_AGENTS_REQUIRE_APP_TOKENS=1"), "says why: " + textOf(strict))
+  assertTrue(textOf(strict).contains("CLOUD_AGENTS_REQUIRE_APP_TOKENS"), "says why: " + textOf(strict))
 }
 
 test "no installation and uncovered repositories fall back, and are refused when App tokens are required" {
@@ -324,7 +324,7 @@ impl GitHubPort for KeyedGitHub {
 }
 
 func tenant(requireTokens: in Bool): Option[TenantApp] {
-  return Some(value = TenantApp(cfg = AppConfig(appId = "654321", keyPem = tenantKey), requireTokens = requireTokens))
+  return Some(value = TenantApp(cfg = AppConfig(appId = "654321", keyPem = tenantKey), requireTokens = requireTokens, strictIsolation = false))
 }
 
 func keyed(good: in String, denied: in String, t: in Option[TenantApp], platform: in Option[AppConfig], requireApp: in Bool): RepoCredential {
@@ -362,4 +362,24 @@ test "no tenant App and no platform App behaves as before" {
   val noPlatform: Option[AppConfig] = None
   assertEqual(kindOf(keyed("", "", noTenant, noPlatform, false)), "not_configured", "vault")
   assertEqual(label(keyed("", "", noTenant, noPlatform, true)), "refused", "refused when required")
+}
+
+func strictTenant(requireTokens: in Bool): Option[TenantApp] {
+  return Some(value = TenantApp(cfg = AppConfig(appId = "654321", keyPem = tenantKey), requireTokens = requireTokens, strictIsolation = true))
+}
+
+test "strict isolation never tries the platform App" {
+  // The platform App would cover the repository; a strict tenant still does not get it.
+  assertEqual(label(keyed(testKey, "", strictTenant(false), app(), false)), "vault", "falls to the vault, not the platform App")
+  assertEqual(label(keyed(testKey, "", strictTenant(true), app(), false)), "refused", "with requireTokens: refused")
+  assertEqual(label(keyed(tenantKey, "", strictTenant(true), app(), false)), "app_token", "its own App still mints")
+}
+
+test "the refusal for a missing App names no single source" {
+  val noPlatform: Option[AppConfig] = None
+  val r = keyed("", "", noTenant, noPlatform, true)
+  assertEqual(label(r), "refused", "required and nothing configured")
+  assertTrue(textOf(r).contains("organisation's GitHub App setting"), "names both sources: " + textOf(r))
+  val t = keyed("", "", tenant(true), noPlatform, false)
+  assertEqual(label(t), "refused", "required by the tenant")
 }

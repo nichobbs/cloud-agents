@@ -116,7 +116,7 @@ func body(r: in Result[String, Web.ApiError]): String {
 val pemKey: String = generateKeyPem()
 
 func request(appId: in String, key: in String, requireTokens: in Bool): CloudAgents.Orgs.SetGithubAppRequest {
-  return CloudAgents.Orgs.SetGithubAppRequest(appId = appId, privateKey = key, requireTokens = requireTokens)
+  return CloudAgents.Orgs.SetGithubAppRequest(appId = appId, privateKey = key, requireTokens = requireTokens, strictIsolation = false)
 }
 
 test "the stored App round-trips with its key decrypted, and tenants are isolated" {
@@ -126,7 +126,7 @@ test "the stored App round-trips with its key decrypted, and tenants are isolate
   migrate()
   val owner = newUser()
   val sc = scopeOf(CloudAgents.Scope.personalTenantId(owner), owner)
-  match CloudAgents.Repository.putTenantGithubApp("123456", pemKey, true, sc) {
+  match CloudAgents.Repository.putTenantGithubApp("123456", pemKey, true, false, sc) {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Repository.credentialErrorMessage(e))
   }
@@ -143,7 +143,7 @@ test "the stored App round-trips with its key decrypted, and tenants are isolate
     case Ok(None) -> ()
     case _ -> assertTrue(false, "another tenant sees nothing")
   }
-  match CloudAgents.Repository.putTenantGithubApp("654321", pemKey, false, sc) {
+  match CloudAgents.Repository.putTenantGithubApp("654321", pemKey, false, false, sc) {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Repository.credentialErrorMessage(e))
   }
@@ -171,7 +171,7 @@ test "the key is stored as ciphertext" {
   migrate()
   val owner = newUser()
   val sc = scopeOf(CloudAgents.Scope.personalTenantId(owner), owner)
-  match CloudAgents.Repository.putTenantGithubApp("123456", pemKey, false, sc) {
+  match CloudAgents.Repository.putTenantGithubApp("123456", pemKey, false, false, sc) {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Repository.credentialErrorMessage(e))
   }

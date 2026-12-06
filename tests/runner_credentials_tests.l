@@ -536,3 +536,14 @@ test "the renewal response has the token, the RFC 3339 expiry and the epoch, and
     "the whole body"
   )
 }
+
+test "a tenant's requireTokens withholds the vault GITHUB_TOKEN while other credentials stay" {
+  val names: slice[String] = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]
+  val values: slice[String] = ["a", "g"]
+  // The caller ORs the deployment switch with the tenant flag; no App token is in use here.
+  val withFlag = selectCredentials(false, "legacy", "claude", names, values, false, true, [])
+  assertEqualInt(withFlag.names.length.toInt(), 1, "only the model key remains")
+  assertEqual(withFlag.names[0], "ANTHROPIC_API_KEY", "the vault GITHUB_TOKEN is withheld")
+  val without = selectCredentials(false, "legacy", "claude", names, values, false, false, [])
+  assertEqualInt(without.names.length.toInt(), 2, "without the flag both pass")
+}

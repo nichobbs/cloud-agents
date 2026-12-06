@@ -35,10 +35,27 @@ for the same reason. It never degrades to the vault token.
 The effective requirement is the deployment switch OR the tenant's flag. With the flag on,
 step 2 still applies (the platform App is an App token) but step 3 does not.
 
+## Strict isolation
+
+`strict_isolation` (migration `0020`, set with the App; the request must state it) removes
+step 2: the platform App is never tried for this tenant. Its runs use the tenant App, then
+the vault token (unless `require_tokens` forbids it). Use it for an organisation that must
+never have its repositories reached by the platform's App. The run-token renewal path
+applies the same candidate list as the start of the run.
+
+A refusal because tokens are required does not name a single source: the requirement can come
+from the deployment (`CLOUD_AGENTS_REQUIRE_APP_TOKENS`) or from the organisation's setting.
+
+## Reading the stored App
+
+The start of a run reads the tenant's `require_tokens` from the status row (no decryption).
+The key is decrypted only for a run that needs a repository credential, so a run with no
+repository grant never touches it.
+
 ## Storage
 
 Migration `0016_tenant_github_apps`: `tenant_github_apps(tenant_id PK, app_id,
-key_encrypted, require_tokens, updated_by, updated_at)`, forced row-level security on the
+key_encrypted, require_tokens, strict_isolation, updated_by, updated_at)`, forced row-level security on the
 tenant like every tenant table. One App per tenant. The key is encrypted with the vault
 cipher (`CloudAgents.Crypto`), is listed in `CloudAgents.PgStore.Reencrypt.targets`, is
 never returned by any endpoint and is never logged, audited or put in a container.
@@ -48,8 +65,8 @@ never returned by any endpoint and is never logged, audited or put in a containe
 Owner or admin of the organisation only (a plain member gets 403, a non-member 404):
 
 - `GET /api/orgs/{id}/github-app`: `{"configured":false}` or
-  `{"configured":true,"appId":"...","requireTokens":false,"updatedAt":"..."}`.
-- `POST /api/orgs/{id}/github-app`: body `{"appId":"...","privateKey":"-----BEGIN ...","requireTokens":false}`.
+  `{"configured":true,"appId":"...","requireTokens":false,"strictIsolation":false,"updatedAt":"..."}`.
+- `POST /api/orgs/{id}/github-app`: body `{"appId":"...","privateKey":"-----BEGIN ...","requireTokens":false,"strictIsolation":false}`.
   The id must be a valid App id and the key a PEM RSA key that signs and verifies a test
   JWT (`CloudAgents.GitHubApp.selfCheck`, the same check the startup banner uses); at most
   8 KiB. Replaces any existing App. The response is the status above.

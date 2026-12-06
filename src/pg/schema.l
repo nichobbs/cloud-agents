@@ -69,12 +69,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0016_tenant_github_apps", statements = tenantGithubAppStatements()),
     PgMigration(version = "0017_security_events_retention", statements = securityEventRetentionStatements()),
     PgMigration(version = "0018_run_credential_renewals", statements = runCredentialRenewalStatements()),
-    PgMigration(version = "0019_run_renewal_leases", statements = runRenewalLeaseStatements())
+    PgMigration(version = "0019_run_renewal_leases", statements = runRenewalLeaseStatements()),
+    PgMigration(version = "0020_tenant_github_app_isolation", statements = tenantGithubAppIsolationStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0019_run_renewal_leases"
+  return "0020_tenant_github_app_isolation"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1278,6 +1279,12 @@ func runRenewalLeaseStatements(): slice[String] {
     "session_id text NOT NULL, lease_token text NOT NULL CHECK (lease_token <> ''), lease_until timestamptz NOT NULL, " +
       "PRIMARY KEY (tenant_id, session_id)"
   )
+}
+
+/// Migration 0020: a tenant's GitHub App can forbid the platform App as a fallthrough
+/// (docs/tenant-github-apps.md "Strict isolation"). Off for every App that exists now.
+func tenantGithubAppIsolationStatements(): slice[String] {
+  return ["ALTER TABLE public.tenant_github_apps ADD COLUMN strict_isolation boolean NOT NULL DEFAULT false"]
 }
 
 /// Migration 0012: whether a profile's sessions trust the cloned repository's own `.mcp.json`

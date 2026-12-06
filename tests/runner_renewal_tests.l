@@ -530,7 +530,7 @@ test "an organisation's own App renews a run when the platform has none" {
   }
   val w = world("app_token", true)
   val none: Option[AppConfig] = None
-  val tenant: Option[TenantApp] = Some(value = TenantApp(cfg = AppConfig(appId = "777", keyPem = testKey), requireTokens = false))
+  val tenant: Option[TenantApp] = Some(value = TenantApp(cfg = AppConfig(appId = "777", keyPem = testKey), requireTokens = false, strictIsolation = false))
   val res = renewRunTokenWith(FakePort(), tenant, none, w.sessionId, w.sc, nearExpiry)
   match res {
     case Renewed(token, _) -> assertEqual(token, "ghs_RENEWED_1", "minted through the organisation's App")

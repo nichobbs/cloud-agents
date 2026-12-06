@@ -46,6 +46,7 @@ pub record SetGithubAppRequest {
   pub appId: String
   pub privateKey: String
   pub requireTokens: Bool
+  pub strictIsolation: Bool
 }
 
 @generate(Json)
@@ -386,7 +387,8 @@ func githubAppScopeAudited(orgId: in String, action: in CloudAgents.Audit.Action
 func githubAppStatusJson(s: in Option[CloudAgents.PgStore.TenantGithubApps.TenantGithubAppStatus]): String {
   return match s {
     case Some(v) -> "{\"configured\":true,\"appId\":" + str(v.appId) + ",\"requireTokens\":" +
-      (if v.requireTokens { "true" } else { "false" }) + ",\"updatedAt\":" + str(v.updatedAt) + "}"
+      (if v.requireTokens { "true" } else { "false" }) + ",\"strictIsolation\":" +
+      (if v.strictIsolation { "true" } else { "false" }) + ",\"updatedAt\":" + str(v.updatedAt) + "}"
     case None -> "{\"configured\":false}"
   }
 }
@@ -424,7 +426,7 @@ pub func setGithubAppHandler(orgId: in String, req: in SetGithubAppRequest): Res
     case Ok(_) -> ()
     case Err(_) -> return Err(Web.badRequest("privateKey is not a usable PEM RSA private key"))
   }
-  match CloudAgents.Repository.putTenantGithubApp(appId, pem, req.requireTokens, sc) {
+  match CloudAgents.Repository.putTenantGithubApp(appId, pem, req.requireTokens, req.strictIsolation, sc) {
     case Ok(_) -> ()
     case Err(e) -> {
       println("ERROR: github app store: " + CloudAgents.Repository.credentialErrorMessage(e))
