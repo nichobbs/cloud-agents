@@ -115,6 +115,37 @@ func body(r: in Result[String, Web.ApiError]): String {
 
 val pemKey: String = generateKeyPem()
 
+/// A GitHub that answers `GET /app` as `mode` says: "ok" (App 123456), "other" (a different
+/// App), "401", or "down" (a 503).
+record FakeApp {
+  mode: String
+}
+
+impl GitHubPort for FakeApp {
+  func get(path: in String, jwt: in String): Result[String, String] {
+    if self.mode == "ok" {
+      return Ok(value = "{\"id\":123456,\"client_id\":\"Iv1.abc\"}")
+    }
+    if self.mode == "other" {
+      return Ok(value = "{\"id\":999999,\"client_id\":\"Iv1.zzz\"}")
+    }
+    if self.mode == "401" {
+      return Err(error = "GET https://api.github.com/app failed: (401) unexpected status")
+    }
+    return Err(error = "GET https://api.github.com/app failed: (503) unexpected status")
+  }
+  func post(path: in String, jwt: in String, body: in String): Result[String, String] {
+    return Err(error = "not used")
+  }
+  func delete(path: in String, bearer: in String): Result[String, String] {
+    return Ok(value = "")
+  }
+}
+
+func setApp(orgId: in String, req: in CloudAgents.Orgs.SetGithubAppRequest): Result[String, Web.ApiError] {
+  return CloudAgents.Orgs.setGithubAppHandlerWith(orgId, req, FakeApp(mode = "ok"))
+}
+
 func request(appId: in String, key: in String, requireTokens: in Bool): CloudAgents.Orgs.SetGithubAppRequest {
   return CloudAgents.Orgs.SetGithubAppRequest(appId = appId, privateKey = key, requireTokens = requireTokens, strictIsolation = false)
 }
@@ -126,7 +157,7 @@ test "the stored App round-trips with its key decrypted, and tenants are isolate
   migrate()
   val owner = newUser()
   val sc = scopeOf(CloudAgents.Scope.personalTenantId(owner), owner)
-  match CloudAgents.Repository.putTenantGithubApp("123456", pemKey, true, false, sc) {
+  match CloudAgents.Repository.putTenantGithubApp("123456", pemKey, true, true, sc) {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Repository.credentialErrorMessage(e))
   }
@@ -135,6 +166,7 @@ test "the stored App round-trips with its key decrypted, and tenants are isolate
       assertEqual(a.appId, "123456", "the id")
       assertEqual(a.keyPem, pemKey, "the key decrypts to what was stored")
       assertTrue(a.requireTokens, "the flag")
+      assertTrue(a.strictIsolation, "the isolation flag round-trips")
     }
     case _ -> assertTrue(false, "an App was expected")
   }
@@ -205,11 +237,11 @@ test "handlers authorise owner/admin only, validate input, and never return the 
 
   asUser(owner)
   assertEqual(body(CloudAgents.Orgs.getGithubAppHandler(orgId)), "{\"configured\":false}", "absent at first")
-  assertEqualInt(httpStatus(CloudAgents.Orgs.setGithubAppHandler(orgId, request("bad id!", pemKey, false))), 400, "bad app id")
-  assertEqualInt(httpStatus(CloudAgents.Orgs.setGithubAppHandler(orgId, request("123456", "", false))), 400, "no key")
-  assertEqualInt(httpStatus(CloudAgents.Orgs.setGithubAppHandler(orgId, request("123456", "-----BEGIN RSA PRIVATE KEY-----\nnope\n-----END RSA PRIVATE KEY-----", false))), 400, "unusable key")
-  val setBody = body(CloudAgents.Orgs.setGithubAppHandler(orgId, request("  123456  ", pemKey, true)))
-  assertTrue(setBody.startsWith("{\"configured\":true,\"appId\":\"123456\",\"requireTokens\":true"), "set reports the App: " + setBody)
+  assertEqualInt(httpStatus(setApp(orgId, request("bad id!", pemKey, false))), 400, "bad app id")
+  assertEqualInt(httpStatus(setApp(orgId, request("123456", "", false))), 400, "no key")
+  assertEqualInt(httpStatus(setApp(orgId, request("123456", "-----BEGIN RSA PRIVATE KEY-----\nnope\n-----END RSA PRIVATE KEY-----", false))), 400, "unusable key")
+  val setBody = body(setApp(orgId, request("  123456  ", pemKey, true)))
+  assertTrue(setBody.startsWith("{\"configured\":true,\"appId\":\"123456\",\"requireTokens\":true,\"strictIsolation\":false"), "set reports the App: " + setBody)
   assertTrue(not setBody.contains("BEGIN") and not setBody.contains("PRIVATE"), "set never echoes the key")
   assertTrue(not body(CloudAgents.Orgs.getGithubAppHandler(orgId)).contains("PRIVATE"), "get never returns the key")
 
@@ -218,7 +250,7 @@ test "handlers authorise owner/admin only, validate input, and never return the 
 
   asUser(member)
   assertEqualInt(httpStatus(CloudAgents.Orgs.getGithubAppHandler(orgId)), 403, "member may not read")
-  assertEqualInt(httpStatus(CloudAgents.Orgs.setGithubAppHandler(orgId, request("123456", pemKey, false))), 403, "member may not set")
+  assertEqualInt(httpStatus(setApp(orgId, request("123456", pemKey, false))), 403, "member may not set")
   assertEqualInt(httpStatus(CloudAgents.Orgs.clearGithubAppHandler(orgId)), 403, "member may not clear")
 
   asUser(stranger)
@@ -228,4 +260,51 @@ test "handlers authorise owner/admin only, validate input, and never return the 
   asUser(owner)
   assertTrue(body(CloudAgents.Orgs.clearGithubAppHandler(orgId)).contains("ok"), "owner clears")
   assertEqual(body(CloudAgents.Orgs.getGithubAppHandler(orgId)), "{\"configured\":false}", "gone")
+}
+
+test "setting an App checks it against GitHub: a rejection or mismatch stores nothing, an outage stores it unverified" {
+  if not live() {
+    return
+  }
+  migrate()
+  val owner = newUser()
+  val orgId = orgWith(owner, newUser(), "admin")
+  asUser(owner)
+  val rejected = CloudAgents.Orgs.setGithubAppHandlerWith(orgId, request("123456", pemKey, false), FakeApp(mode = "401"))
+  assertEqualInt(httpStatus(rejected), 400, "401 from GitHub is a 400")
+  val other = CloudAgents.Orgs.setGithubAppHandlerWith(orgId, request("123456", pemKey, false), FakeApp(mode = "other"))
+  assertEqualInt(httpStatus(other), 400, "a key for a different App is a 400")
+  assertEqual(body(CloudAgents.Orgs.getGithubAppHandler(orgId)), "{\"configured\":false}", "nothing stored by either")
+  val down = body(CloudAgents.Orgs.setGithubAppHandlerWith(orgId, request("123456", pemKey, false), FakeApp(mode = "down")))
+  assertTrue(down.contains("\"verified\":false") and down.contains("503"), "stored, unverified, with the reason: " + down)
+  val ok = body(CloudAgents.Orgs.setGithubAppHandlerWith(orgId, request("Iv1.abc", pemKey, false), FakeApp(mode = "ok")))
+  assertTrue(ok.contains("\"verified\":true"), "a client id that matches verifies: " + ok)
+  assertTrue(not ok.contains("PRIVATE") and not ok.contains("BEGIN"), "never echoes the key")
+}
+
+test "a user's personal App is theirs alone, and the broker sees it under the personal tenant" {
+  if not live() {
+    return
+  }
+  migrate()
+  val me = newUser()
+  val other = newUser()
+  asUser(me)
+  assertEqual(body(CloudAgents.Orgs.getMyGithubAppHandler()), "{\"configured\":false}", "none at first")
+  assertEqualInt(httpStatus(CloudAgents.Orgs.setMyGithubAppHandlerWith(request("bad id!", pemKey, false), FakeApp(mode = "ok"))), 400, "validated like an organisation's")
+  val set = body(CloudAgents.Orgs.setMyGithubAppHandlerWith(request("123456", pemKey, false), FakeApp(mode = "ok")))
+  assertTrue(set.startsWith("{\"configured\":true,\"appId\":\"123456\""), "set: " + set)
+  match CloudAgents.Repository.tenantGithubApp(CloudAgents.Pg.personalScope(me)) {
+    case Ok(Some(t)) -> assertEqual(t.appId, "123456", "stored under the personal tenant")
+    case _ -> panic("expected the personal App")
+  }
+  asUser(other)
+  assertEqual(body(CloudAgents.Orgs.getMyGithubAppHandler()), "{\"configured\":false}", "another user sees none")
+  match CloudAgents.Repository.tenantGithubApp(CloudAgents.Pg.personalScope(other)) {
+    case Ok(None) -> ()
+    case _ -> panic("another user's personal tenant must have no App")
+  }
+  asUser(me)
+  assertTrue(body(CloudAgents.Orgs.clearMyGithubAppHandler()).contains("ok"), "clears")
+  assertEqual(body(CloudAgents.Orgs.getMyGithubAppHandler()), "{\"configured\":false}", "gone")
 }

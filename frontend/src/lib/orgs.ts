@@ -55,6 +55,30 @@ export interface FreezeStatus {
   freezes: FreezeEntry[];
 }
 
+/** The GitHub App a tenant brought (docs/tenant-github-apps.md). The key is never returned. */
+export type GithubAppStatus =
+  | { configured: false }
+  | {
+      configured: true;
+      appId: string;
+      requireTokens: boolean;
+      strictIsolation: boolean;
+      updatedAt: string;
+      /** Only on the answer to a save: whether GitHub confirmed the id and key. */
+      verified?: boolean;
+      verifyNote?: string;
+    };
+
+/** Where an App lives: an organisation (owner/admin) or the signed-in user's personal tenant. */
+export type GithubAppScope = { kind: 'org'; orgId: string } | { kind: 'personal' };
+
+export interface GithubAppInput {
+  appId: string;
+  privateKey: string;
+  requireTokens: boolean;
+  strictIsolation: boolean;
+}
+
 /** Shown for a GitHub membership the hourly sync suspended. */
 export const SUSPENDED_REASON = 'GitHub membership suspended until you sign in again';
 
@@ -113,6 +137,16 @@ export const orgsApi = {
   unfreeze: () => call<{ unfrozen: boolean }>('POST', '/api/admin/unfreeze', { scope: 'tenant', tenantId: '', userId: '', reason: '' }),
   acceptInvitation: async (token: string): Promise<Org> =>
     (await call<{ org: Org }>('POST', '/api/invitations/accept', { token })).org,
+};
+
+function githubAppPath(scope: GithubAppScope): string {
+  return scope.kind === 'org' ? `/api/orgs/${enc(scope.orgId)}/github-app` : '/api/me/github-app';
+}
+
+export const githubAppApi = {
+  get: (scope: GithubAppScope) => call<GithubAppStatus>('GET', githubAppPath(scope)),
+  set: (scope: GithubAppScope, input: GithubAppInput) => call<GithubAppStatus>('POST', githubAppPath(scope), input),
+  clear: (scope: GithubAppScope) => call<{ ok: boolean }>('DELETE', githubAppPath(scope)),
 };
 
 export function inviteLink(token: string): string {

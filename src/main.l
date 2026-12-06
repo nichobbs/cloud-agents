@@ -1498,6 +1498,37 @@ impl Web.Handler for RouteSetGithubApp {
   }
 }
 
+record RouteGetMyGithubApp {
+}
+
+impl Web.Handler for RouteGetMyGithubApp {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.getMyGithubAppHandler())
+  }
+}
+
+record RouteSetMyGithubApp {
+}
+
+impl Web.Handler for RouteSetMyGithubApp {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Orgs.SetGithubAppRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Orgs.setMyGithubAppHandler(decoded))
+  }
+}
+
+record RouteClearMyGithubApp {
+}
+
+impl Web.Handler for RouteClearMyGithubApp {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.clearMyGithubAppHandler())
+  }
+}
+
 record RouteClearGithubApp {
 }
 
@@ -3321,6 +3352,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/orgs/{oid}/github-app", RouteGetGithubApp())
   router = Web.addPost(router, "/api/orgs/{oid}/github-app", RouteSetGithubApp())
   router = Web.addDelete(router, "/api/orgs/{oid}/github-app", RouteClearGithubApp())
+  router = Web.addGet(router, "/api/me/github-app", RouteGetMyGithubApp())
+  router = Web.addPost(router, "/api/me/github-app", RouteSetMyGithubApp())
+  router = Web.addDelete(router, "/api/me/github-app", RouteClearMyGithubApp())
   router = Web.addPost(router, "/api/invitations/accept", RouteAcceptInvitation())
 
   // Credential store: per-user secrets injected into runner containers.

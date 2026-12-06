@@ -605,3 +605,45 @@ pub func mintForRepos(
   }
   return Minted(token = token, expiresAt = expiresAt, installationId = installationId)
 }
+
+// ─── Checking a stored App against GitHub (docs/tenant-github-apps.md "Live check") ──────────
+/// The outcome of asking GitHub who an App id and key really are (`GET /app`, authenticated by
+/// a JWT the key signs). Only a definite answer from GitHub rejects the App; an unreachable
+/// GitHub leaves it stored but unverified.
+pub union AppCheck {
+  case AppVerified
+  /// GitHub refused the JWT (401): the id and key do not belong together.
+  case AppRejected(message: String)
+  /// The key is good but belongs to a different App than the id entered.
+  case AppMismatch
+  /// GitHub could not be asked (transport failure, 5xx, rate limit): nothing is learned.
+  case AppUnverified(message: String)
+}
+
+/// Whether `cfg` is the App GitHub says it is. The id typed may be the numeric App id or the
+/// client id, so either field of the answer may match. Never contains the key or the JWT.
+pub func checkAppLive(port: in GitHubPort, cfg: in AppConfig, nowSeconds: in Long): AppCheck {
+  val jwt = match signJwt(cfg.appId, cfg.keyPem, nowSeconds) {
+    case Ok(j) -> j
+    case Err(e) -> return AppRejected(message = e)
+  }
+  return match port.get("/app", jwt) {
+    case Ok(body) -> {
+      val numeric = CloudAgents.Auth.parseJsonNumber(body, "id")
+      val client = CloudAgents.Auth.parseJsonString(body, "client_id")
+      if (numeric.length.toInt() > 0 and numeric == cfg.appId) or (client.length.toInt() > 0 and client == cfg.appId) {
+        AppVerified
+      } else {
+        AppMismatch
+      }
+    }
+    case Err(e) -> {
+      val status = CloudAgents.GitHubApi.httpStatusOf(e)
+      if status == 401 {
+        AppRejected(message = "GitHub rejected the App id and key (401): check that they belong together")
+      } else {
+        AppUnverified(message = statusMessage("checking the App with GitHub", status))
+      }
+    }
+  }
+}
