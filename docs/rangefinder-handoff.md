@@ -41,7 +41,12 @@ reasonable"); each still needs its own review when built. Decision 1 is the auth
 1. **Who pushes. Decided:** cloud-agents is a separate product from Rangefinder, so it may push and open pull
    requests, in draft by default. Rangefinder itself still never pushes, opens a pull request, moves a ticket,
    approves or merges, and its hand-off page would say so about itself. For a run started from a hand-off the branch
-   is `rf/<ticket-key>-<slug>`, and the run may push only branches that match `rf/*`. Recommendation for how the
+   is `rf/<ticket-key>-<slug>`. Restricting a run to `rf/*` cannot be done by the installation token (its repository
+   list limits repositories, not branches) or by a check inside the runner (the agent holds the token). Sound options,
+   to choose between: a GitHub ruleset or branch protection that denies the App everything outside `rf/*` (an
+   operator setting, checkable by `check-github-app`), or the agent holding no write token at all and cloud-agents
+   pushing the `rf/` branch itself from the workspace when the run ends. Recommendation: the second, because it also
+   makes the end-of-run draft pull request below one step in one place, with the ruleset as defence in depth (#1427). Recommendation for how the
    draft is guaranteed: the agent is told not to open the pull request, and cloud-agents opens it itself when the run
    ends, as a draft, from the branch the run pushed, through the per-run installation token (which then needs
    `pull_requests: write` on the session's repositories only). Relying on the agent to choose draft would leave it
@@ -70,7 +75,7 @@ Rangefinder: an `AgentDispatch` port beside `AgentRuntime`, an `adapter-dispatch
 the same contract tests as the in-memory one, a `handoff.mode` of `cloud`, and the third proof status. Every port
 method that writes takes the signed-in person as `actor`, as its architecture requires.
 
-cloud-agents: the `rf_` token and its route allowlist, a branch-name restriction for runs started with one, a
+cloud-agents: the `rf_` token and its route allowlist, an end-of-run push of the `rf/` branch (or, failing that, a documented ruleset requirement), a
 `draft` default for pull requests it opens (a per-profile setting, on unless an owner turns it off) with the
 end-of-run opener described above, a
 `GET /api/sessions/{id}/handoff-summary` that returns the branch, the commit count, the ledger summary and the chain
