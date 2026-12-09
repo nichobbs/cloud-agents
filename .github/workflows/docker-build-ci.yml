@@ -282,6 +282,9 @@ jobs:
       - uses: actions/checkout@v6
 
       - name: Check the public listener refuses the maintenance prefix
+        env:
+          # Fail instead of skipping if Docker is somehow missing (#1413).
+          REQUIRE_DOCKER: "1"
         run: ./scripts/check-caddy-guard.sh
 
   # The Docker proxy and the runner isolation policy (docs/runner-isolation.md): builds the proxy, starts it

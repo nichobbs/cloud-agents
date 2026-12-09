@@ -10,7 +10,11 @@
 # treat a mixed-case path as a maintenance route at all, which tests/auth_tests.l pins; Caddy's
 # guard is the layer that covers every spelling), double slashes, dot segments and percent-encoding.
 #
-# Needs a Docker daemon (skips with exit 0 when there is none). CADDY_IMAGE overrides caddy:2.
+# Needs a Docker daemon. Without one it skips (exit 0) on a developer machine, but FAILS when
+# REQUIRE_DOCKER=1 or CI=true, so the CI job can never pass without having checked anything (#1413).
+# The plain-HTTP rewrite of each Caddyfile is asserted too: the result must contain the `:80 {`
+# site and no leftover `agent.example.com {` address, else the test would run a different config
+# than the one deployed. CADDY_IMAGE overrides caddy:2.
 set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +23,11 @@ STUB_IMAGE="${STUB_IMAGE:-busybox:1.36}"
 CURL_IMAGE="${CURL_IMAGE:-curlimages/curl:8.10.1}"
 
 if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
-  echo "check-caddy-guard: Docker not available, skipping" >&2
+  if [ "${REQUIRE_DOCKER:-}" = "1" ] || [ "${CI:-}" = "true" ]; then
+    echo "check-caddy-guard: Docker is required (REQUIRE_DOCKER=1 or CI=true) but not available" >&2
+    exit 1
+  fi
+  echo "check-caddy-guard: Docker not available, skipping (set REQUIRE_DOCKER=1 to fail instead)" >&2
   exit 0
 fi
 
@@ -84,6 +92,10 @@ run_variant() {
 
   # Plain-HTTP copy: replace the public site address with :80 and disable auto https.
   sed -E 's/^agent\.example\.com \{/:80 {/' "$file" > "$WORK/Caddyfile.test"
+  if ! grep -qE '^:80 \{' "$WORK/Caddyfile.test" || grep -qE '^agent\.example\.com \{' "$WORK/Caddyfile.test"; then
+    fail "$name: the plain-HTTP rewrite did not produce a ':80 {' site (did the site address change?)"
+    return
+  fi
   if ! grep -q '^{' "$WORK/Caddyfile.test"; then
     { printf '{\n\tauto_https off\n}\n'; cat "$WORK/Caddyfile.test"; } > "$WORK/Caddyfile.t2"
     mv "$WORK/Caddyfile.t2" "$WORK/Caddyfile.test"

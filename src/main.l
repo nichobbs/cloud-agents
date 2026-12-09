@@ -221,6 +221,11 @@ pub func admitRequestFull(
   // (docs/security-events.md). Stamped before anything else so every event
   // recorded during this request, here or in a handler, carries them.
   CloudAgents.Auth.setRequestMeta(forwardedFor, userAgent)
+  // A re-cased or re-slashed spelling of the maintenance prefix is refused outright, before any
+  // authentication, so the app does not depend only on Caddy for that guarantee (#1410).
+  if CloudAgents.Auth.isMaintenanceLookalike(path) {
+    return Some(value = Web.notFound("not found"))
+  }
   if path == "/api/health" or path.startsWith("/api/auth/") or CloudAgents.Auth.isContainerCallbackRoute(path) {
     // These handlers never read the per-request identity, but stamp the
     // operator id anyway so a pooled thread can't carry a previous

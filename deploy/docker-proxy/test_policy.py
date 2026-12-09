@@ -450,6 +450,10 @@ class Configuration(unittest.TestCase):
             pol.Policy(values)
         self.assertIn("DOCKER_PROXY_ALLOWED_NETWORKS", str(ctx.exception))
         self.assertIn("CLOUD_AGENTS_FULL_NETWORK", str(ctx.exception))
+        # It echoes the offending value and says where it usually comes from (#1414).
+        self.assertIn("default,none,cloud-agents-egress", str(ctx.exception))
+        self.assertIn(".env", str(ctx.exception))
+        self.assertIn("RUNBOOK", str(ctx.exception))
         with self.assertRaises(pol.ConfigError):
             pol.load_policy("/nonexistent", {"DOCKER_PROXY_ALLOWED_NETWORKS": "default,none"})
 

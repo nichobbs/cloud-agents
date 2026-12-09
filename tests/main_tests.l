@@ -11,6 +11,28 @@ import CloudAgents.Prompts
 import CloudAgents.Repository
 import Web
 
+// #1410: a re-cased or re-slashed spelling of the maintenance prefix never reaches a handler
+// under ordinary authentication. admitRequest refuses it with a 404 before any credential check
+// (so even a request carrying a bearer is refused), without touching the database.
+test "admitRequest answers 404 for a re-cased or re-slashed maintenance path (#1410)" {
+  val paths: slice[String] = [
+    "/API/maintenance/reap",
+    "/API/MAINTENANCE/reap",
+    "/Api/Maintenance/trigger-jobs",
+    "/api/Maintenance",
+    "//api/maintenance/reap",
+    "/api//maintenance/reap",
+    "//API//Maintenance//observe"
+  ]
+  var i = 0
+  while i < paths.length {
+    val verdict = CloudAgents.admitRequest("POST", paths[i], "Bearer any-token-value", "", "203.0.113.9", "ua-1410")
+    val status = match verdict { case Some(e) -> CloudAgents.refusalResponse(e).status; case None -> 0 }
+    assertEqualInt(status, 404, "404 for " + paths[i])
+    i = i + 1
+  }
+}
+
 test "unitResp maps Ok to 204 and Err to the error's own status (#351)" {
   assertEqualInt(unitResp(Ok(value = ())).status, 204, "Ok(Unit) -> 204 No Content")
   assertEqualInt(unitResp(Err(error = Web.badRequest("bad"))).status, 400, "Err(badRequest) -> 400")
