@@ -360,6 +360,12 @@ operator-polled `POST /api/maintenance/prune-security-events` calls the owner-ow
 30 days, 10000 rows a call) with `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` (opt-in: unset,
 blank, `0` or invalid = keep everything; set e.g. 400 to turn it on); the service role itself still cannot delete.
 
+The per-source cap on failure rows keys on the trusted-hop `X-Forwarded-For` entry
+(`CLOUD_AGENTS_TRUSTED_PROXY_HOPS`, the throttle's key, derived in SQL in
+`CloudAgents.PgStore.SecurityEvents.insertSql`), never on the raw header, and
+`sourceFromForwarded` keeps the LAST 120 characters of a long header so padding cannot push the
+trusted entry out; a source with no trusted entry is charged to the global budget only.
+
 **Feature spaces** (`docs/spaces.md`): a shared workspace for several sessions around one
 plan, contract and decision queue (`/api/spaces`, `CloudAgents.PgStore.Spaces`,
 `CloudAgents.Spaces`, the `space_*` shim tools and `scripts/verify-spaces.sh`). A

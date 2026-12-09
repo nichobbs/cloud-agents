@@ -5,11 +5,13 @@ import Std.Core
 import Std.Testing
 import Std.File
 import CloudAgents
+import CloudAgents.Auth
 import CloudAgents.Callbacks
 import CloudAgents.Handlers
 import CloudAgents.Prompts
 import CloudAgents.Repository
 import Web
+import extern System.Environment as Env
 
 // #1410: a re-cased or re-slashed spelling of the maintenance prefix never reaches a handler
 // under ordinary authentication. admitRequest refuses it with a 404 before any credential check
@@ -357,4 +359,83 @@ test "buildInfoBanner prints the file's contents, and is empty when absent (#134
   assertTrue(banner.startsWith("build-info:\n"), "banner header")
   assertTrue(banner.contains("lyric: 9.8.7"), "file contents included")
   assertEqual(buildInfoBanner("tests/fixtures/no-such-build-info.txt"), "", "absent file -> empty banner")
+}
+
+// ── The security-events prune route (#1393) ─────────────────────────────────
+//
+// `POST /api/maintenance/prune-security-events` is registered inline in `main()`
+// (there is no router seam a test can build or dispatch through, and a
+// `Web.Request` cannot be constructed here), so these cover the two halves
+// separately: the registration is pinned against the source text of `main.l`,
+// and the admission decision the route gets (`admitRequest`, which the auth
+// middleware calls for every request) is driven for real. The handler's own
+// behaviour over a live database is `tests/security_events_store_tests.l`.
+
+val pruneRoutePath = "/api/maintenance/prune-security-events"
+
+func occurrences(text: in String, needle: in String): Int {
+  var n = 0
+  var from = 0
+  val len = needle.length.toInt()
+  val total = text.length.toInt()
+  while from + len <= total {
+    if text.substring(from, len) == needle {
+      n = n + 1
+      from = from + len
+    } else {
+      from = from + 1
+    }
+  }
+  return n
+}
+
+func mainSource(): String {
+  return match Std.File.readText("src/main.l") {
+    case Ok(t) -> t
+    case Err(_) -> panic("src/main.l must be readable from the repository root")
+  }
+}
+
+func refusalStatus(r: in Option[Web.ApiError]): Int {
+  return match r {
+    case None -> 0
+    case Some(e) -> e.status
+  }
+}
+
+test "the prune route is registered exactly once, as a POST, to the prune handler (#1393)" {
+  val src = mainSource()
+  assertEqualInt(
+    occurrences(src, "Web.addPost(router, \"" + pruneRoutePath + "\", RoutePruneSecurityEvents())"),
+    1,
+    "one POST registration"
+  )
+  assertEqualInt(occurrences(src, "\"" + pruneRoutePath + "\""), 1, "the path appears once: no GET or DELETE twin (a GET must not change state)")
+  assertTrue(
+    src.contains("impl Web.Handler for RoutePruneSecurityEvents {\n  func handle(req: in Web.Request): Web.Response {\n    return jsonStringResp(CloudAgents.SecurityEvents.pruneHandler())"),
+    "the route's handler is the operator-only prune handler"
+  )
+}
+
+test "the prune route takes the maintenance authentication (#1393)" {
+  assertTrue(CloudAgents.Auth.isMaintenanceRoute(pruneRoutePath), "a /api/maintenance route, so never an OAuth identity or open mode")
+}
+
+test "the prune route refuses every credential but the maintenance token (#1393)" {
+  val maintToken = "MAINT-TOKEN-FIXTURE-0123456789-main-tests-aaaa"
+  val opToken = "OP-FIXTURE-main-tests"
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", opToken)
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN", maintToken)
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_ALLOW_OPERATOR_TOKEN", "")
+  val src = "203.0.113.77"
+  val anonymous = refusalStatus(admitRequest("POST", pruneRoutePath, "", "", src, "poller/1"))
+  val wrong = refusalStatus(admitRequest("POST", pruneRoutePath, "Bearer WRONG-FIXTURE", "", src, "poller/1"))
+  val operator = refusalStatus(admitRequest("POST", pruneRoutePath, "Bearer " + opToken, "", src, "poller/1"))
+  val oauthShaped = refusalStatus(admitRequest("POST", pruneRoutePath, "Bearer gho_notarealtoken", "", src, "poller/1"))
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_API_TOKEN", "")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN", "")
+  assertEqualInt(anonymous, 401, "anonymous is refused")
+  assertEqualInt(wrong, 401, "a wrong bearer is refused")
+  assertEqualInt(operator, 401, "the operator token is refused while a maintenance token is configured")
+  assertEqualInt(oauthShaped, 401, "a GitHub-shaped bearer is refused (no OAuth identity on maintenance routes)")
 }
