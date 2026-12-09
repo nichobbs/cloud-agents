@@ -45,7 +45,7 @@ on one by one; each still needs its own review when built.
    is `rf/<ticket-key>-<slug>`. Restricting a run to `rf/*` cannot be done by the installation token (its repository
    list limits repositories, not branches) or by a check inside the runner (the agent holds the token). Sound options,
    to choose between: a GitHub ruleset or branch protection that denies the App everything outside `rf/*` (an
-   operator setting, checkable by `check-github-app`), or the agent holding no write token at all and cloud-agents
+   operator setting that cloud-agents cannot check today, so a check would have to be built), or the agent holding no write token at all and cloud-agents
    pushing the `rf/` branch itself from the workspace when the run ends. Recommendation: the second, because it also
    makes the end-of-run draft pull request below one step in one place, with the ruleset as defence in depth (#1427). Recommendation for how the
    draft is guaranteed: the agent is told not to open the pull request, and cloud-agents opens it itself when the run
@@ -80,8 +80,10 @@ cloud-agents: the `rf_` token and its route allowlist, an end-of-run push of the
 `draft` default for pull requests it opens (a per-profile setting, on unless an owner turns it off) with the
 end-of-run opener described above, a
 `GET /api/sessions/{id}/handoff-summary` that returns the branch, the commit count, the ledger summary and the chain
-check in one bounded response, and tests for each. No change to the credential or freeze rules: every run still goes
-through `RunnerCredentials.selectCredentials`, `Freezes.gate` and `run_credential_grants`.
+check in one bounded response, and tests for each. The credential and freeze rules do not loosen, but the end-of-run push and draft-PR step is a NEW credential
+path, so it must be minted after `Freezes.gate`, go through `RunnerCredentials.selectCredentials`, be restricted to
+the session's repositories, and be recorded as its own `run_credential_grants` row before it is used. It also needs a
+section in `docs/runner-credentials.md` (#1429, #1433).
 
 ## Not in scope
 
