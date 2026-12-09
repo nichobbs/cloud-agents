@@ -68,10 +68,10 @@ describe('Nav', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
   });
 
-  it('lists Spaces beside Sessions', () => {
+  it('lists Slices beside Sessions', () => {
     renderNav();
     const links = screen.getAllByRole('link').map(l => l.textContent);
-    expect(links.indexOf('Spaces')).toBe(links.indexOf('Sessions') + 1);
-    expect(screen.getByRole('link', { name: 'Spaces' })).toHaveAttribute('href', '/spaces');
+    expect(links.indexOf('Slices')).toBe(links.indexOf('Sessions') + 1);
+    expect(screen.getByRole('link', { name: 'Slices' })).toHaveAttribute('href', '/spaces');
   });
 });

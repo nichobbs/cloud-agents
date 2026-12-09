@@ -5,7 +5,7 @@ import { api } from '../lib/api';
 import { needsYouCount } from '../lib/spaces';
 import type { Space } from '../lib/spaces';
 
-/** The viewer's feature spaces, one card per space, single column. */
+/** The viewer's feature slices (spaces in the API), one card per slice, single column. */
 export function Spaces() {
   const [spaces, setSpaces] = useState<Space[]>([]);
   const [waiting, setWaiting] = useState<Record<string, number>>({});
@@ -44,9 +44,9 @@ export function Spaces() {
 
   return (
     <div style={{ maxWidth: '720px', margin: '0 auto', padding: '16px', display: 'flex', flexDirection: 'column', gap: '10px', boxSizing: 'border-box' }}>
-      <h1 style={{ ...headerStyle, margin: 0, fontWeight: 400 }}>Spaces</h1>
+      <h1 style={{ ...headerStyle, margin: 0, fontWeight: 400 }}>Slices</h1>
       {error && <div style={errorStyle}>{error}</div>}
-      {loaded && !error && spaces.length === 0 && <div style={mutedStyle}>No spaces yet.</div>}
+      {loaded && !error && spaces.length === 0 && <div style={mutedStyle}>No slices yet.</div>}
       {spaces.map(s => {
         const count = waiting[s.id];
         return (

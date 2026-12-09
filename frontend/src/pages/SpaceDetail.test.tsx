@@ -57,11 +57,11 @@ describe('SpaceDetail', () => {
     vi.mocked(api.decideProposal).mockReset().mockResolvedValue({} as never);
   });
 
-  it('renders Needs you before the agents', async () => {
+  it('renders Needs you before the tasks', async () => {
     renderPage();
     const needs = await screen.findByRole('heading', { name: 'Needs you' });
-    const agents = screen.getByRole('heading', { name: 'Agents' });
-    expect(needs.compareDocumentPosition(agents) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    const tasks = screen.getByRole('heading', { name: 'Tasks' });
+    expect(needs.compareDocumentPosition(tasks) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.getByText('active')).toBeInTheDocument();
   });
 

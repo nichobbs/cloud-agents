@@ -31,7 +31,7 @@ describe('SpaceSessionTranscript', () => {
     expect(screen.getByText('Done it')).toBeInTheDocument();
     expect(api.getSpaceSessionMessages).toHaveBeenCalledWith('sp1', 's1');
     expect(screen.queryByRole('textbox')).toBeNull();
-    expect(screen.getByRole('link', { name: 'Back to space' })).toHaveAttribute('href', '/spaces/sp1');
+    expect(screen.getByRole('link', { name: 'Back to slice' })).toHaveAttribute('href', '/spaces/sp1');
   });
 
   it('shows an empty state', async () => {

@@ -1,12 +1,20 @@
-# Feature spaces
+# Feature slices (spaces)
 
-A **space** is a shared workspace for one feature slice. It groups ordinary
-sessions (one per area, any harness) and adds what plain sessions lack: members
-with read access to each other's sessions, an owner-approved plan before agents
-start, a versioned interface contract, and a board of agent proposals the owner
+A **slice** (called a **space** in the API, routes, tables and code) is a shared
+workspace for one slice of a feature, in the sense of the book "More Waste, Less
+Speed": one version of a feature that could be released on its own. It groups
+ordinary sessions (one per area, any harness), which are the slice's **tasks**,
+and adds what plain sessions lack: members with read access to each other's
+sessions, an owner-approved plan (the book's plan check) before agents start, a
+versioned interface contract, and a board of agent proposals the slice owner
 decides. The existing `/sessions` UI and routes are unchanged; spaces are new
-`/api/spaces/...` routes (and `/spaces` in the PWA). The PWA does not yet call
-the member-removal, role-change or status routes.
+`/api/spaces/...` routes (and `/spaces` in the PWA, titled "Slices"). The PWA
+does not yet call the member-removal, role-change or status routes.
+
+The words used for the same things in the UI, the API and these docs are in
+`docs/vocabulary.md`. The rest of this document uses "space" where it names the
+API object, route, table or tool, and "slice" and "task" where it describes the
+workflow a person sees.
 
 Everything below is checkable in the code. Paths:
 

@@ -384,6 +384,7 @@ Read `docs/lyric/gotchas.md` before making assumptions.
 | `docs/lyric/idioms.md` | Canonical patterns — follow these |
 | `docs/lyric/gotchas.md` | If something won't compile |
 | `docs/session-ledger.md` | Before changing agent reporting / review |
+| `docs/vocabulary.md` | Before changing user-visible words (slice, task, deploy, release) |
 | `src/` | Working code to pattern-match from |
 
 ## Project layout

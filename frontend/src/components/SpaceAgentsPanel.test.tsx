@@ -43,6 +43,6 @@ describe('SpaceAgentsPanel', () => {
         <SpaceAgentsPanel spaceId="sp1" sessions={[]} isOwner={false} onPause={vi.fn()} onRedirect={vi.fn()} />
       </MemoryRouter>,
     );
-    expect(screen.getByText('No agents yet.')).toBeInTheDocument();
+    expect(screen.getByText('No tasks yet.')).toBeInTheDocument();
   });
 });
