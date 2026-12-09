@@ -23,20 +23,21 @@ happens in an isolated runner and comes back as proof. Words follow the book: a 
    branch `rf/<ticket-key>-<slug>`, with a named profile; then send the pack as the first message. The pack is data in
    a fenced block, never an instruction to cloud-agents.
 3. cloud-agents runs the agent in a runner under the existing credential policy (default-deny egress, the profile's
-   grants, the freeze gate). The agent works on the `rf/...` branch and is not given permission to open or merge a
-   pull request.
+   grants, the freeze gate). The agent works on the `rf/...` branch in the workspace and is told not to push or open a
+   pull request: cloud-agents does both at the end (decision 1).
 4. Rangefinder writes the same `started`, `finished`, `failed` lines to the slice's note, with preset `cloud-agents`
    and the cloud-agents session id, and learns the run has ended by polling.
 5. On `finished`, Rangefinder reads back the branch and commit count (from source control, not from the agent), the
    cloud-agents ledger entries (decisions, deviations, shortcuts, blockers) and whether the capture chain verifies.
-   These appear on the task as **captured, not verified**: they show what happened, and the review of the pull
+   These appear on the task as **captured by the runner**, not verified: they show what happened, and the review of the pull
    request is still the check.
-6. Rangefinder pushes nothing and merges nothing. A person opens the pull request with their own tools, as today.
+6. Rangefinder pushes nothing and merges nothing. cloud-agents pushes the `rf/` branch and opens a draft pull request
+   when the run ends; a person reviews it, marks it ready and merges it with their own tools.
 
 ## Decisions for the author
 
-Decisions 2 to 5 are recommendations the author has accepted in principle ("the other recommendations sound
-reasonable"); each still needs its own review when built. Decision 1 is the author's.
+Decision 1 is the author's ruling. Decisions 2 to 5 are recommendations the author found reasonable, not yet ruled
+on one by one; each still needs its own review when built.
 
 1. **Who pushes. Decided:** cloud-agents is a separate product from Rangefinder, so it may push and open pull
    requests, in draft by default. Rangefinder itself still never pushes, opens a pull request, moves a ticket,
@@ -48,8 +49,8 @@ reasonable"); each still needs its own review when built. Decision 1 is the auth
    pushing the `rf/` branch itself from the workspace when the run ends. Recommendation: the second, because it also
    makes the end-of-run draft pull request below one step in one place, with the ruleset as defence in depth (#1427). Recommendation for how the
    draft is guaranteed: the agent is told not to open the pull request, and cloud-agents opens it itself when the run
-   ends, as a draft, from the branch the run pushed, through the per-run installation token (which then needs
-   `pull_requests: write` on the session's repositories only). Relying on the agent to choose draft would leave it
+   ends, as a draft, from the branch the run pushed, through the per-run installation token (a token minted for that one step, with
+   `pull_requests: write` and `contents: write` on the session's repositories only, and never held by the agent). Relying on the agent to choose draft would leave it
    unenforced, and today a runner's agent opens pull requests with whatever tool it has. The pull request is never
    marked ready, approved or merged by cloud-agents.
 2. **Service credential.** cloud-agents today authenticates a browser session, the operator token, an organisation
