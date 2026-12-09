@@ -35,11 +35,18 @@ happens in an isolated runner and comes back as proof. Words follow the book: a 
 
 ## Decisions for the author
 
-1. **Who pushes.** Rangefinder's rule is that nothing it does pushes. A cloud runner has to push the `rf/` branch for
-   the work to leave the container. Recommendation: the runner pushes only to branches matching `rf/*` (enforced by
-   the per-run installation token's repository list plus a branch-name check in the runner), never to a default or
-   protected branch, and Rangefinder still opens no pull request. Rangefinder's hand-off page would then say
-   "Rangefinder never pushes; the runner pushes one `rf/` branch".
+Decisions 2 to 5 are recommendations the author has accepted in principle ("the other recommendations sound
+reasonable"); each still needs its own review when built. Decision 1 is the author's.
+
+1. **Who pushes. Decided:** cloud-agents is a separate product from Rangefinder, so it may push and open pull
+   requests, in draft by default. Rangefinder itself still never pushes, opens a pull request, moves a ticket,
+   approves or merges, and its hand-off page would say so about itself. For a run started from a hand-off the branch
+   is `rf/<ticket-key>-<slug>`, and the run may push only branches that match `rf/*`. Recommendation for how the
+   draft is guaranteed: the agent is told not to open the pull request, and cloud-agents opens it itself when the run
+   ends, as a draft, from the branch the run pushed, through the per-run installation token (which then needs
+   `pull_requests: write` on the session's repositories only). Relying on the agent to choose draft would leave it
+   unenforced, and today a runner's agent opens pull requests with whatever tool it has. The pull request is never
+   marked ready, approved or merged by cloud-agents.
 2. **Service credential.** cloud-agents today authenticates a browser session, the operator token, an organisation
    member, or an import token that works on no other route. A server-to-server caller needs a narrow credential.
    Proposal: an `rf_` token minted by an organisation owner or admin that may only create sessions and read the
@@ -64,12 +71,15 @@ the same contract tests as the in-memory one, a `handoff.mode` of `cloud`, and t
 method that writes takes the signed-in person as `actor`, as its architecture requires.
 
 cloud-agents: the `rf_` token and its route allowlist, a branch-name restriction for runs started with one, a
+`draft` default for pull requests it opens (a per-profile setting, on unless an owner turns it off) with the
+end-of-run opener described above, a
 `GET /api/sessions/{id}/handoff-summary` that returns the branch, the commit count, the ledger summary and the chain
 check in one bounded response, and tests for each. No change to the credential or freeze rules: every run still goes
 through `RunnerCredentials.selectCredentials`, `Freezes.gate` and `run_credential_grants`.
 
 ## Not in scope
 
-Opening or approving a pull request, moving a ticket, merging, and any change to how Rangefinder reads boards.
+Rangefinder opening or approving a pull request, moving a ticket, merging, and any change to how Rangefinder reads
+boards. cloud-agents marking a pull request ready, approving or merging it is also out of scope.
 Rangefinder stays the place boards are read; the cloud-agents inbox is not a fourth board and should link to the
 slice instead of repeating it.
