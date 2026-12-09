@@ -334,8 +334,20 @@ simultaneous requests are serialised:
    plus a `runner_credentials` security event. **A renewal whose row cannot be written is not
    served**: the new token is revoked at GitHub and the answer is `500 grant_not_recorded`.
 8. Swaps the token in the in-memory stash and **revokes the previous token**
-   (`RunnerBroker.swapRunTokenWith`), so the run's end path revokes the newest one. After an API
-   restart nothing is stashed: the renewal is still served and recorded, the old token just expires.
+   (`RunnerBroker.swapRunTokenWith`), so the run's end path revokes the newest one. The new token is
+   always kept when the stash has room (#1416): under the run's own key when the process knows it
+   (which includes a run whose token was not stashed at start because the table was full), so that
+   run's end path revokes it; otherwise (after an API restart, which loses the run's key and its end
+   path) under a per-session `untracked-renewal` slot that the **next renewal revokes**, so at most one
+   such token is live. Both untracked cases log a line without any token (`NOTICE ... no earlier token
+   stashed`, or `WARNING ... table full` when even the new token could not be kept).
+   **Residual, and why:** after an API restart the previous token (minted before the restart) is
+   unknown: nothing persists a token, the grant row holds only the installation and expiry, and GitHub
+   revokes by token, not by installation, so it simply expires (at most about 1 hour). The last renewed
+   token of such a run is also only revoked by its next renewal, never by the run's end (that end path
+   died with the old process), so it too expires on its own. The exposure is bounded by one live token
+   per such session (at most one extra, each at most 1 hour) and by the 24-renewal cap. Only a full
+   table (2000 stashed tokens) with no run key drops a renewed token entirely, logged as above.
 
 **Concurrency (migration `0019`, `run_renewal_leases`).** Reading the run's grant rows, deciding, minting
 and recording used to be unsynchronised, so two simultaneous callbacks (a duplicated or leaked callback
@@ -344,9 +356,16 @@ past the cap, two live tokens in one window. A renewal now takes the session's l
 (`CredentialGrants.acquireRenewalLease`: one `INSERT .. ON CONFLICT DO UPDATE .. WHERE lease_until <= now()`,
 atomic on the primary key, database clock). It is a row, not a database lock or a held connection, because
 the mint is two GitHub calls (15 s timeout each) that must not pin a pooled connection. A second request
-waits up to 5 s (polling every 50 ms) and is then judged on the grants the first left (normally `429
+waits up to 2 s (polling every 100 ms; #1417) and is then judged on the grants the first left (normally `429
 too_early`, or `403 limit_reached`); if the lease is still held it is answered `429 renewal_in_progress` with
-`Retry-After: 5` (the helper falls back to its environment token and backs off). The grant row and the
+`Retry-After: 5` (the helper falls back to its environment token and backs off).
+The wait is a synchronous sleep on a request thread, so it is kept short: the helper's own `flock`
+serialises renewals within one container, so contention needs a leaked or duplicated callback token or
+several containers of one session, and the helper treats any 429 as "retry in 30 s". An async delay or an
+immediate 429 were rejected: the first needs the handler chain made async (and `await` between the lease
+and the grants is the shape of lyric-lang#6249), the second turns the "waiter is judged on the grants the
+first left" outcome into a spurious refusal on every harmless race. The serialisation does not depend on
+the wait: the lease is atomic, a waiter that gives up never mints. The grant row and the
 consumption of the lease are **one transaction** (`recordRenewalUnderLease`): a holder that overran its
 60 s lease cannot record (`409 renewal_lease_lost`, its token is revoked, nothing is served). Every other
 exit releases the lease, so a failed mint (`502`) leaves no row and no lease and the next legitimate renewal

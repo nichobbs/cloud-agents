@@ -289,6 +289,9 @@ pub func recordRunGrant(
 /// end (or early-error revoke) never revokes the other's mid-run (#1369). A run's own end
 /// path takes its token out and revokes it at GitHub. A run that ends in another process
 /// (or after a restart) is not revoked here; its token simply expires within the hour.
+/// The slot of a session's renewed token when its run's key is unknown (see `RunTokens.swapLatest`).
+val untrackedRunKey = "untracked-renewal"
+
 protected type RunTokens {
   var table: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
   /// session id -> the run key of its newest stashed run, so a renewal (which knows only the
@@ -296,10 +299,16 @@ protected type RunTokens {
   /// mints a new callback token, so an older run's container no longer authenticates.
   var latest: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
   /// False when the table is full and the token was NOT kept (so it is never revoked early).
+  /// The session's newest run key is recorded even then, so a renewal can still stash its token
+  /// under the run's own key and the run's end path revokes it (#1416).
   entry put(key: in String, sessionId: in String, runKey: in String, token: in String): Bool {
+    // A new run supersedes whatever an earlier untracked renewal left for this session.
+    CloudAgents.KeyCache.forgetIn(table, sessionId + "/" + untrackedRunKey)
+    if CloudAgents.KeyCache.countIn(latest) < 4000 {
+      CloudAgents.KeyCache.putTextIn(latest, sessionId, runKey)
+    }
     if CloudAgents.KeyCache.countIn(table) < 2000 {
       CloudAgents.KeyCache.putTextIn(table, key, token)
-      CloudAgents.KeyCache.putTextIn(latest, sessionId, runKey)
       return true
     }
     return false
@@ -313,19 +322,29 @@ protected type RunTokens {
     return t
   }
   /// Replace the newest run's token of `sessionId` with `token`; returns the previous token
-  /// ("" when the session has no stashed run, e.g. after an API restart).
+  /// ("" when there was none to replace). `token` is kept whenever the table has room, so it
+  /// is never left live and unknown: under the newest run's own key when the session has one
+  /// (its end path revokes it), else under the session's `untrackedRunKey` slot (an API restart
+  /// lost the run's key; the next renewal revokes it, so at most one such token is live).
   entry swapLatest(sessionId: in String, token: in String): String {
-    val runKey = CloudAgents.KeyCache.textIn(latest, sessionId)
+    var runKey = CloudAgents.KeyCache.textIn(latest, sessionId)
     if runKey.length == 0 {
-      return ""
+      runKey = untrackedRunKey
     }
     val key = sessionId + "/" + runKey
     val previous = CloudAgents.KeyCache.textIn(table, key)
-    if previous.length == 0 {
-      return ""
+    if previous.length > 0 or CloudAgents.KeyCache.countIn(table) < 2000 {
+      CloudAgents.KeyCache.putTextIn(table, key, token)
     }
-    CloudAgents.KeyCache.putTextIn(table, key, token)
     return previous
+  }
+  /// True when `sessionId` currently has a token stashed for renewals to replace.
+  entry holdsLatest(sessionId: in String): Bool {
+    var runKey = CloudAgents.KeyCache.textIn(latest, sessionId)
+    if runKey.length == 0 {
+      runKey = untrackedRunKey
+    }
+    return CloudAgents.KeyCache.textIn(table, sessionId + "/" + runKey).length > 0
   }
 }
 
@@ -461,13 +480,20 @@ func refusedRenewal(status: in Int, code: in String, message: in String): RenewO
 }
 
 /// Put the new token of `sessionId`'s newest run in the stash and revoke the one it replaces
-/// (best effort, logged without either token). Returns `swapped`, `untracked` (nothing was
-/// stashed for the session, so there was nothing to revoke: the old token just expires) or
-/// `swapped_revoke_failed`.
+/// (best effort, logged without either token). Returns `swapped`; `untracked` (nothing was
+/// stashed for the session before, e.g. after an API restart, so the previous token is unknown
+/// and just expires, but the new one IS kept and the next renewal or the run's end revokes it);
+/// `untracked_dropped` (as `untracked`, and the table was full so the new token is not kept
+/// either: it expires on its own); or `swapped_revoke_failed`.
 pub func swapRunTokenWith(port: in CloudAgents.GitHubApp.GitHubPort, sessionId: in String, newToken: in String): String {
   val previous = runTokens.swapLatest(sessionId, newToken)
   if previous.length == 0 {
-    return "untracked"
+    if runTokens.holdsLatest(sessionId) {
+      println("NOTICE: renewed the GitHub App token of session " + sessionId + " with no earlier token stashed (API restarted?); the previous one expires on its own")
+      return "untracked"
+    }
+    println("WARNING: renewed the GitHub App token of session " + sessionId + " with no earlier token stashed and the run-token table full; the new token will not be revoked (it expires on its own)")
+    return "untracked_dropped"
   }
   match CloudAgents.GitHubApp.revokeToken(port, previous) {
     case Ok(_) -> return "swapped"
@@ -643,8 +669,8 @@ val renewalLeaseSeconds = 60
 /// How long a second renewal of the same session waits for the first to finish before it is
 /// answered `429 renewal_in_progress`, and how often it looks. The first usually finishes in well
 /// under a second, after which the waiter is judged on the grants it left (typically `too_early`).
-val renewalLeaseWaitMillis = 5000
-val renewalLeasePollMillis = 50
+val renewalLeaseWaitMillis = 2000
+val renewalLeasePollMillis = 100
 
 /// Retry-After for `renewal_in_progress`.
 val renewalInProgressRetrySeconds = 5
