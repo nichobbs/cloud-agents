@@ -38,7 +38,7 @@ function Row({ spaceId, s, isOwner, onPause, onRedirect }: { s: SpaceSessionSumm
             <input
               aria-label="Redirect"
               style={inputStyle}
-              placeholder="Redirect this agent"
+              placeholder="Redirect this task"
               value={text}
               onChange={e => setText(e.target.value)}
             />
@@ -60,13 +60,13 @@ function Row({ spaceId, s, isOwner, onPause, onRedirect }: { s: SpaceSessionSumm
   );
 }
 
-/** The agents working in a space. Pause and redirect are owner-only. */
+/** The tasks of a slice (one session per area). Pause and redirect are owner-only. */
 export function SpaceAgentsPanel({ spaceId, sessions, isOwner, onPause, onRedirect }: Props) {
   return (
-    <section style={panelStyle} aria-label="Agents">
-      <h2 style={{ ...headerStyle, margin: 0, fontWeight: 400 }}>Agents</h2>
+    <section style={panelStyle} aria-label="Tasks">
+      <h2 style={{ ...headerStyle, margin: 0, fontWeight: 400 }}>Tasks</h2>
       {sessions.length === 0 ? (
-        <div style={mutedStyle}>No agents yet.</div>
+        <div style={mutedStyle}>No tasks yet.</div>
       ) : (
         sessions.map(s => <Row key={s.sessionId} spaceId={spaceId} s={s} isOwner={isOwner} onPause={onPause} onRedirect={onRedirect} />)
       )}

@@ -31,7 +31,7 @@ function ProposalCard({ p, showReason }: { p: Proposal; showReason: boolean }) {
   );
 }
 
-/** One feature space: header, what needs the viewer, the agents, then the
+/** One feature slice (a space): header, what needs the viewer, the tasks, then the
  *  plan / contract / decision / activity tabs. Single column. */
 export function SpaceDetail() {
   const { id = '' } = useParams();

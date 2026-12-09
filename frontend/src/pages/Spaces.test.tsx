@@ -39,6 +39,6 @@ describe('Spaces', () => {
   it('shows an empty state', async () => {
     vi.mocked(api.listSpaces).mockResolvedValue([]);
     render(<MemoryRouter><Spaces /></MemoryRouter>);
-    expect(await screen.findByText('No spaces yet.')).toBeInTheDocument();
+    expect(await screen.findByText('No slices yet.')).toBeInTheDocument();
   });
 });
