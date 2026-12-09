@@ -148,15 +148,38 @@ the trail, and every request of an already-seen (mechanism, actor, source).
   is printed per budget per minute. Under a race a budget can be overshot by the
   number of concurrent writers, never unboundedly. Tested with small budgets in
   `tests/security_events_store_tests.l`.
-- **One source cannot exhaust the failure budget.** Inside the 600-row failure
-  budget each source (the unverified `X-Forwarded-For` entry) may write at most
-  **60 failure rows** a minute (`failureEventsPerSourcePerMinute`), checked in the
-  same `INSERT`, so a single flooding source stops at 60 and the other sources'
-  failed authentications are still recorded. An event with no source is charged
-  to the global budget only.
+- **One source cannot exhaust the failure budget, and a client cannot choose
+  whose budget it spends.** Inside the 600-row failure budget each source may
+  write at most **60 failure rows** a minute (`failureEventsPerSourcePerMinute`),
+  checked in the same `INSERT`, so a single flooding source stops at 60 and the
+  other sources' failed authentications are still recorded. A "source" here is
+  the **trusted-hop** `X-Forwarded-For` entry: the `CLOUD_AGENTS_TRUSTED_PROXY_HOPS`-th
+  entry from the right (default 1, the one our own proxy appended), only when it
+  is shaped like an address, case-folded. It is the same key the failed-authentication
+  throttle uses (`CloudAgents.Throttle.sourceKey`, `docs/auth-throttle.md`), derived
+  in SQL from the stored text, never the whole client-supplied header. So an attacker
+  who forges a victim's address in the front of its own header spends the attacker's
+  budget (its real address is the entry the proxy appended), cannot fill the victim's
+  60 rows, and cannot mint a fresh budget by varying the forged prefix. A header
+  longer than 120 characters keeps its last 120 (`sourceFromForwarded`), so padding the
+  front cannot push the trusted entry out of the stored text. An event whose trusted-hop
+  entry is absent, malformed or beyond the chain, or any event when
+  `CLOUD_AGENTS_TRUSTED_PROXY_HOPS=0`, has no source and is charged to the global
+  budget only (so with `0`, or with no trusted proxy in front, there is no per-source
+  fairness; see below). Tested in `tests/security_events_store_tests.l` ("a forged
+  X-Forwarded-For cannot spend another source's failure budget").
+- **Cost of the per-source count.** The two failure counts in the `INSERT` read only
+  failure rows of the last minute, through the partial index `security_events_failures`
+  (`occurred_at WHERE outcome = 'failure'`), which the global cap bounds at about 600
+  rows (plus the race overshoot). The per-source predicate is evaluated as a filter on
+  those rows, so the cost does not grow with the table. A measured plan on 616 recent
+  failure rows against a larger table: one index-only scan for the global count and
+  one index scan with a filter for the source count, about 9 ms in total. The wider
+  `security_events_actor_source (actor, source_xff_unverified, occurred_at)` index is
+  for the detections, not this path, and no new index or migration is needed.
 - **The failure budget can still be exhausted by many sources.** A flood spread
   over 10 or more distinct sources (or a deployment where the source header is
-  forgeable, section 6) can fill the global budget, after which failure rows are
+  forgeable, section 6, or `CLOUD_AGENTS_TRUSTED_PROXY_HOPS` is wrong for the deployment: with no trusted hop the source is not identified and only this global budget applies) can fill the global budget, after which failure rows are
   **not guaranteed** for the rest of that minute. The stdout line is written for
   every event regardless and is the complete copy; ship it. No `rate_capped` row
   is written (that would be another insert an attacker could trigger).
@@ -174,6 +197,16 @@ the API. It is evidence for investigation and detection, never an access
 decision. "First-seen source" and "new source" below mean first-seen *header text*:
 they are advisory, since a client that can reach the service directly can
 present any value, and a spoofer can also pre-seed a source it later reuses.
+
+One use of the source is deliberately NOT advisory: the per-source failure-row cap
+(section 5) keys on the trusted-hop entry (`CLOUD_AGENTS_TRUSTED_PROXY_HOPS`), not on
+the whole header, because the header text is client-controlled while the entry our own
+proxy appended is not. That is as sound as the proxy: if the entry at that position is
+not really the proxy-observed client address (hops set too high or too low, or a client
+that can reach the API without the proxy), an attacker can choose a key and spend that
+key's 60 rows, and the failure rows of the genuine holder of that address are then
+suppressed for the rest of the minute. The stdout copy still carries every event. The
+detections in section 9 are still keyed on the stored header text and stay advisory.
 
 ## 7. Stdout copy
 
@@ -269,6 +302,20 @@ through one narrow door instead (migration `0017_security_events_retention`):
   `CLOUD_AGENTS_SECURITY_EVENTS_RETENTION_DAYS` and calls the function up to 10
   times a request (at most 100000 rows), answering `{"retention_days":N,"pruned":P}`
   and printing `AUDIT security_events_pruned ...` when it deleted anything.
+- **Cost.** The function finds its batch with `WHERE occurred_at < <cutoff> ORDER BY id
+  LIMIT <n>`. While old rows exist this walks the primary key from the oldest id and
+  stops at the limit (measured 6 ms for a 10000-row batch over 2 million rows). When
+  nothing is old enough, the usual state of an hourly poll, it is one sequential scan
+  (measured about 150 ms over 2 million rows, parallel). That is cheap enough for an
+  hourly job on a table bounded by the retention window, so there is no `occurred_at`
+  index for it: a full index would add a write to every event insert for a job that
+  runs once an hour. Revisit if the table grows into the hundreds of millions of rows.
+- **Tests.** The function and handler are covered over live Postgres in
+  `tests/security_events_store_tests.l`, including the maintenance-token admission
+  of the route; `tests/main_tests.l` pins that the route is registered once, as a
+  `POST`, to the prune handler, and that anonymous, wrong, operator-token and
+  OAuth-shaped credentials are refused on it (the router is built inline in `main()`,
+  so registration is checked against the source text).
 - **The window**: pruning is **opt-in**. Unset or blank means off (nothing is
   deleted, so a deploy never destroys audit data); `0` is off too. To turn it on
   set a whole number of at least 30 (400 days is a sensible start). Text, a sign,

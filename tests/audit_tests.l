@@ -133,6 +133,19 @@ test "sourceFromForwarded records the header as given, sanitised and capped" {
   assertEqual(sourceFromForwarded("1.2.3.4\r\nX-Evil: y"), "1.2.3.4__X-Evil: y", "CR/LF cannot split")
 }
 
+test "sourceFromForwarded keeps the proxy-appended tail of an over-long header, not its front (#1415)" {
+  var pad = ""
+  var i = 0
+  while i < 30 {
+    pad = pad + "9.9.9.9, "
+    i = i + 1
+  }
+  val kept = sourceFromForwarded(pad + "203.0.113.7")
+  assertTrue(kept.length.toInt() <= maxSourceLen, "still capped")
+  assertTrue(kept.endsWith("9.9.9.9, 203.0.113.7"), "the right-hand (trusted-proxy) entries survive padding: " + kept)
+  assertEqual(sourceFromForwarded("203.0.113.7"), "203.0.113.7", "a short header is unchanged")
+}
+
 // ─── Event shaping and the log line ──────────────────────────────────────────
 test "newEvent sanitises every free-form field and defaults the actor" {
   val e = hostileEvent()

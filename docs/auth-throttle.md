@@ -49,6 +49,10 @@ the global count.
 - The window is **fixed** (60 seconds from a source's first charge), so a source
   that times its guesses around a boundary can make up to twice the budget within
   any 60 seconds (the end of one window and the start of the next).
+- The security events trail's own per-source cap on failure rows (60 a minute,
+  `docs/security-events.md` section 5) keys on this same trusted-hop entry, so the
+  throttle and the audit cap agree on who a source is and neither can be charged
+  to a victim by a forged `X-Forwarded-For` prefix.
 - The 429 is recorded in the security events trail as `auth_throttled`
   (`reason = throttled`, `docs/security-events.md`), once per source per minute,
   with a bounded two-generation latch; if the latch is full of live sources the

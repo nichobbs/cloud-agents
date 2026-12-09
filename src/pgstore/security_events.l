@@ -24,6 +24,8 @@ import Db
 import CloudAgents.Audit
 import CloudAgents.Db
 import CloudAgents.PgStore
+import CloudAgents.Throttle
+import Std.Environment
 
 /// One stored row, every field as text (`occurredAt` is UTC ISO-8601, `tenantId`
 /// is `""` for an event with no tenant).
@@ -83,11 +85,32 @@ func isoOf(column: in String): String {
 }
 
 // ─── Writing ─────────────────────────────────────────────────────────────────
+/// The trusted-hop entry of a stored source text, as SQL over `src` (an expression
+/// or column): the `@p12`-th entry from the right of the comma-separated chain,
+/// lower-cased, when it is shaped like an address (2 to 45 hex digits, `.` and
+/// `:`, at least one `.` or `:`, the same shape `CloudAgents.Throttle.looksLikeAddress`
+/// accepts); NULL ("unknown") otherwise, for a chain shorter than `@p12`, and for
+/// `@p12 = 0` (the header is not trusted at all). This is the key the failed
+/// authentication throttle uses (`CloudAgents.Throttle.sourceKey`), so the per-source
+/// row cap and the throttle agree on who a source is.
+func trustedSourceSql(src: in String): String {
+  val chain = "string_to_array(" + src + ", ',')"
+  val entry = "(" + chain + ")[cardinality(" + chain + ") - @p12::int + 1]"
+  return "NULLIF(substring(lower(btrim(" + entry + ")) from '^((?=[0-9a-f]*[.:])[0-9a-f.:]{2,45})$'), '')"
+}
+
 /// The insert. A failure event is inserted only while fewer than `@p9` failure
-/// rows exist in the last minute AND, when it carries a source, fewer than `@p11`
-/// of them came from that same source (so one flooding source cannot use up the
-/// whole failure budget and hide other sources' failures; docs/security-events.md
-/// section 5). A success event is inserted only while fewer than `@p10`
+/// rows exist in the last minute AND, when its trusted-hop source is known, fewer
+/// than `@p11` of them came from that same trusted-hop source (so one flooding
+/// source cannot use up the whole failure budget and hide other sources' failures;
+/// docs/security-events.md section 5). The cap keys on the `@p12`-th `X-Forwarded-For`
+/// entry from the right (`CLOUD_AGENTS_TRUSTED_PROXY_HOPS`, what the proxy itself
+/// appended), never on the whole client-supplied header, so a client cannot spend
+/// another source's budget by forging its address, nor mint a fresh budget by varying
+/// the header's untrusted prefix. An event with no identifiable source is charged to
+/// the global budget only. The per-source count scans only the failure rows of the
+/// last minute through the partial index `security_events_failures`, at most about
+/// `@p9` rows. A success event is inserted only while fewer than `@p10`
 /// non-failure rows exist: separate budgets, checked in the same statement
 /// (multi-instance safe; under a race a budget can be overshot by the number of
 /// concurrent writers, never unboundedly). `RETURNING` tells the caller whether a
@@ -96,10 +119,12 @@ pub func insertSql(): String {
   return "INSERT INTO security_events (tenant_id, actor, action, target, outcome, reason, mechanism, " +
     "source_xff_unverified, user_agent) " +
     "SELECT NULLIF(@p0, ''), @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8 " +
+    "FROM (SELECT " + trustedSourceSql("@p7::text") + " AS k) AS src " +
     "WHERE (@p4::text = 'failure' AND (SELECT count(*) FROM security_events WHERE outcome = 'failure' " +
     "AND occurred_at > now() - interval '1 minute') < @p9::int " +
-    "AND (@p7::text = '' OR (SELECT count(*) FROM security_events WHERE outcome = 'failure' " +
-    "AND source_xff_unverified = @p7::text AND occurred_at > now() - interval '1 minute') < @p11::int)) " +
+    "AND (src.k IS NULL OR (SELECT count(*) FROM security_events WHERE outcome = 'failure' " +
+    "AND occurred_at > now() - interval '1 minute' " +
+    "AND " + trustedSourceSql("source_xff_unverified") + " = src.k) < @p11::int)) " +
     "OR (@p4::text <> 'failure' AND (SELECT count(*) FROM security_events WHERE outcome <> 'failure' " +
     "AND occurred_at > now() - interval '1 minute') < @p10::int) " +
     "RETURNING id::text AS id"
@@ -114,9 +139,18 @@ pub func insertEvent(
   return insertEventWithSourceCap(e, failureCap, successCap, CloudAgents.Audit.failureEventsPerSourcePerMinute())
 }
 
-/// `insertEvent` with an explicit per-source failure budget (the live suite drives it small).
+/// `insertEvent` with an explicit per-source failure budget (the live suite drives it small),
+/// the trusted hop count read from `CLOUD_AGENTS_TRUSTED_PROXY_HOPS` like the throttle does.
 pub func insertEventWithSourceCap(
   e: in CloudAgents.Audit.SecurityEvent, failureCap: in Int, successCap: in Int, sourceCap: in Int
+): Result[Bool, CloudAgents.Db.DbError] {
+  val hops = CloudAgents.Throttle.hopsFrom(Std.Environment.getVarOrDefault("CLOUD_AGENTS_TRUSTED_PROXY_HOPS", ""))
+  return insertEventWithSourceCapHops(e, failureCap, successCap, sourceCap, hops)
+}
+
+/// `insertEventWithSourceCap` with an explicit trusted hop count (`0` identifies no source).
+pub func insertEventWithSourceCapHops(
+  e: in CloudAgents.Audit.SecurityEvent, failureCap: in Int, successCap: in Int, sourceCap: in Int, hops: in Int
 ): Result[Bool, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
@@ -134,7 +168,8 @@ pub func insertEventWithSourceCap(
     e.userAgent,
     toString(failureCap),
     toString(successCap),
-    toString(sourceCap)
+    toString(sourceCap),
+    toString(hops)
   ]
   val rows = CloudAgents.PgStore.q(u, insertSql(), params)?
   CloudAgents.PgStore.commit(u)?

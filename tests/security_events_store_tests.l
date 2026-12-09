@@ -356,54 +356,130 @@ test "failure events are capped per minute, successes are not, and the cap is da
   assertEqual(under, "stored", "a success under any cap is stored")
 }
 
+/// An address-shaped, run-unique IPv6 text (the cap keys on an address-shaped
+/// trusted-hop entry; the first 12 hex digits of a UUID make it unique per run, so
+/// rows left by an earlier run inside the same minute never count).
+func addr(prefix: in String): String {
+  val u = uid()
+  return prefix + ":" + u.substring(0, 4) + ":" + u.substring(4, 4) + ":" + u.substring(9, 4) + ":" + u.substring(14, 4)
+}
+
+func insertedWith(e: in SecurityEvent, globalCap: in Int, sourceCap: in Int, hops: in Int): Bool {
+  return match CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCapHops(e, globalCap, 1000000, sourceCap, hops) {
+    case Ok(b) -> b
+    case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
+  }
+}
+
+func recentFailuresNow(): Int {
+  return match CloudAgents.PgStore.SecurityEvents.recentFailureCount() {
+    case Ok(n) -> n
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "the insert's per-source cap keys on the trusted-hop entry, not the raw header (offline shape)" {
+  val sqlText = CloudAgents.PgStore.SecurityEvents.insertSql()
+  var n = 0
+  while n <= 12 {
+    assertTrue(sqlText.contains("@p" + toString(n)), "placeholder @p" + toString(n) + " is used")
+    n = n + 1
+  }
+  assertFalse(sqlText.contains("source_xff_unverified = @p7"), "no equality on the raw, client-controlled header text")
+  assertTrue(sqlText.contains("string_to_array(source_xff_unverified"), "stored rows are reduced to their trusted-hop entry")
+  assertTrue(sqlText.contains("src.k IS NULL"), "an unidentifiable source is charged to the global budget only")
+  assertTrue(sqlText.contains("outcome = 'failure' AND occurred_at > now() - interval '1 minute'"), "the count is the failure partial index's range scan")
+}
+
 test "one flooding source cannot use up the failure budget other sources need" {
   if not live() {
     return
   }
-  val before = match CloudAgents.PgStore.SecurityEvents.recentFailureCount() {
-    case Ok(n) -> n
-    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
-  }
+  val before = recentFailuresNow()
   val tag = "src-" + uid()
-  val flooder = "10." + tag
-  val honest = "11." + tag
+  val flooder = addr("fd10")
+  val honest = addr("fd11")
   // Global room for 5 more rows; per-source cap of 2.
   val globalCap = before + 5
   var stored = 0
   var i = 0
   while i < 6 {
-    val r = CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCap(ev("", tag, ActAuthFailure, "f" + toString(i), OutFailure, flooder), globalCap, 1000000, 2)
-    val ok = match r {
-      case Ok(b) -> b
-      case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
-    }
-    if ok {
+    if insertedWith(ev("", tag, ActAuthFailure, "f" + toString(i), OutFailure, flooder), globalCap, 2, 1) {
       stored = stored + 1
     }
     i = i + 1
   }
   assertEqualInt(stored, 2, "the flooding source stops at its own cap, not the global one")
-  val other = CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCap(ev("", tag, ActAuthFailure, "honest", OutFailure, honest), globalCap, 1000000, 2)
-  val otherOk = match other {
-    case Ok(b) -> b
-    case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
-  }
-  assertTrue(otherOk, "another source's failure is still recorded")
+  assertTrue(insertedWith(ev("", tag, ActAuthFailure, "honest", OutFailure, honest), globalCap, 2, 1), "another source's failure is still recorded")
   // An event with no source is charged to the global budget only.
   var noSource = 0
   var j = 0
   while j < 3 {
-    val r = CloudAgents.PgStore.SecurityEvents.insertEventWithSourceCap(ev("", tag, ActAuthFailure, "n" + toString(j), OutFailure, ""), globalCap, 1000000, 2)
-    val ok = match r {
-      case Ok(b) -> b
-      case Err(err) -> panic(CloudAgents.Db.dbErrorMessage(err))
-    }
-    if ok {
+    if insertedWith(ev("", tag, ActAuthFailure, "n" + toString(j), OutFailure, ""), globalCap, 2, 1) {
       noSource = noSource + 1
     }
     j = j + 1
   }
   assertEqualInt(noSource, 2, "sourceless events are limited only by the 5-row global room (3 used so far)")
+}
+
+test "a forged X-Forwarded-For cannot spend another source's failure budget or mint a fresh one (#1415)" {
+  if not live() {
+    return
+  }
+  val tag = "forge-" + uid()
+  val victim = addr("fd20")
+  val attacker = addr("fd21")
+  val globalCap = recentFailuresNow() + 100
+  // The victim reaches the proxy directly: the stored header is its own address.
+  assertTrue(insertedWith(ev("", tag, ActAuthFailure, "v1", OutFailure, victim), globalCap, 2, 1), "the victim's first failure is recorded")
+  // The attacker sends the victim's address as the client-controlled part of the chain; the proxy appends the
+  // attacker's real address, which is the entry the cap counts. Far more attempts than the per-source cap of 2:
+  var attackerStored = 0
+  var i = 0
+  while i < 6 {
+    if insertedWith(ev("", tag, ActAuthFailure, "a" + toString(i), OutFailure, victim + ", " + attacker), globalCap, 2, 1) {
+      attackerStored = attackerStored + 1
+    }
+    i = i + 1
+  }
+  assertEqualInt(attackerStored, 2, "the attacker is capped on its own trusted-hop address, whatever it forges in front")
+  assertTrue(insertedWith(ev("", tag, ActAuthFailure, "v2", OutFailure, victim), globalCap, 2, 1), "the victim still has budget left: nothing was spent on its behalf")
+  assertFalse(insertedWith(ev("", tag, ActAuthFailure, "v3", OutFailure, victim), globalCap, 2, 1), "the victim's own cap still holds")
+  // Varying the forged prefix does not mint a new budget.
+  assertFalse(insertedWith(ev("", tag, ActAuthFailure, "a-new-prefix", OutFailure, addr("fd22") + ", " + attacker), globalCap, 2, 1), "a fresh prefix shares the attacker's trusted-hop budget")
+  // Padding the front past the stored length keeps the proxy-appended tail (CloudAgents.Audit.sourceFromForwarded).
+  val pad = "1111:1111:1111:1111:1111:1111:1111:1111, 1111:1111:1111:1111:1111:1111:1111:1111, 1111:1111:1111:1111:1111:1111:1111:1111, "
+  assertFalse(insertedWith(ev("", tag, ActAuthFailure, "a-padded", OutFailure, pad + attacker), globalCap, 2, 1), "padding cannot push the trusted entry out of the stored text")
+}
+
+test "the per-source cap needs a trusted hop: with hops 0 no source is identified (global budget only)" {
+  if not live() {
+    return
+  }
+  val tag = "hops0-" + uid()
+  val src = addr("fd30")
+  val globalCap = recentFailuresNow() + 100
+  var stored = 0
+  var i = 0
+  while i < 5 {
+    if insertedWith(ev("", tag, ActAuthFailure, "h" + toString(i), OutFailure, src), globalCap, 2, 0) {
+      stored = stored + 1
+    }
+    i = i + 1
+  }
+  assertEqualInt(stored, 5, "with CLOUD_AGENTS_TRUSTED_PROXY_HOPS=0 the header is not trusted, so there is no per-source key")
+  // With two trusted hops the second entry from the right is the key.
+  val chain = src + ", " + addr("fd31") + ", 203.0.113.99"
+  var two = 0
+  var j = 0
+  while j < 4 {
+    if insertedWith(ev("", tag, ActAuthFailure, "t" + toString(j), OutFailure, chain), globalCap, 2, 2) {
+      two = two + 1
+    }
+    j = j + 1
+  }
+  assertEqualInt(two, 2, "hops 2 keys on the second entry from the right")
 }
 
 // ─── Reads: authorisation matrix and isolation ──────────────────────────────

@@ -290,8 +290,16 @@ pub func sanitize(s: in String, maxLen: in Int): String {
 /// `Lyric.Web`'s request has no peer address, and any client can send this header
 /// unless a trusted proxy in front overwrites it (the Caddyfiles in `deploy/` do
 /// for the public listener). It is stored in a column and rendered under a name
-/// that says so, and is never used for an access decision.
+/// that says so, and is never used for an access decision. A header longer than
+/// `maxSourceLen` keeps its LAST `maxSourceLen` characters, not its first: the
+/// right-hand entries are the ones a trusted proxy appended, and the per-source
+/// failure cap keys on one of them (`CloudAgents.PgStore.SecurityEvents.insertSql`),
+/// so a client must not be able to push them out by padding the front.
 pub func sourceFromForwarded(header: in String): String {
+  val n = header.length.toInt()
+  if n > maxSourceLen {
+    return sanitize(header.substring(n - maxSourceLen, maxSourceLen), maxSourceLen)
+  }
   return sanitize(header, maxSourceLen)
 }
 
@@ -389,8 +397,10 @@ pub func failureEventsPerMinute(): Int {
 
 /// Failure rows ONE source may write per rolling minute (within the global
 /// `failureEventsPerMinute`), so a single flooding source cannot exhaust the whole
-/// budget and hide other sources' failed authentications. Events with no source
-/// are charged to the global budget only.
+/// budget and hide other sources' failed authentications. A "source" here is the
+/// trusted-hop `X-Forwarded-For` entry (`CLOUD_AGENTS_TRUSTED_PROXY_HOPS`), the same
+/// key the failed-authentication throttle uses; events whose source cannot be
+/// identified that way are charged to the global budget only.
 pub func failureEventsPerSourcePerMinute(): Int {
   return 60
 }
