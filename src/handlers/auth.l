@@ -579,10 +579,16 @@ func foldMaintenanceChar(c: in String): String {
 
 /// `path` with ASCII case folded (for the letters above) and runs of "/" collapsed to one.
 pub func foldMaintenancePath(path: in String): String {
+  return foldMaintenancePathUpTo(path, path.length)
+}
+
+/// As `foldMaintenancePath`, but stops once `limit` folded characters are built, so the cost on
+/// an unauthenticated request is bounded by `limit` rather than the path's length (#1423).
+pub func foldMaintenancePathUpTo(path: in String, limit: in Int): String {
   var folded = ""
   var prevSlash = false
   var i = 0
-  while i < path.length {
+  while i < path.length and folded.length < limit {
     val c = path.substring(i, 1)
     if c == "/" {
       if not prevSlash {
@@ -609,7 +615,8 @@ pub func isMaintenanceLookalike(path: in String): Bool {
   if isMaintenanceRoute(path) {
     return false
   }
-  return foldMaintenancePath(path).startsWith("/api/maintenance")
+  // Only the first 16 folded characters decide: "/api/maintenance" is 16 long.
+  return foldMaintenancePathUpTo(path, 16).startsWith("/api/maintenance")
 }
 
 /// Whether the configured maintenance token is usable: long enough and

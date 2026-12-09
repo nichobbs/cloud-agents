@@ -379,6 +379,8 @@ test "Maintenance lookalike predicate catches re-cased and re-slashed spellings"
   assertFalse(isMaintenanceLookalike("/api/Sessions/maintenance"), "maintenance later in the path")
   assertFalse(isMaintenanceLookalike("/x/api/maintenance"), "not a prefix")
   assertEqual(foldMaintenancePath("//API//Maintenance//x"), "/api/maintenance/x", "fold")
+  assertEqual(foldMaintenancePathUpTo("//API//Maintenance//x", 16), "/api/maintenance", "stops at the limit")
+  assertTrue(isMaintenanceLookalike("/////////////////////API/Maintenance/x"), "a long run of slashes still folds")
 }
 
 test "Maintenance token usability is fail closed" {
