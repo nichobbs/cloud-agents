@@ -556,10 +556,67 @@ pub func minMaintenanceTokenLength(): Int {
 /// Whether `path` starts with the exact, case-sensitive prefix "/api/maintenance"
 /// (so also the bare prefix and look-alikes such as "/api/maintenancex", which
 /// then take the maintenance authentication). A differently-cased or re-slashed
-/// path is not matched here and takes the ordinary path; the public listener's
-/// 404 for every spelling is Caddy's job (scripts/check-caddy-guard.sh).
+/// path is not matched here; `isMaintenanceLookalike` catches those and the auth
+/// middleware answers 404 for them before any authentication (#1410). The public
+/// listener's 404 for every spelling is also Caddy's job (scripts/check-caddy-guard.sh).
 pub func isMaintenanceRoute(path: in String): Bool {
   return path.startsWith("/api/maintenance")
+}
+
+/// One character, folded to lower case for the letters of "/api/maintenance" only (an explicit
+/// enumeration: `String.toLowerCase()` does not resolve at runtime, docs/lyric/gotchas.md).
+func foldMaintenanceChar(c: in String): String {
+  if c == "A" { return "a" }
+  if c == "P" { return "p" }
+  if c == "I" { return "i" }
+  if c == "M" { return "m" }
+  if c == "N" { return "n" }
+  if c == "T" { return "t" }
+  if c == "E" { return "e" }
+  if c == "C" { return "c" }
+  return c
+}
+
+/// `path` with ASCII case folded (for the letters above) and runs of "/" collapsed to one.
+pub func foldMaintenancePath(path: in String): String {
+  return foldMaintenancePathUpTo(path, path.length)
+}
+
+/// As `foldMaintenancePath`, but stops once `limit` folded characters are built, so the cost on
+/// an unauthenticated request is bounded by `limit` rather than the path's length (#1423).
+pub func foldMaintenancePathUpTo(path: in String, limit: in Int): String {
+  var folded = ""
+  var prevSlash = false
+  var i = 0
+  while i < path.length and folded.length < limit {
+    val c = path.substring(i, 1)
+    if c == "/" {
+      if not prevSlash {
+        folded = folded + c
+      }
+      prevSlash = true
+    } else {
+      folded = folded + foldMaintenanceChar(c)
+      prevSlash = false
+    }
+    i = i + 1
+  }
+  return folded
+}
+
+/// A path that is NOT `isMaintenanceRoute` but would be once case and repeated slashes are
+/// normalised (for example "/API/Maintenance/x" or "//api//maintenance/x"). The app refuses these
+/// outright (404, before authentication), so a request that reaches the app without passing
+/// Caddy (a direct listener, a misconfigured proxy) can never be served a maintenance handler
+/// under the ordinary operator or OAuth authentication by way of a spelling `isMaintenanceRoute`
+/// does not match (#1410). Percent-encoded and dot-segment spellings are not decoded here: the
+/// router matches the raw path, and no handler is registered under such a spelling.
+pub func isMaintenanceLookalike(path: in String): Bool {
+  if isMaintenanceRoute(path) {
+    return false
+  }
+  // Only the first 16 folded characters decide: "/api/maintenance" is 16 long.
+  return foldMaintenancePathUpTo(path, 16).startsWith("/api/maintenance")
 }
 
 /// Whether the configured maintenance token is usable: long enough and

@@ -95,6 +95,12 @@ Set your domain in `Caddyfile` (replace `agent.example.com`) before starting.
 4. Runs that need more than 4 GiB of memory or 512 processes must raise the limits.
 5. **Runner networks (#1374).** `full`-policy runners no longer join the shared `default` bridge: the compose
    files create a dedicated non-internal `cloud-agents-runner-full` network (`CLOUD_AGENTS_FULL_NETWORK`).
+   **Check before you upgrade** (on Coolify, look at the service's environment variables instead):
+   `grep -nE '^(DOCKER_PROXY_ALLOWED_NETWORKS|CLOUD_AGENTS_FULL_NETWORK)=' .env`. A `default` among the
+   comma-separated `DOCKER_PROXY_ALLOWED_NETWORKS` entries, or a `CLOUD_AGENTS_FULL_NETWORK` of
+   `default`/`bridge`/`host`/`none`, must go; no output means the compose defaults apply and nothing is
+   needed. The API also logs a `WARNING: CLOUD_AGENTS_FULL_NETWORK is not set to a usable network name`
+   line at startup when the full network is unusable, before any session is refused.
    If your `.env` sets `DOCKER_PROXY_ALLOWED_NETWORKS` with `default` in it, remove `default` (leave the
    variable unset to use the compose value): the proxy refuses to start with `default` listed and says so in
    `docker compose logs docker-proxy`. A `CLOUD_AGENTS_FULL_NETWORK` of `default`/`bridge`/`host`/`none` makes

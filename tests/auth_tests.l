@@ -363,6 +363,26 @@ test "Maintenance route predicate is an exact case-sensitive prefix" {
   assertTrue(isMaintenanceRoute("/api/maintenancex"), "a look-alike with the same prefix is one too (a plain startsWith)")
 }
 
+// #1410: the app does not rely on Caddy alone. Every re-cased or re-slashed spelling of the
+// prefix is a "lookalike" that admitRequest refuses with a 404 before authentication; the exact
+// prefix is not a lookalike (it takes the maintenance authentication), nor is an ordinary route.
+test "Maintenance lookalike predicate catches re-cased and re-slashed spellings" {
+  assertTrue(isMaintenanceLookalike("/API/MAINTENANCE/x"), "upper case")
+  assertTrue(isMaintenanceLookalike("/Api/Maintenance/x"), "mixed case")
+  assertTrue(isMaintenanceLookalike("/api/Maintenance"), "mixed case bare prefix")
+  assertTrue(isMaintenanceLookalike("//api/maintenance/x"), "leading double slash")
+  assertTrue(isMaintenanceLookalike("/api//maintenance/x"), "inner double slash")
+  assertTrue(isMaintenanceLookalike("//API//Maintenance//x"), "both")
+  assertFalse(isMaintenanceLookalike("/api/maintenance/x"), "the exact prefix is a maintenance route, not a lookalike")
+  assertFalse(isMaintenanceLookalike("/api/maintenance"), "bare exact prefix")
+  assertFalse(isMaintenanceLookalike("/api/sessions"), "ordinary route")
+  assertFalse(isMaintenanceLookalike("/api/Sessions/maintenance"), "maintenance later in the path")
+  assertFalse(isMaintenanceLookalike("/x/api/maintenance"), "not a prefix")
+  assertEqual(foldMaintenancePath("//API//Maintenance//x"), "/api/maintenance/x", "fold")
+  assertEqual(foldMaintenancePathUpTo("//API//Maintenance//x", 16), "/api/maintenance", "stops at the limit")
+  assertTrue(isMaintenanceLookalike("/////////////////////API/Maintenance/x"), "a long run of slashes still folds")
+}
+
 test "Maintenance token usability is fail closed" {
   val good = "m-0123456789abcdef0123456789abcdef"
   assertTrue(maintenanceTokenUsable(good, "operator-token"), "long distinct token is usable")

@@ -154,9 +154,12 @@ def parse_networks(text):
             # (#1374). A deployment that still lists it must fail at start, loudly.
             raise ConfigError(
                 "the shared 'default' bridge is no longer an allowed runner network: remove "
-                "'default' from DOCKER_PROXY_ALLOWED_NETWORKS and name the dedicated full-policy "
-                "runner network instead (compose: CLOUD_AGENTS_FULL_NETWORK, default "
-                "cloud-agents-runner-full); see docs/runner-isolation.md"
+                "'default' from DOCKER_PROXY_ALLOWED_NETWORKS (got %r) and name the dedicated "
+                "full-policy runner network instead (compose: CLOUD_AGENTS_FULL_NETWORK, default "
+                "cloud-agents-runner-full). The value usually comes from a leftover .env or "
+                "Coolify environment entry: delete the variable to use the compose default. "
+                "See docs/runner-isolation.md and deploy/RUNBOOK.md (Upgrading to the Docker proxy, "
+                "step 5)" % text
             )
         elif _NETWORK_RE.fullmatch(item):
             if item in ("host", "bridge", "container"):

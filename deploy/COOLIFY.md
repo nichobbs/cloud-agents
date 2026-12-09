@@ -54,7 +54,9 @@ compose file for what differs and why.
      `CLOUD_AGENTS_OPEN_SIGNUP=1`.
    - `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY`, `CLOUD_AGENTS_RESTRICTED_NETWORK`, `CLOUD_AGENTS_FULL_NETWORK`
      (the dedicated non-internal network `full`-policy runners join; the compose file creates it. Do not
-     put `default` in `DOCKER_PROXY_ALLOWED_NETWORKS` or here: both refuse it),
+     put `default` in `DOCKER_PROXY_ALLOWED_NETWORKS` or here: both refuse it; when upgrading, delete any
+     leftover `DOCKER_PROXY_ALLOWED_NETWORKS` entry that lists `default` from the service's environment, or the
+     proxy will not start, see `deploy/RUNBOOK.md` "Upgrading to the Docker proxy" step 5),
      `CLOUD_AGENTS_EGRESS_PROXY`, `CLOUD_AGENTS_EGRESS_NO_PROXY` (all optional, with
      working defaults: **sessions with no profile are `restricted` by default**, and the
      compose file ships an allowlisting `egress-proxy` plus an internal

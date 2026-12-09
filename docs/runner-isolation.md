@@ -331,6 +331,15 @@ the credentials they are handed (`docs/runner-credentials.md`), not trust prompt
   reach a service on another). What remains: other `full` runners share that network (and the callback
   gateway, which forwards callback routes only), and a runner can still reach the Docker host through the
   network's gateway address and any host-published port (egress firewalling of the host is the operator's).
+  **Runner-to-runner isolation on that network was evaluated (#1411) and not changed.** The two obvious
+  options do not fit this design. `com.docker.network.bridge.enable_icc=false` blocks ALL
+  container-to-container traffic on the bridge, including a runner's traffic to the `callback-gateway`
+  that sits on the same network, which would break every `full` runner's MCP callbacks (a `NetworkMode`
+  names one network, so the gateway cannot be reached over a second one). A network per runner needs the
+  proxy to gain `POST /networks/create`, network removal and a connect call for the gateway, a new
+  mutating Docker surface that cannot be verified without a Docker host and is out of proportion to the
+  risk (`full` is an explicit per-profile opt-in). Until then, treat all `full` runners on one deployment as
+  mutually reachable and give mutually untrusted tenants separate deployments or no `full` profiles.
 - **Residual repository-controlled execution** listed above.
 - **Per-profile resource limits**, a read-only root filesystem for the shipped images, user
   namespaces and a custom seccomp profile.
