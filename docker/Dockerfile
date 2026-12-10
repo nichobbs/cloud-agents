@@ -296,6 +296,7 @@ COPY docker/mcp-callbacks.json.template /etc/claude/mcp-callbacks.json.template
 COPY docker/settings.json.template /etc/claude/settings.json.template
 COPY docker/settings-callbacks.json.template /etc/claude/settings-callbacks.json.template
 COPY docker/branch-policy-rules.md /etc/cloud-agents/branch-policy-rules.md
+COPY docker/branch-policy-handoff.md /etc/cloud-agents/branch-policy-handoff.md
 COPY docker/session-tools-guide.md /etc/cloud-agents/session-tools-guide.md
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/github-credential-helper /usr/local/bin/handoff-push /usr/local/bin/reconcile-repos.sh /usr/local/bin/create-fallback-branch.sh /usr/local/bin/inject-library.sh /usr/local/bin/render-branch-policy.sh /usr/local/bin/register-callbacks-mcp.sh /usr/local/bin/repo-mcp-trust.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh /usr/local/bin/cloud-agents-shim /usr/local/bin/delegate-task
 

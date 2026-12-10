@@ -77,6 +77,20 @@ git -C "$WS" checkout -q main 2>/dev/null || true
 OUTPUT=$("$SCRIPT" "test" "codex" "main" "sess-dup" "$WS" 2>&1) || true
 check "t6: stale branch -> warning"       bash -c "[[ \"$OUTPUT\" == *WARNING* ]]"
 
+# Test 7 (#1440): a hand-off run starts ON its rf/ branch and stays there (cloud-agents pushes that
+# branch by name), but only when the API says it is a hand-off run.
+git -C "$WS" checkout -q main
+git -C "$WS" branch -D "claude/sess-hand" 2>/dev/null || true
+git -C "$WS" checkout -q -b "rf/PROJ-1-add-login"
+CLOUD_AGENTS_HANDOFF=1 "$SCRIPT" "test" "claude" "rf/PROJ-1-add-login" "sess-hand" "$WS" >/dev/null 2>&1
+check "t7: hand-off run stays on its rf/ branch"  bash -c "[ \"$(current_branch)\" = 'rf/PROJ-1-add-login' ]"
+"$SCRIPT" "test" "claude" "rf/PROJ-1-add-login" "sess-hand" "$WS" >/dev/null 2>&1
+check "t7: an ordinary run on an rf/ branch still gets a fallback"  bash -c "[ \"$(current_branch)\" = 'claude/sess-hand' ]"
+git -C "$WS" checkout -q main
+git -C "$WS" checkout -q -b "feature/x"
+CLOUD_AGENTS_HANDOFF=1 "$SCRIPT" "test" "claude" "feature/x" "sess-nonrf" "$WS" >/dev/null 2>&1
+check "t7: the flag alone does not exempt a non-rf/ branch"  bash -c "[ \"$(current_branch)\" = 'claude/sess-nonrf' ]"
+
 if [ "$fails" -ne 0 ]; then
   echo "==> test-create-fallback-branch: ${fails} check(s) failed" >&2
   exit 1

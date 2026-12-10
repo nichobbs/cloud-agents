@@ -26,6 +26,12 @@ git config --global --add safe.directory "$ws" >/dev/null 2>&1 || true
 
 current=$(git -C "$ws" branch --show-current 2>/dev/null || echo "")
 
+# A hand-off run (the API sets CLOUD_AGENTS_HANDOFF=1) starts ON its rf/ branch and must stay there:
+# cloud-agents pushes that branch by name at the end of the run (#1440).
+if [ "${CLOUD_AGENTS_HANDOFF:-}" = "1" ] && [ "$current" = "$branch" ] && [[ "$branch" == rf/* ]]; then
+    exit 0
+fi
+
 # Already off the starting branch — nothing to do.
 if [ "$current" != "$branch" ] && [ -n "$current" ]; then
     exit 0

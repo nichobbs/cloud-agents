@@ -210,6 +210,7 @@ test "a token is admitted on exactly its routes, in its own organisation, as its
   assertTrue(admitted(admit("GET", "/api/sessions/" + sid, c.token, src)), "get the session")
   assertTrue(admitted(admit("GET", "/api/sessions/" + sid + "/events", c.token, src)), "read events")
   assertTrue(admitted(admit("GET", "/api/sessions/" + sid + "/credential-grants", c.token, src)), "read credential grants")
+  assertTrue(admitted(admit("GET", "/api/sessions/" + sid + "/handoff-summary", c.token, src)), "read the hand-off summary")
   assertTrue(admitted(admit("GET", "/api/sessions/" + sid + "/ledger", c.token, src)), "read the ledger")
   val rows = rowsBySource(src)
   assertTrue(rows.contains("auth_success|success||handoff_token|" + CloudAgents.Handoff.userIdFor(c.info.id) + "|" + org + "|token:" + c.info.id), "success is recorded: " + rows)
@@ -260,6 +261,14 @@ test "every other route is refused 403 and recorded as not_allowed, never reachi
     "GET /api/spaces",
     "POST /api/imports/claude/sessions/abc/findings",
     "GET /api/me/github-app",
+    "POST /api/sessions/s1/handoff-summary",
+    "PUT /api/sessions/s1/handoff-summary",
+    "DELETE /api/sessions/s1/handoff-summary",
+    "GET /api/sessions/s1/handoff-summary/",
+    "GET /api/sessions/s1/handoff-summary/extra",
+    "GET /api/sessions/s1/Handoff-Summary",
+    "GET /api/sessions/s1/handoff_summary",
+    "GET /api/handoff-summary",
     "GET /api/health-not-a-route"
   ]
   for entry in denied {
@@ -404,6 +413,7 @@ test "a token cannot reach a session created by another token, by a user, or in 
     "GET /api/sessions/" + sid,
     "GET /api/sessions/" + sid + "/events",
     "GET /api/sessions/" + sid + "/credential-grants",
+    "GET /api/sessions/" + sid + "/handoff-summary",
     "GET /api/sessions/" + sid + "/ledger",
     "POST /api/sessions/" + sid + "/messages"
   ]

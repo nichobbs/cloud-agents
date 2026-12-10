@@ -27,6 +27,7 @@ import CloudAgents.PgStore.Imports
 import CloudAgents.PgStore.HandoffTokens
 import CloudAgents.Handoff
 import CloudAgents.HandoffHandlers
+import CloudAgents.HandoffSummaryHandlers
 import CloudAgents.PgStore.Reencrypt
 import CloudAgents.ImportHandlers
 import CloudAgents.Orgs
@@ -3131,6 +3132,17 @@ impl Web.Handler for RouteWebSessionLogout {
 // GET /api/sessions/{id}/credential-grants: which credentials each run received
 // (docs/runner-credentials.md D5). Read-only; the owner's runs, or every member's for an
 // organisation owner or admin.
+// GET /api/sessions/{id}/handoff-summary: one bounded response for Rangefinder (docs/handoff-token.md
+// "The hand-off summary"). Read-only; the session owner (a hand-off token or an ordinary user).
+record RouteHandoffSummary {
+}
+
+impl Web.Handler for RouteHandoffSummary {
+  func handle(req: in Web.Request): Web.Response {
+    return noStore(jsonStringResp(CloudAgents.HandoffSummaryHandlers.handoffSummaryHandler(pparam(req, "id"))))
+  }
+}
+
 record RouteCredentialGrants {
 }
 
@@ -3652,6 +3664,7 @@ pub func main(): Unit {
   router = Web.addPost(router, "/api/auth/github/logout", RouteOAuthLogout())
   router = Web.addPost(router, "/api/auth/github/refresh", RouteOAuthRefresh())
   router = Web.addGet(router, "/api/sessions/{id}/credential-grants", RouteCredentialGrants())
+  router = Web.addGet(router, "/api/sessions/{id}/handoff-summary", RouteHandoffSummary())
   router = Web.addGet(router, "/api/auth/session", RouteWebSession())
   router = Web.addPost(router, "/api/auth/session/logout", RouteWebSessionLogout())
   router = Web.addGet(router, "/api/web-sessions", RouteListWebSessions())

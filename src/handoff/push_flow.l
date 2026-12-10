@@ -35,9 +35,11 @@ import CloudAgents.GitHubApi
 import CloudAgents.GitHubApp
 import CloudAgents.Handoff
 import CloudAgents.HandoffPush
+import CloudAgents.HandoffSummary
 import CloudAgents.Pg
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.Freezes
+import CloudAgents.PgStore.HandoffPushOutcomes
 import CloudAgents.PgStore.Sessions
 import CloudAgents.RunnerBroker
 import CloudAgents.RunnerCredentials
@@ -178,6 +180,15 @@ func withToken(
       prNumber = existingNumber, prUrl = CloudAgents.Auth.parseJsonString(existing, "html_url"), sha = pushed.sha, commits = pushed.commits
     )
   }
+  // The script could not count the commits ahead of the default branch (#1441): the branch is pushed,
+  // but a pull request with nothing in it would only fail at GitHub (422), so none is opened blindly.
+  if pushed.commits < 0 {
+    return PushOutcome(
+      status = "pushed_no_pr", code = "ahead_unknown",
+      message = "the branch was pushed, but the number of commits ahead of the default branch could not be counted, so no pull request was opened",
+      prNumber = "", prUrl = "", sha = pushed.sha, commits = pushed.commits
+    )
+  }
   val request = CloudAgents.HandoffPush.createPullJson(
     CloudAgents.HandoffPush.prTitle(branch), head, baseBranch, CloudAgents.HandoffPush.prBody(sessionId, branch, runSeq, pushed.commits)
   )
@@ -197,13 +208,8 @@ func withToken(
   }
 }
 
-/// Push the session's hand-off branch and open its draft pull request, at the end of a
-/// SUCCESSFUL run (the caller guarantees that; a failed run is never pushed). Never throws; the
-/// outcome says what happened and the security trail records it. See the package comment for the
-/// order of the steps. `tenantApp` and `app` are the organisation's own App and the platform App,
-/// as `RunnerBroker.resolveRepoCredentialWith` takes them; the deployment's
-/// `CLOUD_AGENTS_REQUIRE_APP_TOKENS` is not consulted because the push always requires an App token.
-pub func pushAndOpenDraftPr(
+/// The push step itself (see `pushAndOpenDraftPr`, which also keeps the outcome).
+func pushStep(
   port: in CloudAgents.GitHubApp.GitHubPort,
   runner: in PushRunner,
   tenantApp: in Option[CloudAgents.RunnerBroker.TenantApp],
@@ -303,4 +309,54 @@ pub func pushAndOpenDraftPr(
     )
     case NoRepoCredential -> return refuseRecorded(sc, sessionId, runSeq, "no_app_token", "no GitHub App token could be minted for the push")
   }
+}
+
+/// The runner's current run number for the session, or -1 when it cannot be read (a hand-off push runs
+/// while the run is still in progress, so it normally can).
+func runSeqOf(sc: in CloudAgents.Pg.TenantScope, sessionId: in String): Int {
+  return match CloudAgents.PgStore.Sessions.currentRunSeq(sessionId, sc) {
+    case Ok(Some(n)) -> n
+    case _ -> -1
+  }
+}
+
+/// Keep the outcome of a push step in `handoff_push_outcomes`, for `GET /api/sessions/{id}/handoff-summary`.
+/// Best-effort like the rest of the step: a failure to record is logged, never changes the outcome and
+/// never fails the run. A `skipped` outcome and the refusal of a second push in one run are not recorded
+/// (`CloudAgents.HandoffSummary.shouldRecordOutcome`), so they never replace what the first push did.
+func keepOutcome(sc: in CloudAgents.Pg.TenantScope, sessionId: in String, branch: in String, result: in PushOutcome): Unit {
+  if not CloudAgents.HandoffSummary.shouldRecordOutcome(result.status, result.code) {
+    return ()
+  }
+  match CloudAgents.PgStore.HandoffPushOutcomes.recordOutcome(
+    sc, sessionId, runSeqOf(sc, sessionId), branch, result.status, result.code, result.message, result.prNumber, result.prUrl, result.sha,
+    result.commits
+  ) {
+    case Ok(_) -> ()
+    case Err(e) -> println("WARNING: could not record the hand-off push outcome of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  return ()
+}
+
+/// Push the session's hand-off branch and open its draft pull request, at the end of a
+/// SUCCESSFUL run (the caller guarantees that; a failed run is never pushed). Never throws; the
+/// outcome says what happened, the security trail records it and `handoff_push_outcomes` keeps it
+/// for the hand-off summary. See the package comment for the order of the steps. `tenantApp` and
+/// `app` are the organisation's own App and the platform App, as
+/// `RunnerBroker.resolveRepoCredentialWith` takes them; the deployment's
+/// `CLOUD_AGENTS_REQUIRE_APP_TOKENS` is not consulted because the push always requires an App token.
+pub func pushAndOpenDraftPr(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  runner: in PushRunner,
+  tenantApp: in Option[CloudAgents.RunnerBroker.TenantApp],
+  app: in Option[CloudAgents.GitHubApp.AppConfig],
+  sc: in CloudAgents.Pg.TenantScope,
+  sessionId: in String,
+  repoUrl: in String,
+  branch: in String,
+  nowSeconds: in Long
+): PushOutcome {
+  val result = pushStep(port, runner, tenantApp, app, sc, sessionId, repoUrl, branch, nowSeconds)
+  keepOutcome(sc, sessionId, branch, result)
+  return result
 }

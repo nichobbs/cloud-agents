@@ -127,6 +127,14 @@ sessions the operator identity owns:
   (`tests/session_events_tests.l`) already proves `sessionEventsAfterSeq`
   round-trips and honors the cursor, which is the data path this endpoint wraps.
 
+## 5a. Other readers of the stored events
+
+`GET /api/sessions/{id}/handoff-summary` (`docs/handoff-token.md`, "The hand-off summary") reads the same
+`session_events` rows to report whether the capture hash chain holds: `CloudAgents.Capture.verifyChain` over
+`sessionEventsAfterSeqLimited`, 500 events at a time (the previous page's last hash is the next page's genesis), up to
+10000 events, reported as `none`, `verified`, `broken` or `partial` (the first events hold, more exist). It serves no
+event payload; this endpoint remains the way to read them.
+
 ## 6. Acceptance criteria
 
 1. `GET /api/sessions/{id}/events` returns the session's events as the §3

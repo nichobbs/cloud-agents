@@ -482,8 +482,23 @@ leaves the branch pushed and opens nothing else.
 **Outcome.** `PushOutcome.status` is `skipped`, `refused`, `failed`, `nothing_to_push`, `pushed_no_pr`,
 `draft_opened` or `draft_exists`. Every outcome is logged and recorded in the security trail as a
 `runner_credentials` event (`source:handoff_push`, the pull request number on success) and never fails the run.
-No endpoint returns it yet; `GET /api/sessions/{id}/handoff-summary` (the next build step) is where it should
-surface.
+Every outcome except `skipped` and a second push in the same run (`already_pushed`) is also kept in
+`handoff_push_outcomes` (migration `0023`, a tenant table, append-only for the service role, written by
+`pushAndOpenDraftPr` and best-effort like the rest), and `GET /api/sessions/{id}/handoff-summary`
+(`docs/handoff-token.md`) serves the newest one. When the script cannot count the commits ahead of the default
+branch (#1441) the branch is still pushed, but no pull request is opened blindly: the outcome is `pushed_no_pr`,
+code `ahead_unknown`.
+
+**The hand-off branch policy (#1440).** The API sets `CLOUD_AGENTS_HANDOFF=1` in the runner environment of a
+hand-off session only (a `handoff:` owner). With it, `docker/render-branch-policy.sh` renders
+`docker/branch-policy-handoff.md` instead of the usual rules (stay on the checked-out `rf/` branch, commit, do not
+push or open a pull request, cloud-agents does both), `docker/entrypoint-codex.sh` sends the matching prompt prefix,
+and `docker/create-fallback-branch.sh` does not move a run off its `rf/` branch. The read-only token remains the
+control; the policy only stops the agent wasting turns on pushes that cannot work.
+
+**The push runs inline (#1439).** `pushHandoffBranch` still runs synchronously at the end of the run, so a slow
+GitHub or push container (180 s cap) delays the run's result. It is left inline here: moving it off the response
+path needs a durable "push pending" state and a retry, which is more than a small change (see the PR description).
 
 **Not verified here.** The Docker side (`runPushContainer`, the five entrypoint hooks, the Dockerfile copies) only
 runs on a Docker host, and a `@test_module` cannot reach `CloudAgents.Docker`. The script is tested on its own

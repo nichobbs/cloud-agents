@@ -1248,3 +1248,14 @@ pub func inbox(sc: in CloudAgents.Pg.TenantScope): Result[InboxView, LedgerFailu
     case Err(e) -> return Err(error = dbFail(e))
   }
 }
+
+/// The progress and attention counts of a session, computed in SQL over every row
+/// (`CloudAgents.Ledger.Store.summaryOf`), for callers that need only the summary, such as the
+/// hand-off summary (docs/handoff-token.md). `ctx` must come from an ownership-checked `sessionContext`.
+pub func summaryFor(ctx: in SessionContext): Result[LedgerSummary, LedgerFailure] {
+  val pending = pendingCount(ctx)?
+  match summaryOf(ctx.sessionId, ctx.tenantScope, pending) {
+    case Ok(x) -> return Ok(value = x)
+    case Err(e) -> return Err(error = dbFail(e))
+  }
+}

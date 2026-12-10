@@ -123,18 +123,20 @@ test "branchProblem caps the slug at 60 characters" {
 }
 
 // ─── The routes ──────────────────────────────────────────────────────────────
-test "the allowlist is exactly the seven routes" {
+test "the allowlist is exactly the eight routes" {
   assertEqual(routeOf("POST", "/api/sessions"), "create_session", "create")
   assertEqual(routeOf("POST", "/api/sessions/s1/messages"), "send_message", "send")
   assertEqual(routeOf("GET", "/api/sessions/s1"), "get_session", "get")
   assertEqual(routeOf("GET", "/api/sessions/s1/events"), "events", "events")
   assertEqual(routeOf("GET", "/api/sessions/s1/credential-grants"), "credential_grants", "grants")
+  assertEqual(routeOf("GET", "/api/sessions/s1/handoff-summary"), "handoff_summary", "hand-off summary")
   assertEqual(routeOf("GET", "/api/sessions/s1/ledger"), "ledger", "ledger")
   assertEqual(routeOf("GET", "/api/sessions/s1/ledger/entries/e1"), "ledger_entry", "ledger entry")
   assertEqual(sessionOf("POST", "/api/sessions"), "", "create names no session")
   assertEqual(sessionOf("GET", "/api/sessions/abc-123_x/events"), "abc-123_x", "the id segment is returned")
   assertEqual(sessionOf("GET", "/api/sessions/abc-123_x"), "abc-123_x", "the id of a get")
   assertEqual(sessionOf("GET", "/api/sessions/s1/ledger/entries/e1"), "s1", "the session of a ledger entry")
+  assertEqual(sessionOf("GET", "/api/sessions/abc-1/handoff-summary"), "abc-1", "the session of the summary")
 }
 
 test "a route is refused unless method and path both match exactly" {
@@ -164,6 +166,16 @@ test "a route is refused unless method and path both match exactly" {
   assertEqual(routeOf("GET", "/api/sessions/s1/callbacks/pending"), "none", "agent callback routes")
   assertEqual(routeOf("POST", "/api/sessions/s1/callbacks/progress"), "none", "agent callback routes (post)")
   assertEqual(routeOf("GET", "/api/sessions/s1/credentials"), "none", "no such thing")
+  assertEqual(routeOf("POST", "/api/sessions/s1/handoff-summary"), "none", "post to the summary")
+  assertEqual(routeOf("PUT", "/api/sessions/s1/handoff-summary"), "none", "put to the summary")
+  assertEqual(routeOf("DELETE", "/api/sessions/s1/handoff-summary"), "none", "delete the summary")
+  assertEqual(routeOf("GET", "/api/sessions/s1/handoff-summary/"), "none", "trailing slash on the summary")
+  assertEqual(routeOf("GET", "/api/sessions/s1/handoff-summary/x"), "none", "an extra segment after the summary")
+  assertEqual(routeOf("GET", "/api/sessions/s1/handoff_summary"), "none", "another spelling")
+  assertEqual(routeOf("GET", "/api/sessions/s1/Handoff-Summary"), "none", "case matters")
+  assertEqual(routeOf("GET", "/api/sessions//handoff-summary"), "none", "an empty session id")
+  assertEqual(routeOf("GET", "/api/sessions/../handoff-summary"), "none", "a dot segment for the id")
+  assertEqual(routeOf("GET", "/api/handoff-summary"), "none", "not under a session")
 }
 
 test "other routes are never on the list: maintenance, admin, organisations, credentials, vault, freeze, imports, tokens" {
@@ -225,6 +237,7 @@ test "only creating a session and sending a message start work" {
   assertFalse(startsWork(classifyRoute("GET", "/api/sessions/s1").route), "get")
   assertFalse(startsWork(classifyRoute("GET", "/api/sessions/s1/events").route), "events")
   assertFalse(startsWork(classifyRoute("GET", "/api/sessions/s1/credential-grants").route), "grants")
+  assertFalse(startsWork(classifyRoute("GET", "/api/sessions/s1/handoff-summary").route), "the summary only reads")
   assertFalse(startsWork(classifyRoute("GET", "/api/sessions/s1/ledger").route), "ledger")
   assertFalse(startsWork(classifyRoute("GET", "/api/sessions/s1/ledger/entries/e1").route), "ledger entry")
   assertFalse(startsWork(classifyRoute("DELETE", "/api/sessions/s1").route), "none")
