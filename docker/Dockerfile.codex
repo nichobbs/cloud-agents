@@ -159,6 +159,7 @@ RUN chown codex-user:codex-user /workspace
 
 COPY docker/entrypoint-codex.sh /usr/local/bin/entrypoint.sh
 COPY docker/github-credential-helper.sh /usr/local/bin/github-credential-helper
+COPY docker/handoff-push.sh /usr/local/bin/handoff-push
 COPY docker/reconcile-repos.sh /usr/local/bin/reconcile-repos.sh
 COPY docker/create-fallback-branch.sh /usr/local/bin/create-fallback-branch.sh
 COPY docker/inject-library.sh /usr/local/bin/inject-library.sh
@@ -173,7 +174,7 @@ COPY docker/render-branch-policy.sh /usr/local/bin/render-branch-policy.sh
 COPY docker/sanitize-empty-node-extra-ca-certs.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh
 COPY docker/branch-policy-rules.md /etc/cloud-agents/branch-policy-rules.md
 COPY docker/session-tools-guide.md /etc/cloud-agents/session-tools-guide.md
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/github-credential-helper /usr/local/bin/reconcile-repos.sh /usr/local/bin/create-fallback-branch.sh /usr/local/bin/inject-library.sh /usr/local/bin/render-branch-policy.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh /usr/local/bin/delegate-task
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/github-credential-helper /usr/local/bin/handoff-push /usr/local/bin/reconcile-repos.sh /usr/local/bin/create-fallback-branch.sh /usr/local/bin/inject-library.sh /usr/local/bin/render-branch-policy.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh /usr/local/bin/delegate-task
 
 # ─── cloud-agents-shim (docs/phase6-mcp-callbacks.md) ───────────────────────
 # The in-container MCP callback server, giving this harness the same

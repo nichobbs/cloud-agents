@@ -58,6 +58,12 @@ set -euo pipefail
 # the run as complete. Every command is guarded so `set -e`/pipefail can
 # never kill the script before a marker is printed (e.g. `head -5000`
 # SIGPIPE-ing `git ls-files` under pipefail).
+# Hand-off push mode (docker/handoff-push.sh, docs/runner-credentials.md "Hand-off runs"): the API runs this
+# image once after a hand-off session's run to push its branch; the script takes over before anything else here.
+if [ "${CLOUD_AGENTS_INSPECT_MODE:-}" = "push" ]; then
+    exec /usr/local/bin/handoff-push
+fi
+
 if [ -n "${CLOUD_AGENTS_INSPECT_MODE:-}" ]; then
     # "claude-login" (docker_manager.l writeBackClaudeLogin): the API server
     # mounted ONLY the home volume, read-only, with no network and no

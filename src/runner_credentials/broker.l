@@ -14,6 +14,7 @@ import Std.Core
 import CloudAgents.Audit
 import CloudAgents.Db
 import CloudAgents.GitHubApp
+import CloudAgents.HandoffPush
 import CloudAgents.KeyCache
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.Freezes
@@ -84,6 +85,25 @@ pub func resolveRepoCredential(
   extraRepos: in String,
   nowSeconds: in Long
 ): RepoCredential {
+  return resolveRepoCredentialWith(
+    port, tenantApp, app, requireApp, needsRepo, repoUrl, extraRepos, CloudAgents.RunnerCredentials.permissionsJson(), nowSeconds
+  )
+}
+
+/// `resolveRepoCredential` with an explicit permission object for the minted token: a hand-off
+/// run's read-only set, or the end-of-run push token's write set (`CloudAgents.HandoffPush`).
+/// The same candidates, the same coverage rules, the same refusals; only the permissions differ.
+pub func resolveRepoCredentialWith(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  tenantApp: in Option[TenantApp],
+  app: in Option[CloudAgents.GitHubApp.AppConfig],
+  requireApp: in Bool,
+  needsRepo: in Bool,
+  repoUrl: in String,
+  extraRepos: in String,
+  permissions: in String,
+  nowSeconds: in Long
+): RepoCredential {
   if not needsRepo {
     return NoRepoCredential
   }
@@ -127,11 +147,11 @@ pub func resolveRepoCredential(
   var lastMessage = ""
   var i = 0
   while i < cands.length {
-    match CloudAgents.GitHubApp.mintForRepos(port, cands[i], plan, nowSeconds) {
+    match CloudAgents.GitHubApp.mintForReposWith(port, cands[i], plan, permissions, nowSeconds) {
       case Minted(token, expiresAt, installationId) -> {
         return AppToken(
           token = token, expiresAt = expiresAt, installationId = installationId,
-          permissions = CloudAgents.RunnerCredentials.permissionsJson(), repos = plan.refs
+          permissions = permissions, repos = plan.refs
         )
       }
       case MintFailed(kind, message) -> {
@@ -159,6 +179,22 @@ pub func sourceName(c: in RepoCredential): String {
     case VaultFallback(_, _) -> "vault"
     case NoRepoCredential -> "none"
     case RepoRefused(_) -> "none"
+  }
+}
+
+/// The organisation's own GitHub App for `sc`, if it set one (docs/tenant-github-apps.md). Err when the
+/// stored App cannot be read: the caller refuses rather than fall back to the platform App.
+pub func loadTenantApp(sc: in CloudAgents.Pg.TenantScope): Result[Option[TenantApp], String] {
+  val row = match CloudAgents.Repository.tenantGithubApp(sc) {
+    case Ok(v) -> v
+    case Err(_) -> return Err(error = "the organisation's GitHub App configuration could not be read")
+  }
+  return match row {
+    case Some(t) -> Ok(value = Some(value = TenantApp(
+      cfg = CloudAgents.GitHubApp.AppConfig(appId = t.appId, keyPem = t.keyPem), requireTokens = t.requireTokens,
+      strictIsolation = t.strictIsolation
+    )))
+    case None -> Ok(value = None)
   }
 }
 
@@ -402,7 +438,7 @@ func currentRunGrant(
   val rows = CloudAgents.PgStore.CredentialGrants.listForSession(sessionId, tenantId)?
   var found: Option[CloudAgents.PgStore.CredentialGrants.StoredGrant] = None
   for r in rows {
-    if r.repoSource != "request_secret" and r.repoSource != CloudAgents.RunnerCredentials.renewalGrantSource {
+    if CloudAgents.RunnerCredentials.isBaseGrantSource(r.repoSource) {
       found = Some(value = r)
     }
   }
@@ -563,7 +599,7 @@ func renewHeld(
       if r.repoSource == CloudAgents.RunnerCredentials.renewalGrantSource {
         renewals = renewals + 1
         currentExpiresAt = r.appTokenExpiresAt
-      } else if r.repoSource != "request_secret" {
+      } else if CloudAgents.RunnerCredentials.isBaseGrantSource(r.repoSource) {
         base = Some(value = r)
         currentExpiresAt = r.appTokenExpiresAt
         renewals = 0
@@ -608,13 +644,16 @@ func renewHeld(
   }
   val refs = CloudAgents.RunnerCredentials.namesFromJsonArray(grant.appRepos)
   val plan = CloudAgents.RunnerCredentials.planFromRefs(refs)
-  var minted = CloudAgents.GitHubApp.mintForRepos(port, cands[0], plan, nowSeconds)
+  // The renewed token has the permissions the run's own token was minted with, never more: a
+  // hand-off run's read-only token is renewed read-only (CloudAgents.HandoffPush).
+  val renewPermissions = CloudAgents.HandoffPush.renewalPermissionsJson(grant.appPermissions)
+  var minted = CloudAgents.GitHubApp.mintForReposWith(port, cands[0], plan, renewPermissions, nowSeconds)
   var ci = 1
   while ci < cands.length {
     match minted {
       case MintFailed(kind, _) -> {
         if kind == "no_installation" or kind == "not_covered" {
-          minted = CloudAgents.GitHubApp.mintForRepos(port, cands[ci], plan, nowSeconds)
+          minted = CloudAgents.GitHubApp.mintForReposWith(port, cands[ci], plan, renewPermissions, nowSeconds)
         } else {
           ci = cands.length
         }
@@ -635,7 +674,7 @@ func renewHeld(
       val g = CloudAgents.RunnerCredentials.GrantRecord(
         sessionId = sessionId, runSeq = runSeq, tenantId = sc.tenantId, userId = sc.userId, harness = grant.harness,
         mode = grant.mode, credentialNames = names, repoSource = CloudAgents.RunnerCredentials.renewalGrantSource,
-        appRepos = refs, appPermissions = CloudAgents.RunnerCredentials.permissionsJson(), appTokenExpiresAt = expiresAt,
+        appRepos = refs, appPermissions = renewPermissions, appTokenExpiresAt = expiresAt,
         installationId = installationId, appFallback = ""
       )
       match CloudAgents.PgStore.CredentialGrants.recordRenewalUnderLease(g, sc, leaseToken) {

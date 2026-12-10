@@ -187,6 +187,11 @@ pub func planRepos(repoUrl: in String, extraRepos: in String): RepoPlan {
   return RepoPlan(coverable = true, owner = owner, names = names, refs = refs, reason = "")
 }
 
+/// Whether two `owner/name` references name the same repository (GitHub compares them without regard to case).
+pub func sameRepoRef(a: in String, b: in String): Bool {
+  return lowerInvariant(a) == lowerInvariant(b)
+}
+
 func clip(s: in String): String {
   if s.length.toInt() > 80 {
     return s.substring(0, 80) + "..."
@@ -216,6 +221,14 @@ pub func permissionsJson(): String {
 /// The body of `POST /app/installations/{id}/access_tokens`: the repositories the
 /// token is restricted to, and the permissions. Names were validated by `planRepos`.
 pub func mintRequestJson(names: in slice[String]): String {
+  return mintRequestJsonWith(names, permissionsJson())
+}
+
+/// `mintRequestJson` with an explicit permission object (`permissions` is JSON, one of the fixed
+/// sets in this package or in `CloudAgents.HandoffPush`, never text from a request). A hand-off
+/// run's token is read-only and the end-of-run push token is write-only for that one step
+/// (docs/runner-credentials.md "Hand-off runs").
+pub func mintRequestJsonWith(names: in slice[String], permissions: in String): String {
   var acc = ""
   var first = true
   for n in names {
@@ -223,7 +236,7 @@ pub func mintRequestJson(names: in slice[String]): String {
     acc = if first { item } else { acc + "," + item }
     first = false
   }
-  return "{\"repositories\":[" + acc + "],\"permissions\":" + permissionsJson() + "}"
+  return "{\"repositories\":[" + acc + "],\"permissions\":" + permissions + "}"
 }
 
 // ─── The App JWT ─────────────────────────────────────────────────────────────
@@ -528,6 +541,18 @@ pub func tokenExpiryAcceptable(expiresAt: in String, nowSeconds: in Long): Bool 
 
 /// The grant row source of a renewal (one append-only row per token served).
 pub val renewalGrantSource = "app_token_renewal"
+
+/// The grant row source of the end-of-run push and draft pull request of a hand-off session
+/// (docs/runner-credentials.md "Hand-off runs"): one append-only row per push token minted.
+pub val pushGrantSource = "handoff_push"
+
+/// Whether a grant row of source `source` is a run's BASE grant (what the run's container was
+/// handed). A `request_secret` row, a renewal row and a push row are records of later, separate
+/// credentials of the same run and are never the base: the renewal and secret-request policies
+/// and the push decision all read the base, so a later row must not stand in for it.
+pub func isBaseGrantSource(source: in String): Bool {
+  return source != "request_secret" and source != renewalGrantSource and source != pushGrantSource
+}
 
 /// A renewal is served only when the current token has at most this long left. The runner
 /// asks 5 minutes before expiry, so there is ample room; a client that asks sooner (a loop,

@@ -107,6 +107,8 @@ new token cannot read the old token's sessions; overlap the two for as long as r
 - Organisation owners do not see a token's sessions in the UI; they are readable only through the token.
 - There is no per-token cap on sessions created or messages sent; the freeze switch and revocation are the brakes.
 - A token outlives the admin who minted it; revoke it explicitly when that person leaves.
-- Branch restriction is enforced by cloud-agents at session creation. It does not stop the agent pushing elsewhere
-  with the installation token: that is the ruleset question in `docs/rangefinder-handoff.md` decision 1.
+- Branch restriction is enforced by cloud-agents at session creation. A hand-off run's own installation token is
+  read-only, so the agent cannot push at all; cloud-agents pushes the `rf/` branch itself at the end of the run
+  (`docs/runner-credentials.md`, "Hand-off runs"). A ruleset limiting the App to `rf/*` is still worthwhile
+  defence in depth (`docs/rangefinder-handoff.md` decision 1).
 - `GET /api/sessions/{id}` is new and visible to ordinary users for their own sessions too.

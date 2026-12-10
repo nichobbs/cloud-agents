@@ -71,12 +71,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0018_run_credential_renewals", statements = runCredentialRenewalStatements()),
     PgMigration(version = "0019_run_renewal_leases", statements = runRenewalLeaseStatements()),
     PgMigration(version = "0020_tenant_github_app_isolation", statements = tenantGithubAppIsolationStatements()),
-    PgMigration(version = "0021_handoff_tokens", statements = handoffTokenStatements())
+    PgMigration(version = "0021_handoff_tokens", statements = handoffTokenStatements()),
+    PgMigration(version = "0022_handoff_push_grants", statements = handoffPushGrantStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0021_handoff_tokens"
+  return "0022_handoff_push_grants"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1310,6 +1311,18 @@ func handoffTokenStatements(): slice[String] {
     "CREATE INDEX handoff_tokens_tenant ON public.handoff_tokens (tenant_id, created_at DESC)",
     "REVOKE ALL ON public.handoff_tokens FROM PUBLIC",
     "GRANT SELECT, INSERT, UPDATE ON public.handoff_tokens TO cloudagents_app"
+  ]
+}
+
+/// Migration 0022: a grant row can record the token cloud-agents mints to push a hand-off session's
+/// branch and open its draft pull request at the end of a run (source `handoff_push`,
+/// docs/runner-credentials.md "Hand-off runs"): one append-only row per push token, written before the
+/// token is used. Privileges are unchanged: INSERT and SELECT only.
+func handoffPushGrantStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_repo_source_check",
+    "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
+      "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret', 'app_token_renewal', 'handoff_push'))"
   ]
 }
 
