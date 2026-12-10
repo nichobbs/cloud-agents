@@ -8,6 +8,7 @@ import Std.File
 import Std.Json
 import Web
 import CloudAgents.Auth
+import CloudAgents.Handoff
 import CloudAgents.Harnesses
 import CloudAgents.Ledger.Observer
 import CloudAgents.Ledger.Store
@@ -600,6 +601,17 @@ pub func createSession(req: in CreateSessionRequest): Result[CreateSessionRespon
   if not isSafeBranchName(req.branch) {
     return Err(Web.badRequest("branch is not a valid git branch name"))
   }
+  // A hand-off token (docs/handoff-token.md) may only start a session on an `rf/<ticket-key>-<slug>`
+  // branch and never inside a feature space (a space's membership is a user's, and a token is none).
+  if CloudAgents.Auth.currentHandoffTokenId().length > 0 {
+    val branchProblem = CloudAgents.Handoff.branchProblem(req.branch)
+    if branchProblem.length > 0 {
+      return Err(Web.badRequest(branchProblem))
+    }
+    if req.spaceId.length > 0 or req.area.length > 0 {
+      return Err(Web.badRequest("a hand-off token cannot create a session in a feature space"))
+    }
+  }
   if req.harness.length > 0 and not isKnownHarness(req.harness) {
     return Err(Web.badRequest("harness must be one of: " + CloudAgents.Harnesses.harnessIdsText()))
   }
@@ -662,6 +674,37 @@ pub func createSession(req: in CreateSessionRequest): Result[CreateSessionRespon
     }
   }
   return Ok(CreateSessionResponse(sessionId = sessionId))
+}
+
+/// `GET /api/sessions/{id}`: one of the caller's sessions, without its infrastructure handles
+/// (container and native session ids): enough to tell whether a run is going (`status`). 404 for
+/// an unknown or foreign session, like every other session sub-resource.
+pub func getSessionHandler(id: in String): Result[String, Web.ApiError] {
+  if id.length == 0 {
+    return Err(Web.badRequest("id is required"))
+  }
+  match CloudAgents.SessionStore.getSession(id, CloudAgents.Auth.requestScope()) {
+    case Ok(Some(s)) -> {
+      val archived = if s.isArchived == "1" then "true" else "false"
+      return Ok(
+        value = "{\"sessionId\":\"" + CloudAgents.SessionStore.jsonEscapeField(s.sessionId) + "\",\"repoUrl\":\"" +
+          CloudAgents.SessionStore.jsonEscapeField(s.repoUrl) +
+          "\",\"branch\":\"" +
+          CloudAgents.SessionStore.jsonEscapeField(s.branch) +
+          "\",\"harness\":\"" +
+          CloudAgents.SessionStore.jsonEscapeField(s.harness) +
+          "\",\"model\":\"" +
+          CloudAgents.SessionStore.jsonEscapeField(s.model) +
+          "\",\"status\":\"" +
+          CloudAgents.SessionStore.jsonEscapeField(s.status) +
+          "\",\"isArchived\":" +
+          archived +
+          "}"
+      )
+    }
+    case Ok(None) -> return Err(Web.notFound("Session not found"))
+    case Err(e) -> return Err(Web.internalError("session lookup failed: " + CloudAgents.Db.dbErrorMessage(e)))
+  }
 }
 
 /// Branch an existing session from a specified message turn into a new child session (thread).
@@ -1314,6 +1357,11 @@ pub func streamSendMessage(
   }
   if promptExceedsMaxLength(text) {
     writeStreamError(w, 400, "text is too long (max " + toString(maxPromptLen) + " bytes)")
+    return ()
+  }
+  // A hand-off token sends text only: no attachment is written to the host on its behalf.
+  if attachments.length > 0 and CloudAgents.Auth.currentHandoffTokenId().length > 0 {
+    writeStreamError(w, 400, "a hand-off token cannot send attachments")
     return ()
   }
 

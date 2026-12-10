@@ -70,12 +70,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0017_security_events_retention", statements = securityEventRetentionStatements()),
     PgMigration(version = "0018_run_credential_renewals", statements = runCredentialRenewalStatements()),
     PgMigration(version = "0019_run_renewal_leases", statements = runRenewalLeaseStatements()),
-    PgMigration(version = "0020_tenant_github_app_isolation", statements = tenantGithubAppIsolationStatements())
+    PgMigration(version = "0020_tenant_github_app_isolation", statements = tenantGithubAppIsolationStatements()),
+    PgMigration(version = "0021_handoff_tokens", statements = handoffTokenStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0020_tenant_github_app_isolation"
+  return "0021_handoff_tokens"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1285,6 +1286,31 @@ func runRenewalLeaseStatements(): slice[String] {
 /// (docs/tenant-github-apps.md "Strict isolation"). Off for every App that exists now.
 func tenantGithubAppIsolationStatements(): slice[String] {
   return ["ALTER TABLE public.tenant_github_apps ADD COLUMN strict_isolation boolean NOT NULL DEFAULT false"]
+}
+
+/// Migration 0021: hand-off service tokens (docs/handoff-token.md), the `rf_` credential a separate
+/// product holds to start and read sessions in one organisation. A GLOBAL table, like `import_tokens`:
+/// a token is resolved before any tenant is known (the token is what names the tenant), so row-level
+/// security keyed on a tenant cannot express the lookup, and `CloudAgents.PgStore.HandoffTokens`
+/// authorises every call itself (the organisation routes check the caller's role first). Only the
+/// SHA-256 of a token is stored, never the token. `expires_at` is NOT NULL and judged on the database
+/// clock. The service role may read, insert and update rows and never delete one, so a revoked or
+/// expired token stays visible in the list.
+func handoffTokenStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.handoff_tokens (" + "id text PRIMARY KEY, " +
+      "tenant_id text NOT NULL REFERENCES public.tenants (id), " +
+      "created_by text NOT NULL CHECK (created_by <> ''), " +
+      "token_hash text NOT NULL UNIQUE, " +
+      "label text NOT NULL CHECK (label <> ''), " +
+      "created_at timestamptz NOT NULL DEFAULT now(), " +
+      "last_used_at timestamptz, " +
+      "revoked_at timestamptz, " +
+      "expires_at timestamptz NOT NULL)",
+    "CREATE INDEX handoff_tokens_tenant ON public.handoff_tokens (tenant_id, created_at DESC)",
+    "REVOKE ALL ON public.handoff_tokens FROM PUBLIC",
+    "GRANT SELECT, INSERT, UPDATE ON public.handoff_tokens TO cloudagents_app"
+  ]
 }
 
 /// Migration 0012: whether a profile's sessions trust the cloned repository's own `.mcp.json`

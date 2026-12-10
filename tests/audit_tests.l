@@ -26,7 +26,7 @@ func hostileEvent(): SecurityEvent {
 // ─── The action set ──────────────────────────────────────────────────────────
 test "the action set is closed, named uniquely and round-trips through parseAction" {
   val all = allActions()
-  assertEqualInt(all.length.toInt(), 31, "every action is listed (update this count with the set)")
+  assertEqualInt(all.length.toInt(), 33, "every action is listed (update this count with the set)")
   var i = 0
   while i < all.length.toInt() {
     val name = actionName(all[i])
@@ -79,6 +79,9 @@ test "outcomes, reasons and mechanisms have fixed names" {
   assertEqual(mechanismName(parseMechanism("operator_token")), "operator_token", "operator_token")
   assertEqual(mechanismName(parseMechanism("github_oauth")), "github_oauth", "github_oauth")
   assertEqual(mechanismName(parseMechanism("import_token")), "import_token", "import_token")
+  assertEqual(mechanismName(parseMechanism("handoff_token")), "handoff_token", "handoff_token")
+  assertEqual(actionName(ActHandoffTokenCreate), "handoff_token_create", "handoff_token_create")
+  assertEqual(actionName(ActHandoffTokenRevoke), "handoff_token_revoke", "handoff_token_revoke")
   assertEqual(mechanismName(parseMechanism("maintenance_token")), "maintenance_token", "maintenance_token")
   assertEqual(mechanismName(parseMechanism("callback_token")), "callback_token", "callback_token")
   assertEqual(mechanismName(parseMechanism("open_mode")), "open_mode", "open_mode")

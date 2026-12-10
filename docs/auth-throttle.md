@@ -24,7 +24,7 @@ the global count.
 ## Behaviour
 
 - Only **credential guessing** is charged: a bad, unknown or revoked bearer, an
-  operator-token mismatch, an invalid import token, a maintenance-token denial
+  operator-token mismatch, an invalid import token, an unknown hand-off token (`rf_`), a maintenance-token denial
   (`SourceThrottle.isGuessFailure`). These are NOT charged, and are answered 401 as
   before (and recorded in the audit trail): a request with no bearer, a valid
   identity refused by policy (not whitelisted, for example a signed-in user whose
@@ -43,7 +43,7 @@ the global count.
   with no outbound validation and no negative-cache row, so they add nothing to the
   global backstop.
 - A credential the server can recognise without an outbound call still works for a
-  throttled source: the operator token, a cached GitHub token, a valid import token.
+  throttled source: the operator token, a cached GitHub token, a valid import token, a valid hand-off token.
   An uncached, genuinely valid GitHub token from a throttled source is refused until
   the window passes (users behind a shared address share a source).
 - The window is **fixed** (60 seconds from a source's first charge), so a source

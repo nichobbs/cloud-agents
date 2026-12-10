@@ -32,6 +32,8 @@ pub enum Action {
   case ActOperatorTokenUse
   case ActImportTokenCreate
   case ActImportTokenRevoke
+  case ActHandoffTokenCreate
+  case ActHandoffTokenRevoke
   case ActCredentialCreate
   case ActCredentialUpdate
   case ActCredentialDelete
@@ -67,6 +69,8 @@ pub func actionName(a: in Action): String {
     case ActOperatorTokenUse -> "operator_token_use"
     case ActImportTokenCreate -> "import_token_create"
     case ActImportTokenRevoke -> "import_token_revoke"
+    case ActHandoffTokenCreate -> "handoff_token_create"
+    case ActHandoffTokenRevoke -> "handoff_token_revoke"
     case ActCredentialCreate -> "credential_create"
     case ActCredentialUpdate -> "credential_update"
     case ActCredentialDelete -> "credential_delete"
@@ -103,6 +107,8 @@ pub func allActions(): slice[Action] {
     ActOperatorTokenUse,
     ActImportTokenCreate,
     ActImportTokenRevoke,
+    ActHandoffTokenCreate,
+    ActHandoffTokenRevoke,
     ActCredentialCreate,
     ActCredentialUpdate,
     ActCredentialDelete,
@@ -204,6 +210,8 @@ pub enum Mechanism {
   case MechOperatorToken
   case MechGitHubOAuth
   case MechImportToken
+  // The hand-off service token, `rf_` (docs/handoff-token.md).
+  case MechHandoffToken
   case MechMaintenanceToken
   case MechCallbackToken
   case MechOpenMode
@@ -217,6 +225,7 @@ pub func mechanismName(m: in Mechanism): String {
     case MechOperatorToken -> "operator_token"
     case MechGitHubOAuth -> "github_oauth"
     case MechImportToken -> "import_token"
+    case MechHandoffToken -> "handoff_token"
     case MechMaintenanceToken -> "maintenance_token"
     case MechCallbackToken -> "callback_token"
     case MechOpenMode -> "open_mode"
@@ -235,6 +244,9 @@ pub func parseMechanism(name: in String): Mechanism {
   }
   if name == "import_token" {
     return MechImportToken
+  }
+  if name == "handoff_token" {
+    return MechHandoffToken
   }
   if name == "maintenance_token" {
     return MechMaintenanceToken
@@ -450,7 +462,8 @@ pub func successDedupeKey(e: in SecurityEvent): String {
 // ─── Classifying a request's authentication ──────────────────────────────────
 /// The mechanism a request ATTEMPTED, judged from the shape of what it presented.
 /// A maintenance-prefix route is the maintenance token's; a `cai_` bearer is an
-/// import token; any other bearer is the GitHub OAuth token when OAuth is on and
+/// import token (a `rf_` hand-off bearer never reaches this: `admitRequestFull` handles it
+/// first and always as `MechHandoffToken`); any other bearer is the GitHub OAuth token when OAuth is on and
 /// the operator token otherwise; no bearer is `MechNone`. Never inspects the
 /// bearer beyond its prefix, and the prefix is not recorded.
 pub func attemptedMechanism(

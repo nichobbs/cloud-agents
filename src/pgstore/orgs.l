@@ -827,6 +827,35 @@ pub func requireGraphIngestManager(callerId: in String, tenantId: in String): Re
   return Ok(value = ())
 }
 
+/// Who may mint, list and revoke `tenantId`'s hand-off tokens (docs/handoff-token.md): an owner or
+/// admin of that ORGANISATION, or the operator (`isOperator`, which the caller derives from the
+/// authentication mechanism, never from a request value). A personal tenant is not an organisation
+/// and reads as "not found" to everyone; a plain member is refused; a non-member sees "not found".
+pub func requireHandoffTokenManager(callerId: in String, tenantId: in String, isOperator: in Bool): Result[Unit, OrgFailure] {
+  val u = openU()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val kind = tenantKind(u, tenantId, false)?
+  if kind.length == 0 or kind == "personal" {
+    commitO(u)?
+    return Err(error = NotFound(message = "organisation not found"))
+  }
+  if isOperator {
+    commitO(u)?
+    return Ok(value = ())
+  }
+  val role = activeRole(u, tenantId, callerId)?
+  commitO(u)?
+  if role.length == 0 {
+    return Err(error = NotFound(message = "organisation not found"))
+  }
+  if role != "owner" and role != "admin" {
+    return Err(error = Forbidden(message = "only an owner or admin can manage the organisation's hand-off tokens"))
+  }
+  return Ok(value = ())
+}
+
 /// An owner or admin of `tenantId` may manage its GitHub App (docs/tenant-github-apps.md);
 /// a plain member is refused, a non-member sees "not found".
 pub func requireGithubAppManager(callerId: in String, tenantId: in String): Result[Unit, OrgFailure] {

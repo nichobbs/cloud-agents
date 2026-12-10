@@ -286,6 +286,7 @@ pub func setCurrentUserId(userId: in String): Unit {
   // selects a validated organisation with setCurrentTenantId.
   threadSetData(getNamedDataSlot("cloud-agents-current-tenant"), "")
   threadSetData(getNamedDataSlot("cloud-agents-import-token"), "")
+  threadSetData(getNamedDataSlot("cloud-agents-handoff-token"), "")
   threadSetData(getNamedDataSlot("cloud-agents-request-mechanism"), "")
 }
 
@@ -300,6 +301,24 @@ pub func setCurrentImportTokenId(tokenId: in String): Unit {
 /// not authenticated by one.
 pub func currentImportTokenId(): String {
   val t = threadGetData(getNamedDataSlot("cloud-agents-import-token"))
+  if DotNetString.IsNullOrEmpty(t) {
+    return ""
+  }
+  return t
+}
+
+/// Stamp the hand-off token (`rf_`, docs/handoff-token.md) that authenticated the current
+/// request. Only the auth middleware calls this, after resolving the token and stamping its
+/// synthetic user and tenant.
+pub func setCurrentHandoffTokenId(tokenId: in String): Unit {
+  threadSetData(getNamedDataSlot("cloud-agents-handoff-token"), tokenId)
+}
+
+/// The hand-off token behind the current request, or "" when the request was not
+/// authenticated by one. Handlers read it to apply the rules that bind only that token
+/// (the branch a session must use, no attachments).
+pub func currentHandoffTokenId(): String {
+  val t = threadGetData(getNamedDataSlot("cloud-agents-handoff-token"))
   if DotNetString.IsNullOrEmpty(t) {
     return ""
   }
