@@ -413,6 +413,86 @@ containers. The API must be able to reach `api.github.com`; runners still need
 A freeze that lands between the mint and the container being created is caught by the check
 made just before creation; the run's error path then revokes the token it had minted.
 
+### Hand-off runs: a read-only agent token, and the end-of-run push
+
+A session started by an `rf_` hand-off token (`docs/handoff-token.md`; its owner is the synthetic
+`handoff:<token id>`, its branch `rf/<KEY>-<NUM>-<slug>`) is the one kind of run whose agent must not be able to
+push at all (`docs/rangefinder-handoff.md`, decision 1). Two things make that so, and together they answer
+"how is the agent kept from pushing itself" (bot issue #1434).
+
+1. **The agent's own token is read-only.** `createRunnerContainer` mints a hand-off run's repository token with
+   `HandoffPush.readOnlyPermissionsJson()`: `contents`, `pull_requests` and `checks` at `read`, `metadata` at
+   `read`, no write permission of any kind, on the session's repositories only. GitHub rejects a `git push` or a
+   pull request made with it, whatever tool the agent uses (the git credential helper, `gh`, an MCP server,
+   `curl`). A renewal mints with the permissions the run's base grant recorded
+   (`HandoffPush.renewalPermissionsJson`), so a read-only run is renewed read-only and nothing here widens a
+   token; a recorded set that is not one of the two known ones narrows to read-only. Every other run keeps
+   `permissionsJson()` exactly as before. The run's grant row records the permissions, so
+   `GET /api/sessions/{id}/credential-grants` shows them. The vault token is no way round it: a hand-off owner
+   is no user and has no vault.
+2. **cloud-agents pushes, from the API side.** After a SUCCESSFUL run (never a failed, timed out or cancelled
+   one) of a hand-off session, `pushHandoffBranch` (`src/docker_manager.l`, called next to
+   `emitRunnerCheckpoint` in both end-of-run paths) calls `CloudAgents.HandoffPushFlow.pushAndOpenDraftPr`,
+   which pushes the session's `rf/` branch and opens a DRAFT pull request. This is a new credential path and
+   follows every rule of the existing ones:
+
+   | Rule | Where |
+   |---|---|
+   | Kill switch and cancel marker, before any token exists and again once the token is minted and recorded | `Freezes.startRefusal` (which asks `Freezes.gate`, failing closed), twice |
+   | The credential policy decides | `HandoffPush.pushDecision` offers `GITHUB_TOKEN` through `RunnerCredentials.selectCredentials` against the run's own base grant (mode, harness, granted names); a `selected` profile that does not grant it is refused (`not_permitted`) |
+   | An App token or nothing | the run's own base grant must be `app_token`, and the push token is minted with `RunnerBroker.resolveRepoCredentialWith(..., requireApp = true, ...)`: the organisation's own App, then the platform App (never when the organisation is `strictIsolation`), with the same coverage rules as a run. No App, no installation, an uncovered repository or any GitHub error refuses (`no_app_token`); the vault token is never used to push |
+   | Scoped to the session's repository | the plan is the session's own repository only (`planRepos(repoUrl, "")`), which must be one the run's own token covered; GitHub is asked for `selected` repositories and the response is checked |
+   | Minimum permissions | `HandoffPush.pushPermissionsJson()`: `contents: write`, `pull_requests: write`, `metadata: read`. No workflows, no administration |
+   | Its own grant row, BEFORE the token is used | `CredentialGrants.record` with source **`handoff_push`** (migration `0022`, which widens the `repo_source` check): the name `GITHUB_TOKEN`, the one repository, the push permissions, the expiry and the digest, against the run. If the row cannot be written nothing is pushed and the token is revoked (`grant_not_recorded`) |
+   | The token is never logged or stored | it lives in this process's memory, the push container's environment and requests to `api.github.com`; the security-trail line and the grant row name no value; the push container's log is read only for marker lines, with any echoed token removed |
+   | It ends with the step | revoked at GitHub (`DELETE /installation/token`) in every outcome; at most one hour either way |
+   | One per run | a run that already has a `handoff_push` row is refused (`already_pushed`); a new message is a new run |
+
+   A `handoff_push` row (like `request_secret` and `app_token_renewal` rows) is never a run's base grant
+   (`RunnerCredentials.isBaseGrantSource`), so renewal and `request_secret` never read it as the run's mode.
+
+**What is pushed, and nothing else.** Only the session's own `rf/<KEY>-<NUM>-<slug>` branch (the shape
+`CloudAgents.Handoff.branchProblem` enforces at session creation; `HandoffPush.pushDecision` and
+`docker/handoff-push.sh` check it again): one explicit refspec `refs/heads/<branch>:refs/heads/<branch>`, no `+`,
+no `--force`, no `--all`, no `--mirror`, never the default branch. A remote branch that has moved on is reported
+as `push_rejected` and left alone. Only committed work is pushed. If the agent renamed the branch, the
+checked-out commits are pushed under the `rf/` name.
+
+**Where the git work happens.** In a short-lived container of the session's own harness image, started by the API
+after the run (`runPushContainer`, the `push` inspect mode, `docker/handoff-push.sh`, which every entrypoint hands
+over to before anything else). It has the workspace mounted READ-ONLY, no home volume (so no model login), an
+environment of only the push inputs plus the egress proxy variables, and the session's own network (a policy that
+leaves no route to GitHub cannot be pushed, and says so). The docker proxy's create-body policy applies to it like
+any runner container, so no endpoint, bind or network was added to `deploy/docker-proxy/policy.py`. The
+workspace belongs to the agent, so the script does not trust its `.git/config`, hooks or attributes: it takes the
+token into a shell variable and unsets it from the environment before it touches the agent's files; makes a fresh
+bare repository (no hooks, no template, its own global config, no system config) that borrows the workspace's
+objects and fetches the branch; and pushes from that clean repository to `https://github.com/<owner>/<repo>.git`
+with the token as an http extraheader in the environment of the one `git push` process (never argv or a config
+file). `scripts/test-handoff-push.sh` proves, against a local bare repository, that a hostile workspace's hooks,
+`core.fsmonitor`, `core.sshCommand`, credential helper and `url.insteadOf` run and redirect nothing, that no
+other git process sees the token, and that only the one branch is created. It needs git 2.32 or later in the image.
+
+**The draft pull request.** After a push, the flow reads the default branch, looks for an open pull request from
+the branch (one that exists is left as it is), and otherwise opens one with `"draft": true`. The body says it was
+opened as a draft by cloud-agents, that the agent held a read-only token, and that nothing in it is approved or
+verified. cloud-agents never marks a pull request ready, approves it or merges it; a failure to open the draft
+leaves the branch pushed and opens nothing else.
+
+**Outcome.** `PushOutcome.status` is `skipped`, `refused`, `failed`, `nothing_to_push`, `pushed_no_pr`,
+`draft_opened` or `draft_exists`. Every outcome is logged and recorded in the security trail as a
+`runner_credentials` event (`source:handoff_push`, the pull request number on success) and never fails the run.
+No endpoint returns it yet; `GET /api/sessions/{id}/handoff-summary` (the next build step) is where it should
+surface.
+
+**Not verified here.** The Docker side (`runPushContainer`, the five entrypoint hooks, the Dockerfile copies) only
+runs on a Docker host, and a `@test_module` cannot reach `CloudAgents.Docker`. The script is tested on its own
+against a local remote, and the decision and flow against fakes. The whole path against github.com with a real App
+(does GitHub accept this permission set and extraheader form, does the squid allowlist carry the push, is the
+draft honoured) is the same manual step as "Not verified without a real App". A GitHub ruleset that denies the
+App everything outside `rf/*` (#1427) remains worthwhile defence in depth: an installation token limits
+repositories, not branches, and cloud-agents cannot check that setting.
+
 ### The model-provider login
 
 `CLAUDE_CREDENTIALS_JSON` carries a refresh token and is written to the user's home volume
@@ -524,6 +604,12 @@ write-before-start grant record), `CloudAgents.PgStore.CredentialGrants` (migrat
 `createRunnerContainer`, and `CloudAgents.Audit.ActRunnerCredentials`
 (`runner_credentials`).
 
+Hand-off runs add `CloudAgents.HandoffPush` (pure: permission sets, the push decision, the refspec, the
+`handoff_push` grant row, the push container's environment and log, the pull request text and JSON),
+`CloudAgents.HandoffPushFlow` (the ordered flow over a `GitHubPort` and a `PushRunner`), the Docker side in
+`src/docker_manager.l` (`pushHandoffBranch`, `runPushContainer`, `DockerPushRunner`), `docker/handoff-push.sh`
+and migration `0022_handoff_push_grants`.
+
 The App private key is loaded by parsing the PEM's DER in Lyric and handing .NET the XML form
 (`RSA.FromXmlString`), because `RSA.ImportFromPem` takes a span that an extern binding cannot
 name. PKCS#1 (`BEGIN RSA PRIVATE KEY`, what GitHub issues) and PKCS#8 are both read.
@@ -541,6 +627,13 @@ the request body restricts repositories and permissions and that no token or JWT
 log line. Live Postgres: the grants table is append-only for the service role, the
 endpoint's authorisation, and the fail-closed record. `runner_env` tests assert that a
 no-profile run's environment contains no credential it was not granted.
+
+Hand-off runs: `tests/handoff_push_tests.l` (offline: permission sets, the decision matrix, the refspec, the grant
+row, the log parser, the container environment, the pull request JSON, the mint through a fake GitHub),
+`tests/handoff_push_flow_tests.l` (live Postgres, fake GitHub and fake push container: freeze, cancel, no App,
+vault and none base grants, the credential policy, revocation on every failure, the grant row existing before the
+token is first used, one push per run, an existing pull request, a failed draft, and that a push row never becomes
+the base grant) and `scripts/test-handoff-push.sh` (the script against a local remote).
 
 ## Follow-ups (not done here)
 

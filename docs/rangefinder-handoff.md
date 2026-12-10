@@ -1,6 +1,9 @@
 # Cloud hand-off from Rangefinder (design)
 
-Status: design for review. The `rf_` service token (decision 2, credential half) is built: see `docs/handoff-token.md`. The rest is not built. Rangefinder is the author's lens over a delivery team's tracker and
+Status: design for review. The `rf_` service token (decision 2, credential half) is built: see `docs/handoff-token.md`. The end-of-run push and draft pull request (build step 2) is built:
+the agent's own token is read-only for a hand-off run and cloud-agents pushes the `rf/` branch and opens the draft
+itself with a separate per-run token, see "Hand-off runs" in `docs/runner-credentials.md` (the Docker side is
+not verified without a Docker host and a real App). The rest is not built. Rangefinder is the author's lens over a delivery team's tracker and
 source control (`rangefinder-dev/rangefinder`); its **Hand to agent** step (`docs/handoff.md` there) cuts a git
 worktree on the person's own machine and starts their own agent, and never pushes, opens a pull request, moves a
 ticket or merges. This document is about letting that same step run a cloud-agents session instead, so the work
@@ -76,7 +79,7 @@ Rangefinder: an `AgentDispatch` port beside `AgentRuntime`, an `adapter-dispatch
 the same contract tests as the in-memory one, a `handoff.mode` of `cloud`, and the third proof status. Every port
 method that writes takes the signed-in person as `actor`, as its architecture requires.
 
-cloud-agents: the `rf_` token and its route allowlist, an end-of-run push of the `rf/` branch (or, failing that, a documented ruleset requirement), a
+cloud-agents: the `rf_` token and its route allowlist (built), an end-of-run push of the `rf/` branch and draft pull request (built, with a read-only agent token; the ruleset in #1427 stays as defence in depth), a
 `draft` default for pull requests it opens (a per-profile setting, on unless an owner turns it off) with the
 end-of-run opener described above, a
 `GET /api/sessions/{id}/handoff-summary` that returns the branch, the commit count, the ledger summary and the chain

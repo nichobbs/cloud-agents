@@ -535,6 +535,18 @@ pub func revokeToken(port: in GitHubPort, token: in String): Result[Unit, String
 pub func mintForRepos(
   port: in GitHubPort, cfg: in AppConfig, plan: in CloudAgents.RunnerCredentials.RepoPlan, nowSeconds: in Long
 ): MintOutcome {
+  return mintForReposWith(port, cfg, plan, CloudAgents.RunnerCredentials.permissionsJson(), nowSeconds)
+}
+
+/// `mintForRepos` with an explicit permission object (JSON), for the hand-off paths that need a
+/// narrower or different set than a normal run's (docs/runner-credentials.md "Hand-off runs").
+pub func mintForReposWith(
+  port: in GitHubPort,
+  cfg: in AppConfig,
+  plan: in CloudAgents.RunnerCredentials.RepoPlan,
+  permissions: in String,
+  nowSeconds: in Long
+): MintOutcome {
   if not plan.coverable or plan.names.length.toInt() == 0 {
     return failed("not_covered", plan.reason)
   }
@@ -571,7 +583,7 @@ pub func mintForRepos(
     index = index + 1
   }
   val mintPath = "/app/installations/" + installationId + "/access_tokens"
-  val reply = match port.post(mintPath, jwt, CloudAgents.RunnerCredentials.mintRequestJson(plan.names)) {
+  val reply = match port.post(mintPath, jwt, CloudAgents.RunnerCredentials.mintRequestJsonWith(plan.names, permissions)) {
     case Ok(body) -> body
     case Err(e) -> {
       val status = CloudAgents.GitHubApi.httpStatusOf(e)

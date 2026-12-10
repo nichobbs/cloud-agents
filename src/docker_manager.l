@@ -13,6 +13,9 @@ import CloudAgents.NetworkPolicy
 import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.Sessions
 import CloudAgents.GitHubApp
+import CloudAgents.Handoff
+import CloudAgents.HandoffPush
+import CloudAgents.HandoffPushFlow
 import CloudAgents.RunnerBroker
 import CloudAgents.RunnerCredentials
 import CloudAgents.PgStore.WebSessions
@@ -349,9 +352,12 @@ pub async func createRunnerContainer(
       None
     }
   }
-  val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredential(
+  // The agent of a hand-off session (an `rf_` token's synthetic owner) never holds a write token:
+  // its repository token is read-only, and cloud-agents pushes the branch itself at the end of
+  // the run (CloudAgents.HandoffPushFlow, docs/runner-credentials.md "Hand-off runs").
+  val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredentialWith(
     CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
-    CloudAgents.Repository.nowMillisLong() / 1000.toLong()
+    CloudAgents.HandoffPush.runPermissionsJson(routeScope.userId), CloudAgents.Repository.nowMillisLong() / 1000.toLong()
   )
   var appTokenInUse = false
   var vaultRepoCredential = false
@@ -1038,6 +1044,61 @@ func writeBackClaudeLogin(sessionId: in String, harness: in String, userId: in S
   }
 }
 
+/// The end-of-run push of a hand-off session's branch and its draft pull request (docs/rangefinder-handoff.md
+/// decision 1, docs/runner-credentials.md "Hand-off runs"). Called after a SUCCESSFUL run only, and only
+/// does anything for a session owned by an `rf_` token's synthetic owner. The agent's own token is
+/// read-only (createRunnerContainer), so this is the only place the branch is pushed. It never fails the
+/// run: every refusal and failure is returned by the flow, logged and recorded in the security trail. A
+/// plain sync func (no `await`, so #6249-safe). The decisions are all in the pure
+/// `CloudAgents.HandoffPush` and the tested `CloudAgents.HandoffPushFlow`; this only supplies the real
+/// GitHub, the real Docker runner and the configured Apps (Docker-dependent, so not unit-tested).
+func pushHandoffBranch(
+  repoUrl: in String,
+  branch: in String,
+  sessionId: in String,
+  harness: in String,
+  profileId: in String,
+  userId: in String,
+): Unit {
+  if not CloudAgents.Handoff.isHandoffUserId(userId) {
+    return ()
+  }
+  val sc = match CloudAgents.SessionStore.sessionRouteScope(sessionId) {
+    case Ok(Some(v)) -> v
+    case Ok(None) -> {
+      println("WARNING: hand-off push skipped: no route for session " + sessionId)
+      return ()
+    }
+    case Err(e) -> {
+      println("WARNING: hand-off push skipped for session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      return ()
+    }
+  }
+  val tenantApp = match CloudAgents.RunnerBroker.loadTenantApp(sc) {
+    case Ok(t) -> t
+    case Err(msg) -> {
+      println("WARNING: hand-off push skipped for session " + sessionId + ": " + msg)
+      return ()
+    }
+  }
+  val appConfig = match CloudAgents.GitHubApp.configFromEnv() {
+    case Ok(c) -> c
+    case Err(msg) -> {
+      println("WARNING: GitHub App configuration is unusable: " + msg)
+      None
+    }
+  }
+  val runner = DockerPushRunner(sessionId = sessionId, harness = harness, userId = userId, profileId = profileId)
+  val result = CloudAgents.HandoffPushFlow.pushAndOpenDraftPr(
+    CloudAgents.GitHubApp.RealGitHubPort(), runner, tenantApp, appConfig, sc, sessionId, repoUrl, branch,
+    CloudAgents.Repository.nowMillisLong() / 1000.toLong()
+  )
+  println(
+    "hand-off push: session=" + sessionId + " status=" + result.status + " code=" + result.code +
+      (if result.prNumber.length > 0 { " pr=" + result.prNumber } else { "" })
+  )
+}
+
 func emitRunnerCheckpoint(
   sessionId: in String,
   harness: in String,
@@ -1687,6 +1748,7 @@ pub func streamSessionMessage(
     renewRunHeartbeat(sessionId, userId)
     writeBackClaudeLogin(sessionId, harness, userId)
     emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs)
+    pushHandoffBranch(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }
   // Failure path: no final flush is attempted here (#497). runSessionMessageAsync
@@ -1912,6 +1974,7 @@ pub func runSessionMessageBlocking(
     renewRunHeartbeat(sessionId, userId)
     writeBackClaudeLogin(sessionId, harness, userId)
     emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs)
+    pushHandoffBranch(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }
   return Err(error = cell.error)
@@ -1976,6 +2039,154 @@ pub func deleteWorkspaceVolume(userId: in String, sessionId: in String): Result[
   }
   val _ = processStart("docker", CloudAgents.DockerPolicy.volumeRmArgs(name))
   return Ok(value = ())
+}
+
+// ─── Hand-off push (short-lived push container) ──────────────────────────────
+// Wall-clock cap for one push container: a local fetch and one `git push` of a branch.
+val pushWallClockCapMs = 180000
+
+/// Real `CloudAgents.HandoffPushFlow.PushRunner`: the session's own harness image run in the `push`
+/// inspect mode against the session's workspace volume (docs/runner-credentials.md "Hand-off runs").
+pub record DockerPushRunner {
+  pub sessionId: String
+  pub harness: String
+  pub userId: String
+  pub profileId: String
+}
+
+impl PushRunner for DockerPushRunner {
+  func runPush(token: in String, repoRef: in String, branch: in String, base: in String): Result[String, String] {
+    return runPushContainer(sessionId, harness, userId, profileId, token, repoRef, branch, base)
+  }
+}
+
+/// Run `docker/handoff-push.sh` (through the harness image's `push` inspect mode) and return its log.
+///
+/// Least privilege, narrower than a run: the image is the session's own; the only bind is the
+/// workspace volume READ-ONLY (no home volume, so no CLI login is mounted); the environment is only
+/// `CloudAgents.HandoffPush.pushEnvs` plus the egress proxy variables of the session's network policy
+/// (no run credential, no callback token); the network is the session's own policy network, because
+/// a push needs github.com, and a session whose policy leaves no route cannot be pushed (the reason is
+/// returned and nothing is run). The docker proxy's create-body policy applies to it like to any runner
+/// container. The token is in the environment only; the script takes it into a shell variable and
+/// unsets it before it touches the agent's repository.
+pub func runPushContainer(
+  sessionId: in String,
+  harness: in String,
+  userId: in String,
+  profileId: in String,
+  token: in String,
+  repoRef: in String,
+  branch: in String,
+  base: in String,
+): Result[String, String] {
+  val policy = match CloudAgents.Repository.profileNetworkPolicy(CloudAgents.Pg.personalScope(userId), profileId) {
+    case Ok(p) -> p
+    case Err(e) -> return Err(error = "Failed to resolve network policy: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  val networkMode = CloudAgents.NetworkPolicy.networkModeForPolicy(policy)
+  if networkMode == "none" {
+    return Err(error = "the session's network policy leaves no route to GitHub (policy none, or no runner network is configured), so its branch cannot be pushed")
+  }
+  val fullNetProblem = CloudAgents.NetworkPolicy.fullNetworkProblem(policy)
+  if fullNetProblem.length > 0 {
+    return Err(error = fullNetProblem)
+  }
+  var envs = CloudAgents.HandoffPush.pushEnvs(token, repoRef, branch, base)
+  val proxyEnv = CloudAgents.NetworkPolicy.proxyEnvForPolicy(policy)
+  var pi = 0
+  while pi < proxyEnv.length {
+    envs = envs.append(proxyEnv[pi])
+    pi = pi + 1
+  }
+  val dnsServers = CloudAgents.NetworkPolicy.runnerDnsServers(policy)
+  val cell = ResultCell(isSuccess = false, output = "", error = "")
+  val t = taskRun({ -> runPushContainerAsync(sessionId, harness, userId, envs, networkMode, dnsServers, cell) })
+  val pollMs = 500
+  var elapsedPollMs = 0
+  var finished = false
+  var heartbeatMs = 0
+  while not finished and elapsedPollMs <= pushWallClockCapMs {
+    finished = taskWaitMs(t, pollMs)
+    elapsedPollMs = elapsedPollMs + pollMs
+    // The push runs inside the run (before its end is recorded): keep that run's heartbeat alive.
+    heartbeatMs = heartbeatMs + pollMs
+    if heartbeatMs >= CloudAgents.SessionStore.runHeartbeatIntervalMs {
+      heartbeatMs = 0
+      renewRunHeartbeat(sessionId, userId)
+    }
+  }
+  if not finished {
+    if cell.containerId.length > 0 {
+      val _ = terminateSessionContainer(cell.containerId)
+    }
+    return Err(error = "Push container timed out after " + toString(pushWallClockCapMs / 1000) + " seconds")
+  }
+  if cell.isSuccess {
+    return Ok(value = cell.output)
+  }
+  return Err(error = cell.error)
+}
+
+/// create, start, wait, logs, remove: the same chain and the same lyric-lang#6249 discipline as
+/// runInspectContainerAsync (the container id lives in `cell.containerId`, a fresh client per step,
+/// each awaited Result consumed straight after its own await). The container id is never persisted to
+/// the session row, so a push cannot be confused with, or cancelled as, the session's active run.
+async func runPushContainerAsync(
+  sessionId: in String,
+  harness: in String,
+  userId: in String,
+  envs: in slice[String],
+  networkMode: in String,
+  dnsServers: in slice[String],
+  cell: in ResultCell,
+): Unit {
+  val binds: slice[String] = [CloudAgents.Db.workspaceVolumeBindFor(userId, sessionId) + ":ro"]
+  val image = CloudAgents.Harnesses.imageForHarness(harness)
+  match await createContainerWithNetworkAndDns(dockerClient(), image, envs, binds, networkMode, dnsServers) {
+    case Ok(id) -> {
+      cell.containerId = id.toString()
+    }
+    case Err(e) -> {
+      cell.isSuccess = false
+      cell.error = "Docker API error creating push container from image '" + image + "': " +
+        CloudAgents.DockerPolicy.formatDockerError(e.message, e.details)
+      return ()
+    }
+  }
+
+  match await startRunnerContainer(dockerClient(), cell.containerId) {
+    case Ok(_) -> ()
+    case Err(msg) -> {
+      cell.isSuccess = false
+      cell.error = msg
+      await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+      return ()
+    }
+  }
+
+  match await waitForContainer(dockerClient(), cell.containerId) {
+    case Ok(_) -> ()
+    case Err(msg) -> {
+      cell.isSuccess = false
+      cell.error = msg
+      await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
+      return ()
+    }
+  }
+
+  match await getRunnerLogs(dockerClient(), cell.containerId) {
+    case Ok(logs) -> {
+      cell.isSuccess = true
+      cell.output = logs
+    }
+    case Err(msg) -> {
+      cell.isSuccess = false
+      cell.error = msg
+    }
+  }
+
+  await cleanupRunnerContainer(dockerClient(), cell.containerId, sessionId, userId)
 }
 
 // ─── Workspace inspector (short-lived inspect containers) ────────────────────
