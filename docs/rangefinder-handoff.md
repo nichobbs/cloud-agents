@@ -1,6 +1,6 @@
 # Cloud hand-off from Rangefinder (design)
 
-Status: design for review. Nothing here is built. Rangefinder is the author's lens over a delivery team's tracker and
+Status: design for review. The `rf_` service token (decision 2, credential half) is built: see `docs/handoff-token.md`. The rest is not built. Rangefinder is the author's lens over a delivery team's tracker and
 source control (`rangefinder-dev/rangefinder`); its **Hand to agent** step (`docs/handoff.md` there) cuts a git
 worktree on the person's own machine and starts their own agent, and never pushes, opens a pull request, moves a
 ticket or merges. This document is about letting that same step run a cloud-agents session instead, so the work

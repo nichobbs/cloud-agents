@@ -131,7 +131,7 @@ test "Test migration 0014 applies and records its version" {
     return
   }
   migrate()
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0020_tenant_github_app_isolation", "0020 is the latest migration")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0021_handoff_tokens", "0021 is the latest migration")
   val conn = serviceConn()
   defer {
     conn.close()

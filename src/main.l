@@ -24,6 +24,9 @@ import CloudAgents.Pg.Startup
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.Imports
+import CloudAgents.PgStore.HandoffTokens
+import CloudAgents.Handoff
+import CloudAgents.HandoffHandlers
 import CloudAgents.PgStore.Reencrypt
 import CloudAgents.ImportHandlers
 import CloudAgents.Orgs
@@ -331,6 +334,59 @@ pub func admitRequestFull(
       }
       case Err(e) -> {
         println("ERROR: could not resolve an import token: " + CloudAgents.Db.dbErrorMessage(e))
+        return Some(value = Web.internalError("database unavailable"))
+      }
+    }
+  }
+  // A hand-off token (docs/handoff-token.md) acts in one organisation as no user, and only on the
+  // session routes `CloudAgents.Handoff.classifyRoute` lists. The tenant comes from the token alone: an
+  // `X-CloudAgents-Org` header is never read for it. Resolved first, so a guess on any route is a
+  // credential-guessing failure (charged to the source), and a genuine token used off its routes is
+  // attributable to it in the audit trail.
+  if bearer.startsWith(CloudAgents.Handoff.tokenPrefix) {
+    match CloudAgents.PgStore.HandoffTokens.resolveHandoffTokenState(bearer) {
+      case Ok(HandoffResolved(p)) -> {
+        val handoffUser = CloudAgents.Handoff.userIdFor(p.tokenId)
+        CloudAgents.Auth.setCurrentUserId(handoffUser)
+        CloudAgents.Auth.setCurrentTenantId(p.tenantId)
+        CloudAgents.Auth.setCurrentHandoffTokenId(p.tokenId)
+        CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(CloudAgents.Audit.MechHandoffToken))
+        match CloudAgents.HandoffHandlers.requestRefusal(method, path, p.tokenId, p.tenantId) {
+          case Some(e) -> return Some(value = e)
+          case None -> ()
+        }
+        CloudAgents.SecurityEvents.recordAuthSuccess(CloudAgents.Audit.MechHandoffToken, handoffUser, p.tenantId, "token:" + p.tokenId)
+        return None
+      }
+      case Ok(HandoffExpired(tokenId)) -> {
+        // A genuine credential whose lifetime ended: refused and recorded, but not a guess, so the
+        // source is not charged.
+        return failedAuthRefusal(
+          CloudAgents.Audit.MechHandoffToken,
+          CloudAgents.Audit.RsNotAllowed,
+          "token:" + tokenId + ":expired",
+          path,
+          "this hand-off token has expired; ask an organisation owner or admin for a new one",
+          false
+        )
+      }
+      case Ok(HandoffRevoked(tokenId)) -> {
+        return failedAuthRefusal(
+          CloudAgents.Audit.MechHandoffToken,
+          CloudAgents.Audit.RsNotAllowed,
+          "token:" + tokenId + ":revoked",
+          path,
+          "this hand-off token has been revoked; ask an organisation owner or admin for a new one",
+          false
+        )
+      }
+      case Ok(HandoffUnknown) -> {
+        return failedAuthRefusal(
+          CloudAgents.Audit.MechHandoffToken, CloudAgents.Audit.RsInvalid, "", path, "unknown hand-off token", true
+        )
+      }
+      case Err(e) -> {
+        println("ERROR: could not resolve a hand-off token: " + CloudAgents.Db.dbErrorMessage(e))
         return Some(value = Web.internalError("database unavailable"))
       }
     }
@@ -1276,6 +1332,47 @@ record RouteRevokeImportToken {
 impl Web.Handler for RouteRevokeImportToken {
   func handle(req: in Web.Request): Web.Response {
     return unitResp(CloudAgents.ImportHandlers.revokeImportTokenHandler(pparam(req, "tid")))
+  }
+}
+
+// ─── CloudAgents.HandoffHandlers routes (handoff.l) ─────────────────────────
+record RouteListHandoffTokens {
+}
+
+impl Web.Handler for RouteListHandoffTokens {
+  func handle(req: in Web.Request): Web.Response {
+    return noStore(jsonStringResp(CloudAgents.HandoffHandlers.listHandoffTokensHandler(pparam(req, "oid"))))
+  }
+}
+
+record RouteCreateHandoffToken {
+}
+
+impl Web.Handler for RouteCreateHandoffToken {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.HandoffHandlers.CreateHandoffTokenRequest.fromJson(CloudAgents.HandoffHandlers.patchMissingTtlDays(req.body)) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return noStore(jsonStringResp(CloudAgents.HandoffHandlers.createHandoffTokenHandler(pparam(req, "oid"), decoded)))
+  }
+}
+
+record RouteRevokeHandoffToken {
+}
+
+impl Web.Handler for RouteRevokeHandoffToken {
+  func handle(req: in Web.Request): Web.Response {
+    return unitResp(CloudAgents.HandoffHandlers.revokeHandoffTokenHandler(pparam(req, "oid"), pparam(req, "tid")))
+  }
+}
+
+record RouteGetSession {
+}
+
+impl Web.Handler for RouteGetSession {
+  func handle(req: in Web.Request): Web.Response {
+    return noStore(jsonStringResp(CloudAgents.Handlers.getSessionHandler(pparam(req, "id"))))
   }
 }
 
@@ -3244,6 +3341,7 @@ pub func main(): Unit {
   // Register session routes. NOTE: POST /api/sessions/{id}/messages is NOT here
   // — it's a streaming route registered in the StreamingRoutes table below.
   router = Web.addGet(router, "/api/sessions", RouteListSessions())
+  router = Web.addGet(router, "/api/sessions/{id}", RouteGetSession())
   router = Web.addPost(router, "/api/sessions", RouteCreateSession())
   router = Web.addPost(router, "/api/sessions/{id}/branch", RouteBranchSession())
   router = Web.addDelete(router, "/api/sessions/{id}", RouteDeleteSession())
@@ -3337,6 +3435,9 @@ pub func main(): Unit {
   router = Web.addPost(router, "/api/imports/tokens", RouteCreateImportToken())
   router = Web.addDelete(router, "/api/imports/tokens/{tid}", RouteRevokeImportToken())
   router = Web.addDelete(router, "/api/imports/tombstones/{ccr}", RouteClearImportTombstone())
+  router = Web.addGet(router, "/api/orgs/{oid}/handoff-tokens", RouteListHandoffTokens())
+  router = Web.addPost(router, "/api/orgs/{oid}/handoff-tokens", RouteCreateHandoffToken())
+  router = Web.addDelete(router, "/api/orgs/{oid}/handoff-tokens/{tid}", RouteRevokeHandoffToken())
   router = Web.addGet(router, "/api/security-events", RouteListSecurityEvents())
   router = Web.addGet(router, "/api/security-events/detections", RouteSecurityEventDetections())
   router = Web.addGet(router, "/api/admin/freeze", RouteFreezeStatus())

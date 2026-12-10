@@ -39,6 +39,7 @@ TTL is the lifetime the secret has on its own. "Automated" says what the code do
 | Tenant GitHub App keys (`tenant_github_apps`) | org owner / admin | database, encrypted under `ENCRYPTION_KEY`; set with `POST /api/orgs/{id}/github-app` (docs/tenant-github-apps.md) | until the owner rotates it | generate a new key in the App's settings, `POST` it (replaces the old atomically), then delete the old key at GitHub | revoke the key at GitHub, then `DELETE` the App | covered by `--reencrypt` for the at-rest key; the App key itself is rotated by the owner |
 | Tenant graph-ingest tokens (`tenant_graph_ingest_tokens`) | org owner / admin | database, encrypted under `ENCRYPTION_KEY`; set with `POST /api/orgs/{id}/graph-ingest-token` | per platform key | set the new token (replaces the old atomically), then revoke the old at the platform, runbook G | as above, for that tenant | covered by `--reencrypt` for the at-rest key; the token itself is rotated by the owner |
 | Import tokens (`cai_...`, `import_tokens`) | each user, per tenant | the importer (a claude.ai scheduled task's network secret); hash in the database | **30 days** by default (`CLOUDAGENTS_IMPORT_TOKEN_TTL_DAYS`, 1 to 365) | create a new token, give it to the importer, revoke the old, runbook H | import routes only (`/api/imports/claude/*`) for one user in one tenant: can add findings to that user's inbox, cannot read sessions or start runs | expiry judged on the database clock, refusal recorded, the page lists the expiry: **automated**; swapping the importer's secret: manual |
+| Hand-off tokens (`rf_...`, `handoff_tokens`) | each organisation | the integrating product (Rangefinder's network secret); hash in the database | **30 days** by default (`ttlDays` 1 to 90 on mint), at most 5 live per organisation (`CLOUDAGENTS_HANDOFF_MAX_TOKENS_PER_ORG`) | mint a new token, give it to the integrator, revoke the old, runbook I | the listed session routes for one organisation, as no user, own sessions only (`docs/handoff-token.md`) | expiry judged on the database clock, refusal recorded, the listing shows the expiry: **automated**; swapping the integrator's secret: manual |
 | `CLOUDAGENTS_IMPORT_TOKEN` | the importer's copy of an import token | the importer's environment | same as the token | same as H | same as above | manual |
 | Browser session ids (`web_sessions`) | each user | an HttpOnly cookie; the database holds only the SHA-256 | 12 hours absolute, 2 hours idle (`docs/browser-sessions.md`) | not rotated: sign out, or the user/operator revokes; a changed `ENCRYPTION_KEY` with no previous key makes sessions unreadable and ends them | one user's session until it ends | automated expiry; their stored GitHub token is covered by `--reencrypt` |
 | MCP callback tokens | each run | random per run, only the hash is stored, cleared at run end, cancel and freeze | the run | nothing to rotate | one session's callback routes, until the run ends | automated |
@@ -77,6 +78,10 @@ Not secrets, so not listed: key ids, public handles (`web_sessions.public_id`), 
   use. An expired token is refused with a security event (actor `token:<id>:expired`, mechanism
   `import_token`, reason `not_allowed`) and is **not** charged to the source's failed-authentication
   budget: it is a genuine credential that ended, like an ended browser session, not a guess.
+
+- **Hand-off tokens** carry `expires_at` (30 days by default, 90 at most) judged the same way. An expired or
+  revoked token is refused 401 with a security event (mechanism `handoff_token`, actor `token:<id>:expired` or
+  `:revoked`) and is not charged to the source's budget; an unknown `rf_` token is a charged guess.
 
 ## `--reencrypt`
 
@@ -224,6 +229,16 @@ A token that is not rotated stops working at its expiry (30 days by default; the
 Tokens that existed when migration `0013` ran were given 90 days from that moment, so nothing is
 immortal and nothing broke on upgrade day.
 
+### I. Hand-off tokens
+
+1. `POST /api/orgs/{id}/handoff-tokens` (owner or admin, or the operator token): mint a new token; copy it once.
+2. Give it to the integrator (Rangefinder's network secret).
+3. Wait for sessions in flight under the old token to finish (a token reads only the sessions it created), then
+   `DELETE /api/orgs/{id}/handoff-tokens/{tokenId}` the old one.
+
+At most 5 tokens are live per organisation, so an overlap needs a free slot. A token not rotated stops working at its
+expiry (30 days by default). See `docs/handoff-token.md`.
+
 ## Testing a rotation end to end
 
 `scripts/test-rotation.sh` builds the API and exercises a rotation against a scratch Postgres
@@ -236,7 +251,8 @@ database, without Docker:
   them, the previous key is removed and they still read.
 
 CI runs the offline unit suites (`token_rotation_tests`, `reencrypt_plan_tests`, `crypto_tests`) and
-the live-Postgres suites (`reencrypt_live_tests`, `claude_import_store_tests`).
+the live-Postgres suites (`reencrypt_live_tests`, `claude_import_store_tests`, `handoff_store_tests`,
+`handoff_admission_tests`).
 
 ## Decisions taken
 
