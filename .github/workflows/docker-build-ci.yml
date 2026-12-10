@@ -60,6 +60,7 @@ on:
       - 'docker/settings.json.template'
       - 'docker/settings-callbacks.json.template'
       - 'docker/branch-policy-rules.md'
+      - 'docker/branch-policy-handoff.md'
       - 'docker/session-tools-guide.md'
       - 'scripts/test-entrypoint-privsep.sh'
       - '.github/workflows/docker-build-ci.yml'

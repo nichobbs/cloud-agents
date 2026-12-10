@@ -16,6 +16,14 @@ render_branch_policy() {
     local ws="${2:-.}"
     local src="${BRANCH_POLICY_SRC:-/etc/cloud-agents/branch-policy-rules.md}"
 
+    # A run started from a hand-off (the API sets CLOUD_AGENTS_HANDOFF=1, nothing the agent controls) holds a
+    # read-only token and cloud-agents pushes its branch itself, so the usual "rename the branch and push"
+    # policy would only waste turns and end in 403s (#1440): it gets the hand-off variant instead.
+    if [ "${CLOUD_AGENTS_HANDOFF:-}" = "1" ]; then
+        local handoff_src="${BRANCH_POLICY_HANDOFF_SRC:-/etc/cloud-agents/branch-policy-handoff.md}"
+        [ -f "$handoff_src" ] && src="$handoff_src"
+    fi
+
     [ -f "$src" ] || return 0
 
     case "$harness" in

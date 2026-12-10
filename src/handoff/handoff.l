@@ -191,6 +191,7 @@ pub enum HandoffRoute {
   case HtCredentialGrants
   case HtLedger
   case HtLedgerEntry
+  case HtHandoffSummary
 }
 
 /// A request classified against the allowlist; `sessionId` is the `{id}` path segment ("" for
@@ -210,6 +211,7 @@ pub func routeName(r: in HandoffRoute): String {
     case HtCredentialGrants -> "credential_grants"
     case HtLedger -> "ledger"
     case HtLedgerEntry -> "ledger_entry"
+    case HtHandoffSummary -> "handoff_summary"
   }
 }
 
@@ -242,6 +244,7 @@ func noMatch(): HandoffRouteMatch {
 ///   GET  /api/sessions/{id}
 ///   GET  /api/sessions/{id}/events
 ///   GET  /api/sessions/{id}/credential-grants
+///   GET  /api/sessions/{id}/handoff-summary
 ///   GET  /api/sessions/{id}/ledger
 ///   GET  /api/sessions/{id}/ledger/entries/{eid}
 ///
@@ -277,6 +280,9 @@ pub func classifyRoute(method: in String, path: in String): HandoffRouteMatch {
     }
     if action == "credential-grants" {
       return HandoffRouteMatch(route = HtCredentialGrants, sessionId = sid)
+    }
+    if action == "handoff-summary" {
+      return HandoffRouteMatch(route = HtHandoffSummary, sessionId = sid)
     }
     if action == "ledger" {
       return HandoffRouteMatch(route = HtLedger, sessionId = sid)

@@ -210,6 +210,13 @@ fi
 CODEX_BRANCH_INSTRUCTION="BRANCH POLICY: Before making any changes, rename the current branch using: git branch -m codex/<short-description>. Push with: git push -u origin <branch-name>. Never work on the starting branch.
 
 "
+# A run started from a hand-off holds a read-only token and cloud-agents pushes its branch itself (#1440):
+# stay on the checked-out rf/ branch, commit, and never push or open a pull request.
+if [ "${CLOUD_AGENTS_HANDOFF:-}" = "1" ]; then
+    CODEX_BRANCH_INSTRUCTION="BRANCH POLICY: This session was started from a hand-off. Stay on the branch that is already checked out (rf/...); do not rename it and do not switch branches. Commit your work on it: only committed work is kept. Do NOT run git push and do not open a pull request: your GitHub token is read-only on purpose, and cloud-agents pushes the branch and opens a draft pull request itself when your run ends.
+
+"
+fi
 # Session-visibility conventions (docker/session-tools-guide.md) — Codex
 # can't discover a rules file (see above), so a condensed version rides the
 # same prompt prefix: the session-ledger conventions (or, without the

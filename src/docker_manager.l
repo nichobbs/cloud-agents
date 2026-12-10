@@ -167,6 +167,12 @@ pub async func createRunnerContainer(
     CloudAgents.Db.workspaceVolumeBindFor(userId, sessionId),
     CloudAgents.Db.homeVolumeBindFor(userId, harness)
   ]
+  // A run of a hand-off session (an `rf_` token's session) holds a read-only token and cloud-agents pushes its
+  // branch itself, so the branch policy it is given says "stay on the branch, commit, do not push" instead of
+  // "rename and push" (#1440, docs/runner-credentials.md "Hand-off runs"). The API sets this; the agent cannot.
+  if CloudAgents.Handoff.isHandoffUserId(userId) {
+    envs = envs.append("CLOUD_AGENTS_HANDOFF=1")
+  }
 
   // A ledger observer (docs/session-ledger.md §10) runs with a fixed, minimal
   // surface whatever its profile grants: only the two observer tools, no

@@ -454,11 +454,15 @@ sessions without a browser session or the operator token. Minted, listed and rev
 operator) under `/api/orgs/{id}/handoff-tokens` (`CloudAgents.HandoffHandlers`, `CloudAgents.PgStore.HandoffTokens`,
 migration `0021`): SHA-256 only, shown once, 30 days by default (90 at most), 5 live per organisation
 (`CLOUDAGENTS_HANDOFF_MAX_TOKENS_PER_ORG`). It authenticates only the routes in `CloudAgents.Handoff.classifyRoute`
-(create session on an `rf/<ticket-key>-<slug>` branch, send, get, events, credential-grants, ledger reads), acts in its
+(create session on an `rf/<ticket-key>-<slug>` branch, send, get, events, credential-grants, ledger reads, handoff-summary), acts in its
 own tenant as the synthetic owner `handoff:<token id>` (so it sees only sessions it created), and every other route is 403
 (maintenance 401). Run starts still pass `Freezes.gate` and `RunnerCredentials.selectCredentials`; an unknown `rf_` is a
 charged guess, an expired or revoked one is refused and recorded but not charged. A token is no user, so a run it starts
-gets no vault model credentials (a known residual). Add a route to the list only with its own test.
+gets no vault model credentials (a known residual). Add a route to the list only with its own test. `GET /api/sessions/{id}/handoff-summary`
+(`CloudAgents.HandoffSummary` pure, `CloudAgents.HandoffSummaryHandlers`, `handoff_push_outcomes` migration `0023`) is the one bounded
+response Rangefinder reads after a run: branch, whether it was pushed, the draft PR, commits ahead, the ledger summary, the capture chain
+check, run status and credential grants (names only). Everything in it is labelled "captured by the runner": it counts for nothing in a
+ready condition, whatever it says.
 
 ## Provenance capture (Testamur §4.1 / ADR-0004; audit WP4)
 

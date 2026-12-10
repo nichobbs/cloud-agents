@@ -21,6 +21,7 @@ import CloudAgents.Freeze
 import CloudAgents.GitHubApp
 import CloudAgents.Handoff
 import CloudAgents.HandoffPush
+import CloudAgents.HandoffSummary
 import CloudAgents.HandoffPushFlow
 import CloudAgents.KeyCache
 import CloudAgents.Pg
@@ -28,6 +29,7 @@ import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.Freezes
+import CloudAgents.PgStore.HandoffPushOutcomes
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.SecurityEvents
 import CloudAgents.PgStore.Tenancy
@@ -92,6 +94,24 @@ func ownerScalar(statement: in String, params: in slice[String]): String {
   val conn = ownerConn()
   defer {
     conn.close()
+  }
+  val rows = match conn.query(LyricDb.sql(statement), params) {
+    case Ok(r) -> r
+    case Err(e) -> panic("owner query failed: " + e.message)
+  }
+  return LyricDb.dbGetString(rows[0], "v")
+}
+
+/// Like `ownerScalar`, but inside one tenant: the table owner is bound by forced
+/// row security, so a query on a tenant table sees nothing without this.
+func ownerScalarIn(tenant: in String, statement: in String, params: in slice[String]): String {
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  match conn.query(LyricDb.sql("SELECT set_config('app.current_tenant', @p0, false) AS v"), [tenant]) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("owner set_config failed: " + e.message)
   }
   val rows = match conn.query(LyricDb.sql(statement), params) {
     case Ok(r) -> r
@@ -703,4 +723,109 @@ test "if the draft pull request cannot be opened the branch stays pushed, nothin
   assertEqualInt(trace.read("prposts").length.toInt(), 1, "one attempt, a draft")
   assertTrue(trace.read("prbody").contains("\"draft\":true"), "it was a draft")
   assertTrue(revokedOnce(), "revoked")
+}
+
+// ─── The kept outcome (docs/handoff-token.md "The hand-off summary") ──────────
+func keptOutcome(w: in World): CloudAgents.HandoffSummary.PushView {
+  return match CloudAgents.PgStore.HandoffPushOutcomes.latestOutcome(w.sessionId, w.sc) {
+    case Ok(v) -> v
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "the outcome of the push is kept: the draft pull request, its number and address, the commits and the run" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  assertFalse(keptOutcome(w).recorded, "nothing before the step")
+  assertEqual(push(w).status, "draft_opened", "the push")
+  val k = keptOutcome(w)
+  assertTrue(k.recorded, "kept")
+  assertEqual(k.status, "draft_opened", "status")
+  assertEqual(k.prNumber, "7", "the pull request number")
+  assertEqual(k.prUrl, "https://github.com/acme/web/pull/7", "its address")
+  assertEqual(k.sha, goodSha, "the pushed commit")
+  assertEqualInt(k.commits, 2, "commits ahead")
+  assertEqualInt(k.runSeq, 3, "the run")
+  assertEqual(k.branch, handoffBranch, "the branch")
+  assertTrue(CloudAgents.HandoffSummary.branchPushed(k), "pushed")
+  assertEqualInt(mentioning(pushToken), 0, "no token in a grant row or event")
+  assertEqual(
+    ownerScalarIn(w.sc.tenantId, "SELECT count(*)::text AS v FROM handoff_push_outcomes WHERE handoff_push_outcomes::text LIKE '%' || @p0 || '%'", [pushToken]),
+    "0", "nor in the outcome table"
+  )
+}
+
+test "a second push in the same run does not replace the kept outcome of the first" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  assertEqual(push(w).status, "draft_opened", "the first push")
+  assertEqual(push(w).code, "already_pushed", "the second is refused")
+  val k = keptOutcome(w)
+  assertEqual(k.status, "draft_opened", "the first outcome still stands")
+  assertEqual(ownerScalarIn(w.sc.tenantId, "SELECT count(*)::text AS v FROM handoff_push_outcomes WHERE session_id = @p0", [w.sessionId]), "1", "one row")
+}
+
+test "a refusal is kept, with its reason and nothing pushed" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  freezeTenant(w.sc.tenantId)
+  val r = push(w)
+  unfreezeTenant(w.sc.tenantId)
+  assertEqual(r.code, "frozen", "refused for the freeze")
+  val k = keptOutcome(w)
+  assertEqual(k.status, "refused", "kept as refused")
+  assertEqual(k.code, "frozen", "with the reason")
+  assertFalse(CloudAgents.HandoffSummary.branchPushed(k), "not pushed")
+  assertFalse(CloudAgents.HandoffSummary.hasPullRequest(k), "no pull request")
+}
+
+test "a session that is not a hand-off session keeps no outcome" {
+  if not live() {
+    return
+  }
+  val u = newUser()
+  val personal = CloudAgents.Pg.personalScope(u)
+  val w = worldFor(u, personal.tenantId, "claude/some-work", "app_token", "default", fullGrant())
+  assertEqual(push(w).status, "skipped", "skipped")
+  assertFalse(keptOutcome(w).recorded, "nothing kept")
+}
+
+test "a branch whose commits ahead cannot be counted is pushed but no pull request is opened blindly" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  trace.write("runlog", "CLOUD_AGENTS_PUSH_OK " + goodSha + " unknown\n")
+  val r = push(w)
+  assertEqual(r.status, "pushed_no_pr", "pushed, no pull request")
+  assertEqual(r.code, "ahead_unknown", "for the uncounted branch")
+  assertEqualInt(trace.read("prposts").length.toInt(), 0, "no pull request was posted")
+  assertTrue(revokedOnce(), "the token is revoked")
+  val k = keptOutcome(w)
+  assertTrue(CloudAgents.HandoffSummary.branchPushed(k), "the branch counts as pushed")
+  assertFalse(CloudAgents.HandoffSummary.hasPullRequest(k), "with no pull request")
+  assertEqualInt(k.commits, -1, "and an unknown count")
+}
+
+test "the outcome table is append-only for the service role: an update is refused by privilege" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  assertEqual(push(w).status, "draft_opened", "a row exists")
+  val u = match CloudAgents.PgStore.open(w.sc) {
+    case Ok(x) -> x
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val upd = CloudAgents.PgStore.ex(u, "UPDATE handoff_push_outcomes SET status = 'failed' WHERE session_id = @p0", [w.sessionId])
+  assertTrue(isErr(upd), "an update is refused")
 }

@@ -1,9 +1,9 @@
 # Cloud hand-off from Rangefinder (design)
 
-Status: design for review. The `rf_` service token (decision 2, credential half) is built: see `docs/handoff-token.md`. The end-of-run push and draft pull request (build step 2) is built:
+Status: design for review. The `rf_` service token (decision 2, credential half) is built: see `docs/handoff-token.md`. The hand-off summary (build step 3, `GET /api/sessions/{id}/handoff-summary`, with the "captured by the runner" proof label of decision 4 carried in its response) is built: see "The hand-off summary" in `docs/handoff-token.md`. The end-of-run push and draft pull request (build step 2) is built:
 the agent's own token is read-only for a hand-off run and cloud-agents pushes the `rf/` branch and opens the draft
 itself with a separate per-run token, see "Hand-off runs" in `docs/runner-credentials.md` (the Docker side is
-not verified without a Docker host and a real App). The rest is not built. Rangefinder is the author's lens over a delivery team's tracker and
+not verified without a Docker host and a real App). The Rangefinder side is not built. Rangefinder is the author's lens over a delivery team's tracker and
 source control (`rangefinder-dev/rangefinder`); its **Hand to agent** step (`docs/handoff.md` there) cuts a git
 worktree on the person's own machine and starts their own agent, and never pushes, opens a pull request, moves a
 ticket or merges. This document is about letting that same step run a cloud-agents session instead, so the work
@@ -67,7 +67,10 @@ on one by one; each still needs its own review when built.
    local mode as it is.
 4. **Proof status.** Recommendation: captured material is shown beside the slice as "captured by the runner", a third
    status next to "stand-in" and "real", and counts for nothing in the ready conditions. Only a person's answers to
-   the tester's two questions do.
+   the tester's two questions do. cloud-agents side built: `GET /api/sessions/{id}/handoff-summary` carries the label
+   explicitly (`proof.status` `captured_by_runner`, `verified: false`, `countsTowardReady: false`, constants rather than derived
+   values), so Rangefinder does not have to infer it. The Rangefinder half (showing the third status and keeping it out of
+   the ready conditions) is Rangefinder's to build.
 5. **Which task becomes which session.** The book's task is one change reviewed and deployed alone, and a slice has
    several. Recommendation: one cloud-agents session per task, grouped in one cloud-agents space (shown as the slice)
    so the owner-approved plan, the contract between areas and the decision queue are shared. Rangefinder's approved
@@ -82,8 +85,8 @@ method that writes takes the signed-in person as `actor`, as its architecture re
 cloud-agents: the `rf_` token and its route allowlist (built), an end-of-run push of the `rf/` branch and draft pull request (built, with a read-only agent token; the ruleset in #1427 stays as defence in depth), a
 `draft` default for pull requests it opens (a per-profile setting, on unless an owner turns it off) with the
 end-of-run opener described above, a
-`GET /api/sessions/{id}/handoff-summary` that returns the branch, the commit count, the ledger summary and the chain
-check in one bounded response, and tests for each. The credential and freeze rules do not loosen, but the end-of-run push and draft-PR step is a NEW credential
+`GET /api/sessions/{id}/handoff-summary` (built) that returns the branch, whether it was pushed, the draft pull request, the commit count, the ledger summary and the chain
+check in one bounded response, with the "captured by the runner" label on every response and a durable record of the push outcome (migration `0023`), and tests for each. The credential and freeze rules do not loosen, but the end-of-run push and draft-PR step is a NEW credential
 path, so it must be minted after `Freezes.gate`, go through `RunnerCredentials.selectCredentials`, be restricted to
 the session's repositories, and be recorded as its own `run_credential_grants` row before it is used. It also needs a
 section in `docs/runner-credentials.md` (#1429, #1433).

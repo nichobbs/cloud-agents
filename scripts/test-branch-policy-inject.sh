@@ -118,6 +118,44 @@ render_session_guide "codex" "$WS"
 check "guide/codex: no files written"  bash -c "[ -z \"\$(ls -A '$WS')\" ]"
 rm -rf "$WS"
 
+# ── Hand-off runs get the hand-off variant: stay on the branch, never push (#1440) ─
+HANDOFF_SRC="${BRANCH_POLICY_HANDOFF_SRC:-/etc/cloud-agents/branch-policy-handoff.md}"
+if [ ! -f "$HANDOFF_SRC" ]; then
+    HANDOFF_SRC="$REPO_ROOT/docker/branch-policy-handoff.md"
+    [ -f "$HANDOFF_SRC" ] || { echo "test-branch-policy-inject: branch-policy-handoff.md not found" >&2; exit 1; }
+fi
+export BRANCH_POLICY_HANDOFF_SRC="$HANDOFF_SRC"
+
+WS="$(mktemp -d)"
+CLOUD_AGENTS_HANDOFF=1 render_branch_policy "claude" "$WS"
+check "handoff/claude: the hand-off variant is rendered"   cmp -s "$HANDOFF_SRC" "$WS/.claude/rules/branch-policy.md"
+check "handoff/claude: it does not tell the agent to push" bash -c "! grep -q 'git push -u' '$WS/.claude/rules/branch-policy.md'"
+check "handoff/claude: it does not tell it to rename"      bash -c "! grep -q 'git branch -m' '$WS/.claude/rules/branch-policy.md'"
+check "handoff/claude: it says not to push"                grep -q 'Do NOT run `git push`' "$WS/.claude/rules/branch-policy.md"
+rm -rf "$WS"
+
+WS="$(mktemp -d)"
+CLOUD_AGENTS_HANDOFF=0 render_branch_policy "claude" "$WS"
+check "handoff: only exactly 1 selects the variant"        cmp -s "$BRANCH_POLICY_SRC" "$WS/.claude/rules/branch-policy.md"
+rm -rf "$WS"
+
+WS="$(mktemp -d)"
+render_branch_policy "claude" "$WS"
+check "handoff: an ordinary run keeps the usual policy"    cmp -s "$BRANCH_POLICY_SRC" "$WS/.claude/rules/branch-policy.md"
+rm -rf "$WS"
+
+WS="$(mktemp -d)"
+CLOUD_AGENTS_HANDOFF=1 BRANCH_POLICY_HANDOFF_SRC=/nonexistent/handoff.md render_branch_policy "claude" "$WS"
+check "handoff: a missing variant falls back to the usual" cmp -s "$BRANCH_POLICY_SRC" "$WS/.claude/rules/branch-policy.md"
+rm -rf "$WS"
+
+WS="$(mktemp -d)"
+CLOUD_AGENTS_HANDOFF=1 render_branch_policy "gemini" "$WS"
+render_session_guide "gemini" "$WS"
+check "handoff/gemini: the variant is GEMINI.md"           grep -q "^# Branch Policy (hand-off run)" "$WS/GEMINI.md"
+check "handoff/gemini: the session guide still appends"    grep -q "^# Session Visibility" "$WS/GEMINI.md"
+rm -rf "$WS"
+
 if [ "$fails" -ne 0 ]; then
   echo "==> test-branch-policy-inject: ${fails} check(s) failed" >&2
   exit 1

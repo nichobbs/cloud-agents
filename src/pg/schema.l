@@ -72,12 +72,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0019_run_renewal_leases", statements = runRenewalLeaseStatements()),
     PgMigration(version = "0020_tenant_github_app_isolation", statements = tenantGithubAppIsolationStatements()),
     PgMigration(version = "0021_handoff_tokens", statements = handoffTokenStatements()),
-    PgMigration(version = "0022_handoff_push_grants", statements = handoffPushGrantStatements())
+    PgMigration(version = "0022_handoff_push_grants", statements = handoffPushGrantStatements()),
+    PgMigration(version = "0023_handoff_push_outcomes", statements = handoffPushOutcomeStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0022_handoff_push_grants"
+  return "0023_handoff_push_outcomes"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1324,6 +1325,33 @@ func handoffPushGrantStatements(): slice[String] {
     "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
       "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret', 'app_token_renewal', 'handoff_push'))"
   ]
+}
+
+/// Migration 0023: the durable outcome of the end-of-run push of a hand-off session's branch and its
+/// draft pull request (docs/handoff-token.md "The hand-off summary"), so `GET
+/// /api/sessions/{id}/handoff-summary` can say whether the branch was pushed and which pull request
+/// was opened. One row per push step, written by `CloudAgents.HandoffPushFlow` when the step ends and
+/// never changed: a tenant table (forced RLS) whose service role holds INSERT and SELECT only, like
+/// the grants it sits beside (the startup self-check enforces that). `message` is bounded and holds
+/// no credential. `status` allows only the outcomes the flow records (never `skipped`).
+func handoffPushOutcomeStatements(): slice[String] {
+  var stmts = tenantTable(
+    "handoff_push_outcomes",
+    "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " + "session_id text NOT NULL CHECK (session_id <> ''), " +
+      "run_seq integer NOT NULL, " +
+      "branch text NOT NULL, " +
+      "status text NOT NULL CHECK (status IN ('refused', 'failed', 'nothing_to_push', 'pushed_no_pr', 'draft_opened', 'draft_exists')), " +
+      "code text NOT NULL DEFAULT '' CHECK (length(code) <= 64), " +
+      "message text NOT NULL DEFAULT '' CHECK (length(message) <= 300), " +
+      "pr_number text NOT NULL DEFAULT '' CHECK (pr_number = '' OR pr_number ~ '^[0-9]{1,9}$'), " +
+      "pr_url text NOT NULL DEFAULT '' CHECK (length(pr_url) <= 300), " +
+      "sha text NOT NULL DEFAULT '' CHECK (length(sha) <= 64), " +
+      "commits integer NOT NULL DEFAULT -1, " +
+      "recorded_at timestamptz NOT NULL DEFAULT now()"
+  )
+  stmts = stmts.append("REVOKE UPDATE, DELETE, TRUNCATE ON public.handoff_push_outcomes FROM cloudagents_app")
+  stmts = stmts.append("CREATE INDEX handoff_push_outcomes_session ON public.handoff_push_outcomes (tenant_id, session_id, id DESC)")
+  return stmts
 }
 
 /// Migration 0012: whether a profile's sessions trust the cloned repository's own `.mcp.json`
