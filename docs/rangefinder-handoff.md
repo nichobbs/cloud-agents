@@ -3,7 +3,7 @@
 Status: design for review. The `rf_` service token (decision 2, credential half) is built: see `docs/handoff-token.md`. The hand-off summary (build step 3, `GET /api/sessions/{id}/handoff-summary`, with the "captured by the runner" proof label of decision 4 carried in its response) is built: see "The hand-off summary" in `docs/handoff-token.md`. The end-of-run push and draft pull request (build step 2) is built:
 the agent's own token is read-only for a hand-off run and cloud-agents pushes the `rf/` branch and opens the draft
 itself with a separate per-run token, see "Hand-off runs" in `docs/runner-credentials.md` (the Docker side is
-not verified without a Docker host and a real App). The Rangefinder side is not built. Rangefinder is the author's lens over a delivery team's tracker and
+not verified without a Docker host and a real App). A run still has no model API key until organisation-level model credentials are built: see `docs/org-model-credentials.md` (design). The Rangefinder side is not built. Rangefinder is the author's lens over a delivery team's tracker and
 source control (`rangefinder-dev/rangefinder`); its **Hand to agent** step (`docs/handoff.md` there) cuts a git
 worktree on the person's own machine and starts their own agent, and never pushes, opens a pull request, moves a
 ticket or merges. This document is about letting that same step run a cloud-agents session instead, so the work

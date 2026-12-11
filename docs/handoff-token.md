@@ -220,7 +220,7 @@ new token cannot read the old token's sessions; overlap the two for as long as r
 - **No vault model credentials.** Vault credentials are per user and a token is no user, so a run it starts receives
   no vault model API key (the repository credential can still come from the organisation's GitHub App). Until
   organisation-level model credentials exist, such a run needs another source for its harness credentials. This is
-  the main follow-up before the token is useful end to end.
+  the main follow-up before the token is useful end to end. The design is `docs/org-model-credentials.md` (not built).
 - A token cannot set a session profile, so a run gets the default egress policy and no profile grants.
 - Organisation owners do not see a token's sessions in the UI; they are readable only through the token.
 - The per-token cap counts session creations only. There is no cap on messages sent (each starts a run, behind the
