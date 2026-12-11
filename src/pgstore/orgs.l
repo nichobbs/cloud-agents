@@ -873,3 +873,36 @@ pub func requireGithubAppManager(callerId: in String, tenantId: in String): Resu
   }
   return Ok(value = ())
 }
+
+/// Who may set, list and revoke `tenantId`'s stored model keys (docs/org-model-credentials.md
+/// section 2.3): an active owner or admin of that ORGANISATION, and nobody else. The operator token
+/// is excluded on purpose (`isOperator`, which the caller derives from the authentication
+/// mechanism, never from a request value): a key is the organisation's to hold, and an actor label
+/// of `operator` would make the audit trail say nothing about whose key it is. A personal tenant is
+/// not an organisation and reads as "not found" to everyone, its owner included (a user's own key
+/// stays in their vault); an unknown tenant, a non-member and a suspended member see "not found"; a
+/// plain member and the operator are refused.
+pub func requireModelCredentialManager(callerId: in String, tenantId: in String, isOperator: in Bool): Result[Unit, OrgFailure] {
+  val u = openU()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val kind = tenantKind(u, tenantId, false)?
+  if kind.length == 0 or kind == "personal" {
+    commitO(u)?
+    return Err(error = NotFound(message = "organisation not found"))
+  }
+  if isOperator {
+    commitO(u)?
+    return Err(error = Forbidden(message = "organisation model keys are managed by an organisation owner or admin, not the operator token"))
+  }
+  val role = activeRole(u, tenantId, callerId)?
+  commitO(u)?
+  if role.length == 0 {
+    return Err(error = NotFound(message = "organisation not found"))
+  }
+  if role != "owner" and role != "admin" {
+    return Err(error = Forbidden(message = "only an owner or admin can manage the organisation's model keys"))
+  }
+  return Ok(value = ())
+}
