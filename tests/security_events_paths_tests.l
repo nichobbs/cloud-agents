@@ -536,13 +536,17 @@ test "GitHub OAuth: a user is admitted and recorded in their tenant; an org head
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_ID", "fixture-client-id")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_GITHUB_CLIENT_SECRET", "fixture-client-secret")
   Env.SetEnvironmentVariable("CLOUD_AGENTS_OPEN_SIGNUP", "1")
+  // Map every hex character to a digit so the id always has 12 (a UUID can hold
+  // fewer than 12 decimal characters, which made substring throw).
   var digits = ""
   val raw = uid().replace("-", "")
+  val hexChars = "0123456789abcdef"
+  val digitOf = "0123456789012345"
   var di = 0
   while di < raw.length.toInt() {
-    val c = raw.substring(di, 1)
-    if c >= "0" and c <= "9" {
-      digits = digits + c
+    val hi = hexChars.indexOf(raw.substring(di, 1))
+    if hi >= 0 {
+      digits = digits + digitOf.substring(hi, 1)
     }
     di = di + 1
   }
