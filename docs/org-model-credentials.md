@@ -1,6 +1,6 @@
 # Organisation model credentials (design)
 
-Status: design, second review (the author's answers to the first review are recorded below). Build plan PR 1 (storage) is built, see "Build status" in section 4. The runner image and entrypoint changes of section 2.11.3 (recommendations 1 to 4, and the Gemini trust and auth pins) are built; see "Implemented" under 2.11.3. The proxy is not built. It
+Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage) and 2 (routes and audit) are built, see "Build status" in section 4. The runner image and entrypoint changes of section 2.11.3 (recommendations 1 to 4, and the Gemini trust and auth pins) are built; see "Implemented" under 2.11.3. The proxy is not built. It
 closes the main residual in `docs/handoff-token.md` ("No vault model credentials") so that a run started with an
 `rf_` hand-off token (`docs/rangefinder-handoff.md`) works end to end, **without the agent ever holding the
 organisation's key**: the key stays in the database and a new model proxy injects it per request (section 2.11).
@@ -946,6 +946,21 @@ new migrations are `0025` or later); take the next free number if another lands 
   transaction as the write; the actor label may not be `operator` or `operator:...`. `optIn` is not in this PR: it
   reads the `org_model_credentials` column of `handoff_tokens`, which arrives with the opt-in flag in PR 6, so it is
   built there. The `docs/secret-rotation.md` inventory row (2.9) waits for PR 2, the PR that exposes the route.
+
+- **PR 2 (management routes and audit): built.** `PUT`, `DELETE` and `GET /api/orgs/{id}/model-credentials[/{name}]`
+  (`src/handlers/org_model_credentials.l`, registered in `src/main.l`), `requireModelCredentialManager` in
+  `src/pgstore/orgs.l` (owner or admin; the operator token refused with 403; a personal or unknown tenant, a non-member and
+  a suspended member read as not found; a plain member 403) and the two audit actions `org_model_credential_set` and
+  `org_model_credential_revoke`. No new `Reason` or `Mechanism` value was needed: refusals reuse `not_allowed` and `invalid`
+  (the `model_proxy_*` additions stay with PR 5). Differences from the text above: a name that is not on the allowlist
+  is never written into an audit target (a key pasted into the URL by mistake would otherwise be recorded), so a refused-name
+  row names the organisation only; a `DELETE` of a name with nothing stored is a 404 with no success row; the listing is
+  `{"credentials":[{"name","updatedAt","updatedBy"}]}`. Set and revoke call no freeze gate: a revoke is a brake and a stored
+  value delivers nothing, so a frozen organisation or user can still rotate or revoke. Browser cookies reach the routes
+  under the existing CSRF and Origin rule for unsafe methods (PUT and DELETE are unsafe); a hand-off `rf_` token is
+  refused 403 because the routes are not on its allowlist. Pinned by `tests/org_model_credential_pin_tests.l` (no source
+  file but the store mentions `modelCredentialValue`, none but the schema, the store and the re-encryption target names the
+  table) and `tests/org_model_credential_routes_tests.l`.
 
 Ordering rules, and why:
 

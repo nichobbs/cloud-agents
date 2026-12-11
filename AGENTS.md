@@ -302,6 +302,15 @@ then the vault token; the key is decrypted only for a run that needs a repositor
 refuses the run, an unreadable stored App refuses the run, and the tenant's `requireTokens` forbids the vault
 fallback for that tenant (`docker_manager.l` ORs it into the deployment switch before credential selection).
 
+**Organisation model keys** (`docs/org-model-credentials.md`, build plan PRs 1 and 2): an organisation owner or
+admin stores `ANTHROPIC_API_KEY` / `GEMINI_API_KEY` with `PUT /api/orgs/{id}/model-credentials/{name}` (list names with
+`GET`, revoke with `DELETE`; `src/handlers/org_model_credentials.l`, table `tenant_model_credentials`, store
+`CloudAgents.PgStore.TenantModelCredentials`). The operator token is refused, a personal tenant is not found, no route
+returns a value, the listing never decrypts, and **no API handler may call `modelCredentialValue`** (the model proxy's
+authorisation service will be the one reader; `tests/org_model_credential_pin_tests.l` fails otherwise). Set and revoke
+ignore a freeze on purpose (a revoke is a brake); audit actions `org_model_credential_set` / `_revoke` name the key only
+when it is on the allowlist. Nothing delivers these keys to a run yet (PRs 3 to 6).
+
 **Runner isolation** (`docs/runner-isolation.md`): the API holds no Docker socket and runs as uid 10001.
 `deploy/docker-proxy/` (Python, standard library only) is the only service with the socket: it allows the
 few calls the API makes (create, start, stop, wait, logs, inspect, remove a container; remove a workspace
