@@ -107,19 +107,33 @@ func uid(): String {
   return Std.Uuid.uuidToString(Std.Uuid.newUuid())
 }
 
-/// A user id of the shape the OAuth path produces (`gh-` and the GitHub numeric id).
-func ghUser(): String {
+/// Exactly `n` decimal digits derived from a UUID string. Every hex character
+/// maps to one digit (0-9 stay, a-f become 0-5), so a UUID with few decimal
+/// characters (about one in 3000 for 11 of 32) can no longer leave the result
+/// short and make a later `substring` throw ArgumentOutOfRange. Input shorter
+/// than `n` is padded with zeros.
+func digitsFromUuid(uuid: in String, n: in Int): String {
+  val map = "0123456789012345"
+  val hex = "0123456789abcdef"
+  val raw = uuid.replace("-", "")
   var digits = ""
-  val raw = uid().replace("-", "")
   var i = 0
-  while i < raw.length.toInt() {
-    val c = raw.substring(i, 1)
-    if c >= "0" and c <= "9" {
-      digits = digits + c
+  while i < raw.length.toInt() and digits.length.toInt() < n {
+    val idx = hex.indexOf(raw.substring(i, 1))
+    if idx >= 0 {
+      digits = digits + map.substring(idx, 1)
     }
     i = i + 1
   }
-  val u = "gh-7" + digits.substring(0, 11)
+  while digits.length.toInt() < n {
+    digits = digits + "0"
+  }
+  return digits
+}
+
+/// A user id of the shape the OAuth path produces (`gh-` and the GitHub numeric id).
+func ghUser(): String {
+  val u = "gh-7" + digitsFromUuid(uid(), 11)
   match CloudAgents.PgStore.Tenancy.ensurePersonalTenant(u) {
     case Ok(_) -> ()
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
@@ -1065,6 +1079,13 @@ test "a user holds at most the newest N live sessions; the oldest are revoked wi
     }
   }
   assertEqualInt(CloudAgents.PgStore.WebSessions.maxLiveSessionsPerUser, 20, "the default cap")
+}
+
+test "digitsFromUuid always yields the requested length, even for an all-letter UUID" {
+  assertEqualInt(digitsFromUuid("abcdefab-cdef-abcd-efab-cdefabcdefab", 11).length.toInt(), 11, "all letters")
+  assertEqual(digitsFromUuid("abcdefab-cdef-abcd-efab-cdefabcdefab", 11), "01234501234", "letters map to 0-5")
+  assertEqual(digitsFromUuid("12345678-9012-3456-7890-123456789012", 11), "12345678901", "digits kept")
+  assertEqualInt(digitsFromUuid("ab", 11).length.toInt(), 11, "short input is padded")
 }
 
 test "creating the 21st session revokes the oldest and nothing else" {
