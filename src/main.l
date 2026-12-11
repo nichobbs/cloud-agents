@@ -27,6 +27,7 @@ import CloudAgents.PgStore.Imports
 import CloudAgents.PgStore.HandoffTokens
 import CloudAgents.Handoff
 import CloudAgents.HandoffHandlers
+import CloudAgents.OrgModelCredentialHandlers
 import CloudAgents.HandoffSummaryHandlers
 import CloudAgents.HandoffPushDocker
 import CloudAgents.PgStore.Reencrypt
@@ -1378,6 +1379,37 @@ record RouteRevokeHandoffToken {
 impl Web.Handler for RouteRevokeHandoffToken {
   func handle(req: in Web.Request): Web.Response {
     return unitResp(CloudAgents.HandoffHandlers.revokeHandoffTokenHandler(pparam(req, "oid"), pparam(req, "tid")))
+  }
+}
+
+record RouteListOrgModelCredentials {
+}
+
+impl Web.Handler for RouteListOrgModelCredentials {
+  func handle(req: in Web.Request): Web.Response {
+    return noStore(jsonStringResp(CloudAgents.OrgModelCredentialHandlers.listModelCredentialsHandler(pparam(req, "oid"))))
+  }
+}
+
+record RoutePutOrgModelCredential {
+}
+
+impl Web.Handler for RoutePutOrgModelCredential {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.OrgModelCredentialHandlers.PutModelCredentialRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return noStore(jsonStringResp(CloudAgents.OrgModelCredentialHandlers.putModelCredentialHandler(pparam(req, "oid"), pparam(req, "name"), decoded)))
+  }
+}
+
+record RouteRevokeOrgModelCredential {
+}
+
+impl Web.Handler for RouteRevokeOrgModelCredential {
+  func handle(req: in Web.Request): Web.Response {
+    return noStore(unitResp(CloudAgents.OrgModelCredentialHandlers.revokeModelCredentialHandler(pparam(req, "oid"), pparam(req, "name"))))
   }
 }
 
@@ -3472,6 +3504,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/orgs/{oid}/handoff-tokens", RouteListHandoffTokens())
   router = Web.addPost(router, "/api/orgs/{oid}/handoff-tokens", RouteCreateHandoffToken())
   router = Web.addDelete(router, "/api/orgs/{oid}/handoff-tokens/{tid}", RouteRevokeHandoffToken())
+  router = Web.addGet(router, "/api/orgs/{oid}/model-credentials", RouteListOrgModelCredentials())
+  router = Web.addPut(router, "/api/orgs/{oid}/model-credentials/{name}", RoutePutOrgModelCredential())
+  router = Web.addDelete(router, "/api/orgs/{oid}/model-credentials/{name}", RouteRevokeOrgModelCredential())
   router = Web.addGet(router, "/api/security-events", RouteListSecurityEvents())
   router = Web.addGet(router, "/api/security-events/detections", RouteSecurityEventDetections())
   router = Web.addGet(router, "/api/admin/freeze", RouteFreezeStatus())
