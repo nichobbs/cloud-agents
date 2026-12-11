@@ -319,39 +319,116 @@ pub func recordRunGrant(
 }
 
 // ─── Revoking a run's token ──────────────────────────────────────────────────
+/// The slot of a session's renewed token when its run's key is unknown (see `RunTokens.swapLatest`).
+val untrackedRunKey = "untracked-renewal"
+
+/// How long a stashed token stays in the table, in milliseconds: twice the token's own lifetime
+/// (about 1 hour), so an entry past it holds a token GitHub already refuses and revoking it would
+/// do nothing. Every insert first drops the entries past it (#1430), so a token that nothing ever
+/// takes out (a straggler renewal after its run ended, an untracked renewal after a restart)
+/// cannot occupy a slot for good. A swap refreshes the entry's age.
+val runTokenRetentionMs: Long = 7200000.toLong()
+
+/// A stored value is `KeyCache.stamp(expiry)` (19 characters) followed by the token.
+val runTokenStampWidth: Int = 19
+
+func tokenOfEntry(value: in String): String {
+  if value.length < runTokenStampWidth {
+    return ""
+  }
+  return value.substring(runTokenStampWidth, value.length - runTokenStampWidth)
+}
+
+/// Drop `key` from the table and from the age order.
+func dropRunTokenKey(
+  table: in CloudAgents.KeyCache.Hashtable, order: in CloudAgents.KeyCache.Hashtable,
+  seqOf: in CloudAgents.KeyCache.Hashtable, key: in String
+): Unit {
+  val seq = CloudAgents.KeyCache.textIn(seqOf, key)
+  if seq.length > 0 {
+    CloudAgents.KeyCache.forgetIn(order, seq)
+  }
+  CloudAgents.KeyCache.forgetIn(seqOf, key)
+  CloudAgents.KeyCache.forgetIn(table, key)
+}
+
+/// Store `token` under `key` as the newest entry (age `nowMs`), replacing any earlier one.
+func storeRunToken(
+  table: in CloudAgents.KeyCache.Hashtable, order: in CloudAgents.KeyCache.Hashtable,
+  seqOf: in CloudAgents.KeyCache.Hashtable, key: in String, token: in String, nowMs: in Long, seq: in Int
+): Unit {
+  dropRunTokenKey(table, order, seqOf, key)
+  CloudAgents.KeyCache.putTextIn(table, key, CloudAgents.KeyCache.stamp(nowMs + runTokenRetentionMs) + token)
+  CloudAgents.KeyCache.putTextIn(seqOf, key, toString(seq))
+  CloudAgents.KeyCache.putTextIn(order, toString(seq), key)
+}
+
+/// Evict, oldest first, every entry whose retention has run out at `nowMs`; returns the new head
+/// of the order. An entry that was taken or refreshed has no order slot at its old position, so
+/// only entries that are really that old are evicted.
+func pruneRunTokens(
+  table: in CloudAgents.KeyCache.Hashtable, order: in CloudAgents.KeyCache.Hashtable,
+  seqOf: in CloudAgents.KeyCache.Hashtable, head: in Int, tail: in Int, nowMs: in Long
+): Int {
+  val now = CloudAgents.KeyCache.stamp(nowMs)
+  var h = head
+  var go = true
+  while go and h < tail {
+    val key = CloudAgents.KeyCache.textIn(order, toString(h))
+    if key.length == 0 {
+      h = h + 1
+    } else {
+      val value = CloudAgents.KeyCache.textIn(table, key)
+      if value.length >= runTokenStampWidth and value.substring(0, runTokenStampWidth) > now {
+        go = false
+      } else {
+        dropRunTokenKey(table, order, seqOf, key)
+        h = h + 1
+      }
+    }
+  }
+  return h
+}
+
 /// The installation tokens of runs in flight, by run key (`newRunKey`, unique per run),
 /// in this process's memory ONLY: never persisted, never logged. Keyed per run, not per
 /// session, so two overlapping runs of one session each keep their own token and one run's
 /// end (or early-error revoke) never revokes the other's mid-run (#1369). A run's own end
 /// path takes its token out and revokes it at GitHub. A run that ends in another process
 /// (or after a restart) is not revoked here; its token simply expires within the hour.
-/// The slot of a session's renewed token when its run's key is unknown (see `RunTokens.swapLatest`).
-val untrackedRunKey = "untracked-renewal"
-
+/// An entry older than `runTokenRetentionMs` is evicted by the next insert (#1430).
 protected type RunTokens {
   var table: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
   /// session id -> the run key of its newest stashed run, so a renewal (which knows only the
   /// session) finds the token to swap. Only the newest run of a session can renew: a new run
   /// mints a new callback token, so an older run's container no longer authenticates.
   var latest: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
+  /// Insertion order of the table's entries (sequence number -> key) and its inverse, so the
+  /// oldest can be found without iterating the table. One slot per live entry.
+  var order: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
+  var seqOf: CloudAgents.KeyCache.Hashtable = CloudAgents.KeyCache.newTable()
+  var head: Int = 0
+  var tail: Int = 0
   /// False when the table is full and the token was NOT kept (so it is never revoked early).
   /// The session's newest run key is recorded even then, so a renewal can still stash its token
   /// under the run's own key and the run's end path revokes it (#1416).
-  entry put(key: in String, sessionId: in String, runKey: in String, token: in String): Bool {
+  entry put(key: in String, sessionId: in String, runKey: in String, token: in String, nowMs: in Long): Bool {
+    head = pruneRunTokens(table, order, seqOf, head, tail, nowMs)
     // A new run supersedes whatever an earlier untracked renewal left for this session.
-    CloudAgents.KeyCache.forgetIn(table, sessionId + "/" + untrackedRunKey)
+    dropRunTokenKey(table, order, seqOf, sessionId + "/" + untrackedRunKey)
     if CloudAgents.KeyCache.countIn(latest) < 4000 {
       CloudAgents.KeyCache.putTextIn(latest, sessionId, runKey)
     }
     if CloudAgents.KeyCache.countIn(table) < 2000 {
-      CloudAgents.KeyCache.putTextIn(table, key, token)
+      storeRunToken(table, order, seqOf, key, token, nowMs, tail)
+      tail = tail + 1
       return true
     }
     return false
   }
   entry take(key: in String, sessionId: in String, runKey: in String): String {
-    val t = CloudAgents.KeyCache.textIn(table, key)
-    CloudAgents.KeyCache.forgetIn(table, key)
+    val t = tokenOfEntry(CloudAgents.KeyCache.textIn(table, key))
+    dropRunTokenKey(table, order, seqOf, key)
     if CloudAgents.KeyCache.textIn(latest, sessionId) == runKey {
       CloudAgents.KeyCache.forgetIn(latest, sessionId)
     }
@@ -362,15 +439,17 @@ protected type RunTokens {
   /// is never left live and unknown: under the newest run's own key when the session has one
   /// (its end path revokes it), else under the session's `untrackedRunKey` slot (an API restart
   /// lost the run's key; the next renewal revokes it, so at most one such token is live).
-  entry swapLatest(sessionId: in String, token: in String): String {
+  entry swapLatest(sessionId: in String, token: in String, nowMs: in Long): String {
+    head = pruneRunTokens(table, order, seqOf, head, tail, nowMs)
     var runKey = CloudAgents.KeyCache.textIn(latest, sessionId)
     if runKey.length == 0 {
       runKey = untrackedRunKey
     }
     val key = sessionId + "/" + runKey
-    val previous = CloudAgents.KeyCache.textIn(table, key)
+    val previous = tokenOfEntry(CloudAgents.KeyCache.textIn(table, key))
     if previous.length > 0 or CloudAgents.KeyCache.countIn(table) < 2000 {
-      CloudAgents.KeyCache.putTextIn(table, key, token)
+      storeRunToken(table, order, seqOf, key, token, nowMs, tail)
+      tail = tail + 1
     }
     return previous
   }
@@ -380,11 +459,25 @@ protected type RunTokens {
     if runKey.length == 0 {
       runKey = untrackedRunKey
     }
-    return CloudAgents.KeyCache.textIn(table, sessionId + "/" + runKey).length > 0
+    return tokenOfEntry(CloudAgents.KeyCache.textIn(table, sessionId + "/" + runKey)).length > 0
+  }
+  /// How many tokens are stashed (for tests and diagnostics; never the tokens).
+  entry size(): Int {
+    return CloudAgents.KeyCache.countIn(table)
   }
 }
 
 val runTokens = RunTokens()
+
+/// Whether a token is stashed for `sessionId`'s renewals to replace (never the token).
+pub func runTokenHeld(sessionId: in String): Bool {
+  return runTokens.holdsLatest(sessionId)
+}
+
+/// How many tokens are in the run-token table.
+pub func runTokenCount(): Int {
+  return runTokens.size()
+}
 
 /// A key unique to one run, generated by the caller before the container is created.
 pub func newRunKey(): String {
@@ -399,7 +492,12 @@ func runTokenKey(sessionId: in String, runKey: in String): String {
 /// revoke it. Returns false (after a log line without the token) when the table is full:
 /// that token is not revoked early, it expires on its own.
 pub func stashRunToken(sessionId: in String, runKey: in String, token: in String): Bool {
-  val kept = runTokens.put(runTokenKey(sessionId, runKey), sessionId, runKey, token)
+  return stashRunTokenAt(sessionId, runKey, token, CloudAgents.KeyCache.nowMillis())
+}
+
+/// `stashRunToken` at an explicit time (epoch milliseconds), so the eviction of old entries is testable.
+pub func stashRunTokenAt(sessionId: in String, runKey: in String, token: in String, nowMs: in Long): Bool {
+  val kept = runTokens.put(runTokenKey(sessionId, runKey), sessionId, runKey, token, nowMs)
   if not kept {
     println("WARNING: run-token table is full (2000); the GitHub App token of a run of session " + sessionId + " will not be revoked at its end (it expires on its own)")
   }
@@ -522,7 +620,14 @@ func refusedRenewal(status: in Int, code: in String, message: in String): RenewO
 /// `untracked_dropped` (as `untracked`, and the table was full so the new token is not kept
 /// either: it expires on its own); or `swapped_revoke_failed`.
 pub func swapRunTokenWith(port: in CloudAgents.GitHubApp.GitHubPort, sessionId: in String, newToken: in String): String {
-  val previous = runTokens.swapLatest(sessionId, newToken)
+  return swapRunTokenAt(port, sessionId, newToken, CloudAgents.KeyCache.nowMillis())
+}
+
+/// `swapRunTokenWith` at an explicit time (epoch milliseconds), so the eviction of old entries is testable.
+pub func swapRunTokenAt(
+  port: in CloudAgents.GitHubApp.GitHubPort, sessionId: in String, newToken: in String, nowMs: in Long
+): String {
+  val previous = runTokens.swapLatest(sessionId, newToken, nowMs)
   if previous.length == 0 {
     if runTokens.holdsLatest(sessionId) {
       println("NOTICE: renewed the GitHub App token of session " + sessionId + " with no earlier token stashed (API restarted?); the previous one expires on its own")

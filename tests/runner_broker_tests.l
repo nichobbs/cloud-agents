@@ -4,6 +4,7 @@ package CloudAgents.RunnerBrokerTests
 import Std.Core
 import Std.Testing
 import CloudAgents.GitHubApp
+import CloudAgents.KeyCache
 import CloudAgents.RunnerBroker
 import CloudAgents.RunnerCredentials
 import extern System.Environment as Env
@@ -427,4 +428,70 @@ test "the refusal for a missing App names no single source" {
   assertTrue(textOf(r).contains("organisation's GitHub App setting"), "names both sources: " + textOf(r))
   val t = keyed("", "", tenant(true), noPlatform, false)
   assertEqual(label(t), "refused", "required by the tenant")
+}
+
+val retention: Long = 7200000.toLong()
+
+/// Empty the shared table of whatever earlier tests left (evicted as expired by an insert far in the future).
+func flushRunTokens(): Unit {
+  val gh = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204)
+  val _ = stashRunTokenAt("s-flush", "r", secretToken, nowMillis() + retention * 100.toLong())
+  val _r = revokeRunTokenWith(gh, "s-flush", "r")
+  return ()
+}
+
+test "an untracked straggler renewal is evicted once it is older than the retention (#1430)" {
+  flushRunTokens()
+  val gh = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204)
+  val t0: Long = nowMillis()
+  val before = runTokenCount()
+  assertEqual(swapRunTokenAt(gh, "s-strag", secretToken, t0), "untracked", "kept in the untracked slot")
+  assertEqualInt(runTokenCount(), before + 1, "it occupies a slot")
+  // Within the retention a later insert leaves it alone.
+  assertTrue(stashRunTokenAt("s-other-1", "r", secretToken, t0 + retention - 1.toLong()), "stashed")
+  assertEqualInt(runTokenCount(), before + 2, "the straggler is still there")
+  // Past the retention the next insert drops it (its token expired at GitHub long before).
+  assertTrue(stashRunTokenAt("s-other-2", "r", secretToken, t0 + retention + 1.toLong()), "stashed")
+  assertEqualInt(runTokenCount(), before + 2, "the straggler was evicted, the two live ones remain")
+  assertFalse(runTokenHeld("s-strag"), "no token is held for the straggler session any more")
+  val _a = revokeRunTokenWith(gh, "s-other-1", "r")
+  val _b = revokeRunTokenWith(gh, "s-other-2", "r")
+  assertEqualInt(runTokenCount(), before, "the table is back to where it started")
+}
+
+test "a tracked run's token inside the retention is never evicted by other inserts (#1430)" {
+  flushRunTokens()
+  val gh = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204)
+  val t0: Long = nowMillis()
+  assertTrue(stashRunTokenAt("s-live", "run-live", secretToken, t0), "stashed")
+  var i = 0
+  while i < 50 {
+    val _ = stashRunTokenAt("s-noise-" + toString(i), "r", secretToken, t0 + retention - 1000.toLong() + i.toLong())
+    i = i + 1
+  }
+  // A renewal refreshes the age: the swapped-in token survives a later insert that would have evicted the original.
+  assertEqual(swapRunTokenAt(gh, "s-live", "ghs_NEWER_TOKEN", t0 + retention - 10.toLong()), "swapped", "old token revoked")
+  assertTrue(stashRunTokenAt("s-late", "r", secretToken, t0 + retention + 100.toLong()), "stashed")
+  assertEqual(revokeRunTokenWith(gh, "s-live", "run-live"), "failed", "the renewed token is still there for the run's end to revoke")
+  var j = 0
+  while j < 50 {
+    val _ = revokeRunTokenWith(gh, "s-noise-" + toString(j), "r")
+    j = j + 1
+  }
+  val _x = revokeRunTokenWith(gh, "s-late", "r")
+}
+
+test "a table full of expired entries makes room for a new run (#1430)" {
+  flushRunTokens()
+  val gh = FakeGitHub(lookupStatus = 200, mintStatus = 200, revokeStatus = 204)
+  val t0: Long = nowMillis()
+  var i = 0
+  while i < 2000 {
+    val _ = stashRunTokenAt("s-old-" + toString(i), "r", secretToken, t0)
+    i = i + 1
+  }
+  assertFalse(stashRunTokenAt("s-new-full", "r", secretToken, t0 + 1.toLong()), "full while the entries are young")
+  assertTrue(stashRunTokenAt("s-new", "r", secretToken, t0 + retention + 1.toLong()), "room once they expire")
+  assertEqual(revokeRunTokenWith(gh, "s-new", "r"), "revoked", "and it is revoked at its end as usual")
+  assertEqual(revokeRunTokenWith(gh, "s-old-0", "r"), "none", "an evicted entry is gone")
 }
