@@ -15,6 +15,7 @@ import CloudAgents.PgStore.Sessions
 import CloudAgents.GitHubApp
 import CloudAgents.Handoff
 import CloudAgents.HandoffPush
+import CloudAgents.HandoffPushDrain
 import CloudAgents.HandoffPushFlow
 import CloudAgents.RunnerBroker
 import CloudAgents.RunnerCredentials
@@ -359,8 +360,8 @@ pub async func createRunnerContainer(
     }
   }
   // The agent of a hand-off session (an `rf_` token's synthetic owner) never holds a write token:
-  // its repository token is read-only, and cloud-agents pushes the branch itself at the end of
-  // the run (CloudAgents.HandoffPushFlow, docs/runner-credentials.md "Hand-off runs").
+  // its repository token is read-only, and cloud-agents pushes the branch itself after the run, from a
+  // queue (CloudAgents.HandoffPushDrain, docs/runner-credentials.md "Hand-off runs").
   val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredentialWith(
     CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
     CloudAgents.HandoffPush.runPermissionsJson(routeScope.userId), CloudAgents.Repository.nowMillisLong() / 1000.toLong()
@@ -1050,15 +1051,15 @@ func writeBackClaudeLogin(sessionId: in String, harness: in String, userId: in S
   }
 }
 
-/// The end-of-run push of a hand-off session's branch and its draft pull request (docs/rangefinder-handoff.md
-/// decision 1, docs/runner-credentials.md "Hand-off runs"). Called after a SUCCESSFUL run only, and only
-/// does anything for a session owned by an `rf_` token's synthetic owner. The agent's own token is
-/// read-only (createRunnerContainer), so this is the only place the branch is pushed. It never fails the
-/// run: every refusal and failure is returned by the flow, logged and recorded in the security trail. A
-/// plain sync func (no `await`, so #6249-safe). The decisions are all in the pure
-/// `CloudAgents.HandoffPush` and the tested `CloudAgents.HandoffPushFlow`; this only supplies the real
-/// GitHub, the real Docker runner and the configured Apps (Docker-dependent, so not unit-tested).
-func pushHandoffBranch(
+/// Queue the end-of-run push of a hand-off session's branch and its draft pull request
+/// (docs/rangefinder-handoff.md decision 1, docs/runner-credentials.md "Hand-off runs", "The push is
+/// queued"). Called after a SUCCESSFUL run only, and only does anything for a session owned by an `rf_`
+/// token's synthetic owner. It writes one queue row for the run and returns: the push itself (token, grant
+/// row, container, pull request) is made later by `POST /api/maintenance/drain-handoff-push`
+/// (`CloudAgents.HandoffPushDocker`), so a slow GitHub or a hung push container no longer holds the run's
+/// result back. The agent's own token is read-only (createRunnerContainer), so the queue is the only way
+/// the branch is pushed. It never fails the run. A plain sync func (no `await`, so #6249-safe).
+func queueHandoffPush(
   repoUrl: in String,
   branch: in String,
   sessionId: in String,
@@ -1072,37 +1073,15 @@ func pushHandoffBranch(
   val sc = match CloudAgents.SessionStore.sessionRouteScope(sessionId) {
     case Ok(Some(v)) -> v
     case Ok(None) -> {
-      println("WARNING: hand-off push skipped: no route for session " + sessionId)
+      println("WARNING: hand-off push not queued: no route for session " + sessionId)
       return ()
     }
     case Err(e) -> {
-      println("WARNING: hand-off push skipped for session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      println("WARNING: hand-off push not queued for session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
       return ()
     }
   }
-  val tenantApp = match CloudAgents.RunnerBroker.loadTenantApp(sc) {
-    case Ok(t) -> t
-    case Err(msg) -> {
-      println("WARNING: hand-off push skipped for session " + sessionId + ": " + msg)
-      return ()
-    }
-  }
-  val appConfig = match CloudAgents.GitHubApp.configFromEnv() {
-    case Ok(c) -> c
-    case Err(msg) -> {
-      println("WARNING: GitHub App configuration is unusable: " + msg)
-      None
-    }
-  }
-  val runner = DockerPushRunner(sessionId = sessionId, harness = harness, userId = userId, profileId = profileId)
-  val result = CloudAgents.HandoffPushFlow.pushAndOpenDraftPr(
-    CloudAgents.GitHubApp.RealGitHubPort(), runner, tenantApp, appConfig, sc, sessionId, repoUrl, branch,
-    CloudAgents.Repository.nowMillisLong() / 1000.toLong()
-  )
-  println(
-    "hand-off push: session=" + sessionId + " status=" + result.status + " code=" + result.code +
-      (if result.prNumber.length > 0 { " pr=" + result.prNumber } else { "" })
-  )
+  CloudAgents.HandoffPushDrain.enqueueRun(sc, sessionId, repoUrl, branch, harness, profileId)
 }
 
 func emitRunnerCheckpoint(
@@ -1754,7 +1733,7 @@ pub func streamSessionMessage(
     renewRunHeartbeat(sessionId, userId)
     writeBackClaudeLogin(sessionId, harness, userId)
     emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs)
-    pushHandoffBranch(repoUrl, branch, sessionId, harness, profileId, userId)
+    queueHandoffPush(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }
   // Failure path: no final flush is attempted here (#497). runSessionMessageAsync
@@ -1980,7 +1959,7 @@ pub func runSessionMessageBlocking(
     renewRunHeartbeat(sessionId, userId)
     writeBackClaudeLogin(sessionId, harness, userId)
     emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs)
-    pushHandoffBranch(repoUrl, branch, sessionId, harness, profileId, userId)
+    queueHandoffPush(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }
   return Err(error = cell.error)
@@ -2048,7 +2027,8 @@ pub func deleteWorkspaceVolume(userId: in String, sessionId: in String): Result[
 }
 
 // ─── Hand-off push (short-lived push container) ──────────────────────────────
-// Wall-clock cap for one push container: a local fetch and one `git push` of a branch.
+// Wall-clock cap for one push container: a local fetch and one `git push` of a branch. One attempt of a queued
+// push is this plus a token mint and a few GitHub calls, which `CloudAgents.HandoffPushQueue.perAttemptSeconds` covers.
 val pushWallClockCapMs = 180000
 
 /// Real `CloudAgents.HandoffPushFlow.PushRunner`: the session's own harness image run in the `push`
@@ -2111,16 +2091,10 @@ pub func runPushContainer(
   val pollMs = 500
   var elapsedPollMs = 0
   var finished = false
-  var heartbeatMs = 0
+  // The push runs from the queue's drain, after its run has ended: there is no run heartbeat to keep alive.
   while not finished and elapsedPollMs <= pushWallClockCapMs {
     finished = taskWaitMs(t, pollMs)
     elapsedPollMs = elapsedPollMs + pollMs
-    // The push runs inside the run (before its end is recorded): keep that run's heartbeat alive.
-    heartbeatMs = heartbeatMs + pollMs
-    if heartbeatMs >= CloudAgents.SessionStore.runHeartbeatIntervalMs {
-      heartbeatMs = 0
-      renewRunHeartbeat(sessionId, userId)
-    }
   }
   if not finished {
     if cell.containerId.length > 0 {

@@ -52,7 +52,7 @@ func emptyChain(): ChainView {
 
 func baseInput(push: in PushView, grants: in slice[GrantView]): SummaryInput {
   return SummaryInput(
-    sessionId = "s-1", repoUrl = "https://github.com/acme/web", branch = "rf/PROJ-1-add", runStatus = "IDLE", push = push,
+    sessionId = "s-1", repoUrl = "https://github.com/acme/web", branch = "rf/PROJ-1-add", runStatus = "IDLE", push = push, queued = noQueued(),
     chain = emptyChain(), ledgerJson = "{\"total\":\"0\"}", grants = grants, grantRowCount = grants.length.toInt()
   )
 }
@@ -93,7 +93,7 @@ test "every response carries the proof label explicitly, whatever the data says"
   val verified = chainView(advanceChain(startChain(), events), false)
   assertEqual(verified.status, "verified", "the chain verifies")
   val withChain = SummaryInput(
-    sessionId = "s-1", repoUrl = "r", branch = "rf/PROJ-1-add", runStatus = "IDLE", push = pushed("draft_opened", "ok", "7", 2), chain = verified,
+    sessionId = "s-1", repoUrl = "r", branch = "rf/PROJ-1-add", runStatus = "IDLE", push = pushed("draft_opened", "ok", "7", 2), queued = noQueued(), chain = verified,
     ledgerJson = "{}", grants = noGrants(), grantRowCount = 0
   )
   assertTrue(renderSummary(withChain).contains("\"countsTowardReady\":false"), "still counts for nothing")
@@ -194,18 +194,51 @@ test "what a recorded outcome says about the branch and the pull request" {
   assertFalse(hasPullRequest(pushed("draft_opened", "ok", "", 2)), "a pull request with no number is not one")
 }
 
-test "pushStateOf: a run still going has its push in progress, any other state is not recorded" {
-  assertEqual(pushStateOf("RUNNING"), "in_progress", "running")
-  assertEqual(pushStateOf("IDLE"), "not_recorded", "idle")
-  assertEqual(pushStateOf("ERROR"), "not_recorded", "failed")
-  assertEqual(pushStateOf(""), "not_recorded", "unknown")
+test "pushStateOf: queued is pending, a run going is in_progress, an ended run with nothing is not_recorded, anything else is unknown (#1447)" {
+  assertEqual(pushStateOf("RUNNING", false), "in_progress", "running")
+  assertEqual(pushStateOf("IDLE", false), "not_recorded", "idle")
+  assertEqual(pushStateOf("WARM", false), "not_recorded", "warm")
+  // Only a state known to be over reads as settled: a queued, pending or unrecognised status never does.
+  assertEqual(pushStateOf("QUEUED", false), "unknown", "queued run")
+  assertEqual(pushStateOf("PENDING", false), "unknown", "pending run")
+  assertEqual(pushStateOf("ERROR", false), "unknown", "an unrecognised end")
+  assertEqual(pushStateOf("", false), "unknown", "no status")
+  // A queued push is pending whatever the run says, and never not_recorded.
+  assertEqual(pushStateOf("IDLE", true), "pending", "ended run, push queued")
+  assertEqual(pushStateOf("RUNNING", true), "pending", "run ending, push queued")
+  assertEqual(pushStateOf("", true), "pending", "unknown run, push queued")
+}
+
+test "a queued push says pending with its attempts, never not pushed" {
+  val queued = SummaryInput(
+    sessionId = "s-1", repoUrl = "r", branch = "rf/PROJ-1-add", runStatus = "IDLE", push = noPush(),
+    queued = QueuedView(queued = true, attempts = 2, lastCode = "push_container"), chain = emptyChain(), ledgerJson = "{}",
+    grants = noGrants(), grantRowCount = 0
+  )
+  val body = renderSummary(queued)
+  assertTrue(parses(body), "valid JSON")
+  assertTrue(
+    body.contains("\"push\":{\"recorded\":false,\"state\":\"pending\",\"attempts\":2,\"maxAttempts\":4,\"lastCode\":\"push_container\"}"),
+    "pending: " + body
+  )
+  assertTrue(body.contains("\"pushed\":false"), "the branch is not pushed yet")
+  assertTrue(body.contains("\"pullRequest\":null"), "and there is no pull request yet")
+  assertFalse(body.contains("not_recorded"), "never settled")
+  // A recorded outcome wins over a stale queue view.
+  val done = SummaryInput(
+    sessionId = "s-1", repoUrl = "r", branch = "rf/PROJ-1-add", runStatus = "IDLE", push = pushed("draft_opened", "ok", "7", 2),
+    queued = QueuedView(queued = true, attempts = 1, lastCode = ""), chain = emptyChain(), ledgerJson = "{}", grants = noGrants(),
+    grantRowCount = 0
+  )
+  val b2 = renderSummary(done)
+  assertFalse(b2.contains("\"state\""), "an outcome has no state: " + b2)
+  assertTrue(b2.contains("\"pushed\":true"), "pushed")
 }
 
 test "a run in progress with no outcome says in_progress, never pushed; a recorded outcome carries no state" {
   val running = SummaryInput(
     sessionId = "s-1", repoUrl = "https://github.com/acme/web", branch = "rf/PROJ-1-add", runStatus = "RUNNING", push = noPush(),
-    chain = emptyChain(), ledgerJson = "{\"total\":\"0\"}", grants = noGrants(), grantRowCount = 0
-  )
+    chain = emptyChain(), ledgerJson = "{\"total\":\"0\"}", grants = noGrants(), grantRowCount = 0, queued = noQueued())
   val body = renderSummary(running)
   assertTrue(parses(body), "valid JSON")
   assertTrue(body.contains("\"push\":{\"recorded\":false,\"state\":\"in_progress\"}"), "in progress: " + body)
@@ -252,8 +285,8 @@ test "the run status is reported, and only RUNNING is running" {
   val idle = renderSummary(baseInput(noPush(), noGrants()))
   assertTrue(idle.contains("\"run\":{\"status\":\"IDLE\",\"running\":false}"), "idle: " + idle)
   val running = SummaryInput(
-    sessionId = "s-1", repoUrl = "r", branch = "b", runStatus = "RUNNING", push = noPush(), chain = emptyChain(), ledgerJson = "{}", grants = noGrants(),
-    grantRowCount = 0
+    sessionId = "s-1", repoUrl = "r", branch = "b", runStatus = "RUNNING", push = noPush(), queued = noQueued(), chain = emptyChain(), ledgerJson = "{}",
+    grants = noGrants(), grantRowCount = 0
   )
   assertTrue(renderSummary(running).contains("\"run\":{\"status\":\"RUNNING\",\"running\":true}"), "running")
 }

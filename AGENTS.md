@@ -467,8 +467,16 @@ gets no vault model credentials (a known residual). Add a route to the list only
 (`CloudAgents.HandoffSummary` pure, `CloudAgents.HandoffSummaryHandlers`, `handoff_push_outcomes` migration `0023`) is the one bounded
 response Rangefinder reads after a run: branch, whether it was pushed, the draft PR, commits ahead, the ledger summary, the capture chain
 check, run status and credential grants (names only). Its `push` is the outcome of the session's CURRENT run only
-(`latestOutcome` compares `run_seq` with the session's in SQL; `push_flow.l`'s `runSeqOf` falls back to the session's last run so a refusal with no run in progress still carries one):
-a later run with none shows `state` `in_progress` or `not_recorded`, never an older run's `pushed`. Everything in it is labelled "captured by the runner": it counts for nothing in a
+(`latestOutcome` compares `run_seq` with the session's in SQL):
+a later run with none shows `state` `pending` (queued or being pushed, with `attempts`/`maxAttempts`/`lastCode`), `in_progress`, `not_recorded` or `unknown`, never an older run's `pushed`.
+**The end-of-run push is queued, not inline** (#1439, `docs/runner-credentials.md` "The push is queued"): `queueHandoffPush` in `docker_manager.l` only
+enqueues a `handoff_push_queue` row (migration `0024`: tenant table, forced RLS, no DELETE/TRUNCATE, a trigger state machine
+`pending`/`pushing`/`done`/`given_up`, one row per run) and `POST /api/maintenance/drain-handoff-push` (`CloudAgents.HandoffPushDocker.drainHandler`,
+`CloudAgents.HandoffPushDrain.drain`, polled by `deploy/maintenance.sh`, `CLOUD_AGENTS_HANDOFF_PUSH_DRAIN_LIMIT` default 3) makes the push with the unchanged
+`HandoffPushFlow` credential path. Attempts are counted at claim, before any token is minted (4 at most, 60/300/900 s backoff); only a failed mint or
+push is retried, a success never is, and a row whose lease expired is closed `failed`/`interrupted` rather than repeated. The flow records nothing itself:
+the drain closes the row and writes the outcome in one transaction. A new refusal code must be classed in `CloudAgents.HandoffPushQueue`. Pure rules sit in
+`HandoffPushQueue` (the Docker glue in `push_docker.l`/`docker_manager.l` is not reachable from a `@test_module`). Everything in it is labelled "captured by the runner": it counts for nothing in a
 ready condition, whatever it says.
 
 ## Provenance capture (Testamur §4.1 / ADR-0004; audit WP4)

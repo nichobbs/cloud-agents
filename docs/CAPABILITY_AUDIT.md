@@ -224,7 +224,7 @@ container-callback routes, then calls `CloudAgents.OAuth.authenticateRequest`
 4. Container callback routes authenticate against a per-session minted
    callback bearer token instead (`src/handlers/callbacks.l`).
 
-The maintenance endpoints (`reap`, `trigger-jobs`, `drain-graph-ingest`,
+The maintenance endpoints (`reap`, `trigger-jobs`, `drain-graph-ingest`, `drain-handoff-push`,
 `ledger-sync`, `observe`) additionally require the resolved identity to be
 the operator, so an OAuth user cannot run a cross-tenant sweep.
 

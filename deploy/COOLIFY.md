@@ -132,6 +132,7 @@ below), reaching the API directly at `http://api:8080`:
 | `/api/maintenance/reap` | `MAINTENANCE_REAP_SECONDS` (60) | `MAINTENANCE_REAP_TIMEOUT_SECONDS` (1800) | frees sessions whose run died (no heartbeat for 2 minutes) and stops idle warm containers |
 | `/api/maintenance/trigger-jobs` | `MAINTENANCE_TRIGGER_JOBS_SECONDS` (60) | `MAINTENANCE_TRIGGER_JOBS_TIMEOUT_SECONDS` (10800) | runs due scheduled jobs |
 | `/api/maintenance/drain-graph-ingest` | `MAINTENANCE_DRAIN_GRAPH_INGEST_SECONDS` (60) | `MAINTENANCE_DRAIN_GRAPH_INGEST_TIMEOUT_SECONDS` (1800) | retries failed graph-ingest deliveries |
+| `/api/maintenance/drain-handoff-push` | `MAINTENANCE_DRAIN_HANDOFF_PUSH_SECONDS` (15) | `MAINTENANCE_DRAIN_HANDOFF_PUSH_TIMEOUT_SECONDS` (1800) | makes the queued hand-off branch pushes (`CLOUD_AGENTS_HANDOFF_PUSH_DRAIN_LIMIT`, default 3, at most 20 a call) |
 | `/api/maintenance/observe` | `MAINTENANCE_OBSERVE_SECONDS` (60) | `MAINTENANCE_OBSERVE_TIMEOUT_SECONDS` (10800) | runs queued ledger observer passes |
 | `/api/maintenance/ledger-sync` | `MAINTENANCE_LEDGER_SYNC_SECONDS` (300) | `MAINTENANCE_LEDGER_SYNC_TIMEOUT_SECONDS` (3600) | reconciles ledger items with GitHub |
 | `/api/maintenance/membership-sync` | `MAINTENANCE_MEMBERSHIP_SYNC_SECONDS` (300) | `MAINTENANCE_MEMBERSHIP_SYNC_TIMEOUT_SECONDS` (1800) | re-checks GitHub organisation memberships over an hour old, so a member removed on GitHub loses access within the hour |

@@ -223,7 +223,7 @@ couples everything to one host:
   and per-user harness homes (`workspaceVolumeBindFor`/`homeVolumeBindFor`)
   are named volumes on that host. Until #1135 the DB lived in the container
   layer and every redeploy lost all sessions.
-- Periodic work (`/api/maintenance/{reap,trigger-jobs,drain-graph-ingest,
+- Periodic work (`/api/maintenance/{reap,trigger-jobs,drain-graph-ingest,drain-handoff-push,
   observe,ledger-sync}`) is operator-polled and assumes one caller.
 - Tenancy is by naming convention only (`gh-<id>` volume keys, `user_id`
   columns); there is no database-enforced isolation. Auth fails open when

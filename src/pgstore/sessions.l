@@ -157,8 +157,9 @@ pub func getSessions(
   return Ok(value = list)
 }
 
-/// How many sessions the caller has created in the last `hours` hours, on the database clock
-/// (`created_at` is the app's clock at creation, so the window is as accurate as that). Observer
+/// How many sessions the caller has created in the last `hours` hours, against the database
+/// clock (`now()`). `created_at` is written from the app's clock at creation, so any skew between the
+/// two shifts the edge of the window by that much. Observer
 /// sessions are not counted. Used for the hand-off token's daily creation cap.
 pub func countCreatedWithinHours(
   userId: in String, sc: in CloudAgents.Pg.TenantScope, hours: in Int

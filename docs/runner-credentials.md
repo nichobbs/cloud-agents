@@ -438,9 +438,10 @@ push at all (`docs/rangefinder-handoff.md`, decision 1). Two things make that so
    `GET /api/sessions/{id}/credential-grants` shows them. The vault token is no way round it: a hand-off owner
    is no user and has no vault.
 2. **cloud-agents pushes, from the API side.** After a SUCCESSFUL run (never a failed, timed out or cancelled
-   one) of a hand-off session, `pushHandoffBranch` (`src/docker_manager.l`, called next to
-   `emitRunnerCheckpoint` in both end-of-run paths) calls `CloudAgents.HandoffPushFlow.pushAndOpenDraftPr`,
-   which pushes the session's `rf/` branch and opens a DRAFT pull request. This is a new credential path and
+   one) of a hand-off session, `queueHandoffPush` (`src/docker_manager.l`, called next to
+   `emitRunnerCheckpoint` in both end-of-run paths) queues the push and returns; the operator-polled
+   `POST /api/maintenance/drain-handoff-push` then calls `CloudAgents.HandoffPushFlow.pushAndOpenDraftPr`
+   (see "The push is queued" below), which pushes the session's `rf/` branch and opens a DRAFT pull request. This is a new credential path and
    follows every rule of the existing ones:
 
    | Rule | Where |
@@ -453,7 +454,7 @@ push at all (`docs/rangefinder-handoff.md`, decision 1). Two things make that so
    | Its own grant row, BEFORE the token is used | `CredentialGrants.record` with source **`handoff_push`** (migration `0022`, which widens the `repo_source` check): the name `GITHUB_TOKEN`, the one repository, the push permissions, the expiry and the digest, against the run. If the row cannot be written nothing is pushed and the token is revoked (`grant_not_recorded`) |
    | The token is never logged or stored | it lives in this process's memory, the push container's environment and requests to `api.github.com`; the security-trail line and the grant row name no value; the push container's log is read only for marker lines, with any echoed token removed |
    | It ends with the step | revoked at GitHub (`DELETE /installation/token`) in every outcome; at most one hour either way |
-   | One per run | a run that already has a `handoff_push` row is refused (`already_pushed`); a new message is a new run |
+   | One per run | the queue holds one row per (tenant, session, run) (a unique key), a run whose outcome shows the push ended is refused (`already_pushed`), and a run with `maxAttempts` (4) `handoff_push` grant rows is refused (`attempts_exhausted`); a new message is a new run |
 
    A `handoff_push` row (like `request_secret` and `app_token_renewal` rows) is never a run's base grant
    (`RunnerCredentials.isBaseGrantSource`), so renewal and `request_secret` never read it as the run's mode.
@@ -490,8 +491,8 @@ leaves the branch pushed and opens nothing else.
 `draft_opened` or `draft_exists`. Every outcome is logged and recorded in the security trail as a
 `runner_credentials` event (`source:handoff_push`, the pull request number on success) and never fails the run.
 Every outcome except `skipped` and a second push in the same run (`already_pushed`) is also kept in
-`handoff_push_outcomes` (migration `0023`, a tenant table, append-only for the service role, written by
-`pushAndOpenDraftPr` and best-effort like the rest), and `GET /api/sessions/{id}/handoff-summary`
+`handoff_push_outcomes` (migration `0023`, a tenant table, append-only for the service role, written by the drain
+in the same transaction that closes the queue row), and `GET /api/sessions/{id}/handoff-summary`
 (`docs/handoff-token.md`) serves the newest one. When the script cannot count the commits ahead of the default
 branch (#1441) the branch is still pushed, but no pull request is opened blindly: the outcome is `pushed_no_pr`,
 code `ahead_unknown`.
@@ -503,9 +504,46 @@ push or open a pull request, cloud-agents does both), `docker/entrypoint-codex.s
 and `docker/create-fallback-branch.sh` does not move a run off its `rf/` branch. The read-only token remains the
 control; the policy only stops the agent wasting turns on pushes that cannot work.
 
-**The push runs inline (#1439).** `pushHandoffBranch` still runs synchronously at the end of the run, so a slow
-GitHub or push container (180 s cap) delays the run's result. It is left inline here: moving it off the response
-path needs a durable "push pending" state and a retry, which is more than a small change (see the PR description).
+**The push is queued (#1439).** The push used to run inside the end of the run, so a slow GitHub or push
+container (180 s cap) delayed the run's result by up to that. Now the run end only enqueues a row
+(`CloudAgents.HandoffPushDrain.enqueueRun`, a handful of milliseconds) and returns.
+
+- **The table.** `handoff_push_queue` (migration `0024`): a tenant table with forced row-level security, one row per
+  (tenant, session, run) so a run is queued at most once. The service role may INSERT and SELECT, and UPDATE
+  only the state columns (`state`, `attempts`, `next_attempt_at`, `claimed_until`, `last_code`, `last_message`,
+  `updated_at`, `finished_at`); it has no DELETE or TRUNCATE, and the startup self-check enforces both. A trigger is
+  the state machine: `pending` -> `pushing` (attempts +1), `pushing` -> `pending` (a retry, with a later
+  `next_attempt_at`), `pushing` -> `done` or `given_up`; a closed row never changes again.
+- **The drain.** `POST /api/maintenance/drain-handoff-push` (operator-only maintenance route, polled by
+  `deploy/maintenance.sh` every `MAINTENANCE_DRAIN_HANDOFF_PUSH_SECONDS`, default 15; both Caddyfiles already answer
+  404 for `/api/maintenance*` on the public listener). It claims up to `CLOUD_AGENTS_HANDOFF_PUSH_DRAIN_LIMIT` rows
+  (default 3, at most 20) through the SECURITY DEFINER function `claim_handoff_pushes` (`FOR UPDATE SKIP LOCKED`, a
+  lease in `claimed_until`), then makes each push with the same flow as before, so every property of the table above
+  (freeze gate before and after the mint, `selectCredentials`, the grant row before use, revoke in every outcome,
+  no vault fallback, `rf/` refspec only) is unchanged. The drain holds no tenant scope across rows: each row is read
+  and settled under its own tenant.
+- **Attempts are counted before the token is minted.** The claim sets `pushing` and adds one to `attempts` first,
+  so the bound holds even if the worker dies mid-push. At most 4 attempts; a retryable failure waits 60 s, then
+  300 s, then 900 s. Retryable: `app_token_failed` (GitHub or the broker failed while minting; the broker message
+  prefix `no GitHub App token for this run (` is the marker), `app_unavailable` (the tenant App could not be read),
+  and a plain `failed` push. Permanent: a freeze, `not_permitted`, `no_app_token` (no App, no installation, an
+  uncovered repository), a bad branch, `superseded` (a newer run exists). When the attempts run out the row closes
+  `given_up` and the outcome is recorded as `failed`/`refused` with code `attempts_exhausted`, which the hand-off
+  summary already understands.
+- **A success is never retried**, so a retry never mints a second token for a push that reached GitHub:
+  `draft_opened`, `draft_exists`, `pushed_no_pr` and `nothing_to_push` close the row as `done`. The flow itself
+  also refuses when the run's outcome already shows an ended push, and when four grant rows exist for the run.
+- **An interrupted push is not retried.** A `pushing` row whose lease expired means a worker died after it may
+  have minted a token and possibly pushed, so the result is unknown. The drain closes it `given_up`, recording
+  `failed` with code `interrupted`, and never attempts it again. That is deliberate: a repeat could mint a second
+  token for a push that already succeeded. The branch may be on GitHub regardless.
+- **The summary.** While a row is open the hand-off summary reports `push.state` `pending` with `attempts`,
+  `maxAttempts` and `lastCode`; it never reads as `not_recorded`. See `docs/handoff-token.md`.
+- **Atomic close.** The queue row's final state and the `handoff_push_outcomes` row are written in one
+  transaction, so a row never closes without an outcome (and an outcome never lands for an open row).
+- **Latency.** The first push now starts at the next poll, so the branch appears up to one poll interval after the
+  run (15 s by default) instead of during it. The lease (`attempt cap 300 s + 60 s`) must exceed one attempt; the
+  poller's timeout (default 1800 s) covers a full drain of 3 rows.
 
 **Not verified here.** The Docker side (`runPushContainer`, the five entrypoint hooks, the Dockerfile copies) only
 runs on a Docker host, and a `@test_module` cannot reach `CloudAgents.Docker`. The script is tested on its own
@@ -629,7 +667,9 @@ write-before-start grant record), `CloudAgents.PgStore.CredentialGrants` (migrat
 Hand-off runs add `CloudAgents.HandoffPush` (pure: permission sets, the push decision, the refspec, the
 `handoff_push` grant row, the push container's environment and log, the pull request text and JSON),
 `CloudAgents.HandoffPushFlow` (the ordered flow over a `GitHubPort` and a `PushRunner`), the Docker side in
-`src/docker_manager.l` (`pushHandoffBranch`, `runPushContainer`, `DockerPushRunner`), `docker/handoff-push.sh`
+`src/docker_manager.l` (`queueHandoffPush`, `runPushContainer`, `DockerPushRunner`), the queue
+(`CloudAgents.HandoffPushQueue` pure rules, `CloudAgents.PgStore.HandoffPushQueue`, `CloudAgents.HandoffPushDrain`,
+`CloudAgents.HandoffPushDocker`, migration `0024`), `docker/handoff-push.sh`
 and migration `0022_handoff_push_grants`.
 
 The App private key is loaded by parsing the PEM's DER in Lyric and handing .NET the XML form

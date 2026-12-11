@@ -79,10 +79,14 @@ session that does not exist. It writes nothing and mints nothing, so a freeze do
 - **`push` is scoped to the session's current run** (#1443). The stored row carries the run number
   (`handoff_push_outcomes.run_seq`) and `latestOutcome` returns only the row whose run is the session's `run_seq`, read
   in the same statement. An earlier run's `pushed` or `draft_opened` is therefore never shown beside a later run's
-  status. When the current run has no outcome the push is `{"recorded":false,"state":"in_progress"}` while the run is
-  `RUNNING`, and `{"recorded":false,"state":"not_recorded"}` otherwise: the run did not succeed, the push step did not
-  run for it, or its record was lost (the write is best-effort). `not_recorded` means unknown, never "pushed": a
-  consumer must treat it as not pushed, `branch.pushed` is false and `pullRequest` is null. A recorded outcome has no
+  status. When the current run has no outcome the push is, in order: `{"recorded":false,"state":"pending","attempts":N,"maxAttempts":4,"lastCode":"..."}`
+  when the run's push is queued or being made (migration `0024`, `handoff_push_queue`; `lastCode` is empty before a
+  first failure and is the last retryable code, such as `app_token_failed`, after one); `{"recorded":false,"state":"in_progress"}`
+  while the run is `RUNNING`; `{"recorded":false,"state":"not_recorded"}` for an `IDLE` or `WARM` session (the run did not succeed or
+  was never queued); and `{"recorded":false,"state":"unknown"}` for any other status, so that a status this code does
+  not know is never claimed as "not recorded" (#1447). A queued push that gives up ends as a recorded `failed` or
+  `refused` outcome (code `attempts_exhausted` or `interrupted`). `pending`, `not_recorded` and `unknown` mean unknown, never "pushed": a
+  consumer must treat each as not pushed, `branch.pushed` is false and `pullRequest` is null. A recorded outcome has no
   `state` field. A refused push (a bad branch, a freeze, no run in progress) is stored against its run too: the run in progress, or the session's last run when none is, and only an unreadable run number stores -1, which matches no run. No migration was needed. A reader that wants the earlier run's outcome can read the run's own summary at the time;
   the table keeps every row.
 - **`branch.pushed`** is true when the end-of-run push reached GitHub (`push.status` `draft_opened`, `draft_exists` or

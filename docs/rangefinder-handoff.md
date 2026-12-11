@@ -92,7 +92,7 @@ cloud-agents: the `rf_` token and its route allowlist (built), an end-of-run pus
 `draft` default for pull requests it opens (a per-profile setting, on unless an owner turns it off) with the
 end-of-run opener described above, a
 `GET /api/sessions/{id}/handoff-summary` (built) that returns the branch, whether it was pushed, the draft pull request, the commit count, the ledger summary and the chain
-check in one bounded response, with the "captured by the runner" label on every response and a durable record of the push outcome (migration `0023`), shown only for the session's current run (`push.state` is `in_progress` or `not_recorded` when the current run has no outcome, which a consumer must read as not pushed), and tests for each. The credential and freeze rules do not loosen, but the end-of-run push and draft-PR step is a NEW credential
+check in one bounded response, with the "captured by the runner" label on every response and a durable record of the push outcome (migration `0023`), shown only for the session's current run (`push.state` is `pending`, `in_progress`, `not_recorded` or `unknown` when the current run has no outcome, which a consumer must read as not pushed; the push is queued at run end and made by the operator-polled `drain-handoff-push` route, #1439), and tests for each. The credential and freeze rules do not loosen, but the end-of-run push and draft-PR step is a NEW credential
 path, so it must be minted after `Freezes.gate`, go through `RunnerCredentials.selectCredentials`, be restricted to
 the session's repositories, and be recorded as its own `run_credential_grants` row before it is used. It also needs a
 section in `docs/runner-credentials.md` (#1429, #1433).

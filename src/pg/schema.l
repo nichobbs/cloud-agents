@@ -73,12 +73,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0020_tenant_github_app_isolation", statements = tenantGithubAppIsolationStatements()),
     PgMigration(version = "0021_handoff_tokens", statements = handoffTokenStatements()),
     PgMigration(version = "0022_handoff_push_grants", statements = handoffPushGrantStatements()),
-    PgMigration(version = "0023_handoff_push_outcomes", statements = handoffPushOutcomeStatements())
+    PgMigration(version = "0023_handoff_push_outcomes", statements = handoffPushOutcomeStatements()),
+    PgMigration(version = "0024_handoff_push_queue", statements = handoffPushQueueStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0023_handoff_push_outcomes"
+  return "0024_handoff_push_queue"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1352,6 +1353,121 @@ func handoffPushOutcomeStatements(): slice[String] {
   stmts = stmts.append("REVOKE UPDATE, DELETE, TRUNCATE ON public.handoff_push_outcomes FROM cloudagents_app")
   stmts = stmts.append("CREATE INDEX handoff_push_outcomes_session ON public.handoff_push_outcomes (tenant_id, session_id, id DESC)")
   return stmts
+}
+
+/// Migration 0024: the queue of end-of-run pushes of hand-off sessions (docs/runner-credentials.md
+/// "The push is queued"). The end of a successful run writes ONE row for its run (`UNIQUE (tenant_id,
+/// session_id, run_seq)`: one push per run, whatever calls the enqueue twice) and returns; the
+/// operator-polled `POST /api/maintenance/drain-handoff-push` claims due rows, attempts the push, and
+/// either records the final outcome in `handoff_push_outcomes` (0023) in the same transaction that
+/// closes the row, or schedules a bounded retry.
+///
+/// A tenant table (forced RLS) like its sibling, but a STATE table, not append-only: the service role
+/// holds SELECT and INSERT and UPDATE on the six state columns only (never the columns that say what
+/// is pushed and for whom: session, run, owner, repository, branch, harness, profile), no DELETE and
+/// no TRUNCATE, so a row is never lost and a compromised service role cannot redirect a queued push.
+/// A trigger enforces the state machine the pure rules state (`CloudAgents.HandoffPushQueue.
+/// transitionAllowed`): `pending` to `pushing` (a claim; attempts go up by exactly one, before the
+/// token exists), `pending` to `pending` (only the due time moves), `pushing` back to `pending` (a
+/// bounded retry), `pushing` to `done` or `given_up`, `pushing` to `pushing` (a lease taken over from a
+/// lost worker, which then closes the row as interrupted); `done` and `given_up` are final. `claim_handoff_pushes` is the same kind of lease
+/// as the graph-ingest outbox's: it selects and leases rows across tenants in one statement, returns
+/// scope keys only, and the claimer role can change nothing but the lease columns.
+func handoffPushQueueStatements(): slice[String] {
+  var stmts = tenantTable(
+    "handoff_push_queue",
+    "id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " + "session_id text NOT NULL CHECK (session_id <> ''), " +
+      "run_seq integer NOT NULL CHECK (run_seq >= 0), " +
+      "user_id text NOT NULL CHECK (user_id <> ''), " +
+      "repo_url text NOT NULL CHECK (length(repo_url) <= 500), " +
+      "branch text NOT NULL CHECK (length(branch) <= 200), " +
+      "harness text NOT NULL CHECK (length(harness) <= 64), " +
+      "profile_id text NOT NULL DEFAULT '' CHECK (length(profile_id) <= 200), " +
+      "state text NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'pushing', 'done', 'given_up')), " +
+      "attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0 AND attempts <= 10), " +
+      "next_attempt_at timestamptz NOT NULL DEFAULT now(), " +
+      "claimed_until timestamptz, " +
+      "last_code text NOT NULL DEFAULT '' CHECK (length(last_code) <= 64), " +
+      "last_message text NOT NULL DEFAULT '' CHECK (length(last_message) <= 300), " +
+      "created_at timestamptz NOT NULL DEFAULT now(), " +
+      "updated_at timestamptz NOT NULL DEFAULT now(), " +
+      "finished_at timestamptz, " +
+      "UNIQUE (tenant_id, session_id, run_seq)"
+  )
+  stmts = stmts.append("REVOKE UPDATE, DELETE, TRUNCATE ON public.handoff_push_queue FROM cloudagents_app")
+  stmts = stmts.append(
+    "GRANT UPDATE (state, attempts, next_attempt_at, claimed_until, last_code, last_message, updated_at, finished_at) " +
+      "ON public.handoff_push_queue TO cloudagents_app"
+  )
+  stmts = stmts.append(
+    "CREATE INDEX handoff_push_queue_due ON public.handoff_push_queue (next_attempt_at) WHERE state IN ('pending', 'pushing')"
+  )
+  stmts = stmts.append("CREATE INDEX handoff_push_queue_session ON public.handoff_push_queue (tenant_id, session_id, run_seq DESC)")
+  stmts = stmts.append(handoffPushQueueGuardFn())
+  stmts = stmts.append(
+    "CREATE TRIGGER handoff_push_queue_guard BEFORE UPDATE ON public.handoff_push_queue FOR EACH ROW " +
+      "EXECUTE FUNCTION public.handoff_push_queue_guard()"
+  )
+  stmts = stmts.append("GRANT CREATE ON SCHEMA public TO cloudagents_claimer")
+  stmts = stmts.append(
+    "CREATE POLICY claimer_select ON public.handoff_push_queue FOR SELECT TO cloudagents_claimer USING (true)"
+  )
+  stmts = stmts.append(
+    "CREATE POLICY claimer_update ON public.handoff_push_queue FOR UPDATE TO cloudagents_claimer USING (true)"
+  )
+  stmts = stmts.append(
+    "GRANT SELECT (tenant_id, id, user_id, state, attempts, next_attempt_at, claimed_until), " +
+      "UPDATE (state, attempts, claimed_until, updated_at) ON public.handoff_push_queue TO cloudagents_claimer"
+  )
+  stmts = stmts.append("SET ROLE cloudagents_claimer")
+  stmts = stmts.append(claimHandoffPushesFn())
+  stmts = stmts.append("REVOKE ALL ON FUNCTION public.claim_handoff_pushes(integer, integer) FROM PUBLIC")
+  stmts = stmts.append("GRANT EXECUTE ON FUNCTION public.claim_handoff_pushes(integer, integer) TO cloudagents_app")
+  stmts = stmts.append("RESET ROLE")
+  stmts = stmts.append("REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer")
+  return stmts
+}
+
+/// The state machine of `handoff_push_queue`, enforced where it cannot be bypassed. A final row
+/// (`done`, `given_up`) never changes; `attempts` moves by exactly one and only on the claim of a
+/// `pending` row (so the attempt is counted before any token is minted, and a crash cannot give a
+/// push more attempts); a retry goes back to `pending`, never to `done`.
+func handoffPushQueueGuardFn(): String {
+  return "CREATE FUNCTION public.handoff_push_queue_guard() RETURNS trigger LANGUAGE plpgsql " +
+    "SET search_path = pg_catalog, public AS $fn$ BEGIN " +
+    "IF OLD.state IN ('done', 'given_up') THEN " +
+    "RAISE EXCEPTION 'handoff_push_queue: a final row does not change' USING ERRCODE = 'check_violation'; END IF; " +
+    "IF NOT ((OLD.state = 'pending' AND NEW.state IN ('pending', 'pushing')) OR (OLD.state = 'pushing' AND " +
+    "NEW.state IN ('pushing', 'pending', 'done', 'given_up'))) THEN " +
+    "RAISE EXCEPTION 'handoff_push_queue: % to % is not a transition', OLD.state, NEW.state " +
+    "USING ERRCODE = 'check_violation'; END IF; " +
+    "IF NEW.attempts <> OLD.attempts + (CASE WHEN OLD.state = 'pending' AND NEW.state = 'pushing' THEN 1 ELSE 0 END) THEN " +
+    "RAISE EXCEPTION 'handoff_push_queue: attempts move only when a pending row is claimed' " +
+    "USING ERRCODE = 'check_violation'; END IF; " +
+    "IF NEW.state IN ('done', 'given_up') AND NEW.finished_at IS NULL THEN NEW.finished_at := pg_catalog.now(); END IF; " +
+    "RETURN NEW; END $fn$"
+}
+
+/// Leases due `pending` rows (and `pushing` rows whose lease ran out, which a lost worker left) in
+/// every tenant: the first becomes `pushing` with `attempts` + 1, the second keeps its attempts and
+/// is returned as `pushing` so the drain closes it as interrupted. The lease is set in the same
+/// statement that selects the rows, because the SKIP LOCKED row lock alone is released when the
+/// claim commits. Bounded limit and lease, scope keys only.
+func claimHandoffPushesFn(): String {
+  return "CREATE FUNCTION public.claim_handoff_pushes(p_limit integer, p_lease_seconds integer) " +
+    "RETURNS TABLE (tenant_id text, id bigint, user_id text, prior_state text) LANGUAGE sql SECURITY DEFINER " +
+    "SET search_path = pg_catalog, pg_temp AS $fn$ " +
+    "UPDATE public.handoff_push_queue AS o " +
+    "SET state = 'pushing', " +
+    "attempts = o.attempts + (CASE WHEN d.prior = 'pending' THEN 1 ELSE 0 END), " +
+    "claimed_until = pg_catalog.now() + pg_catalog.make_interval(secs => LEAST(GREATEST(p_lease_seconds, 1), 7200)), " +
+    "updated_at = pg_catalog.now() " +
+    "FROM (SELECT q.tenant_id, q.id, q.state AS prior FROM public.handoff_push_queue AS q " +
+    "WHERE (q.state = 'pending' AND q.next_attempt_at <= pg_catalog.now()) " +
+    "OR (q.state = 'pushing' AND q.claimed_until < pg_catalog.now()) " +
+    "ORDER BY q.next_attempt_at LIMIT LEAST(GREATEST(p_limit, 0), 20) FOR UPDATE SKIP LOCKED) AS d " +
+    "WHERE o.tenant_id = d.tenant_id AND o.id = d.id " +
+    "RETURNING o.tenant_id, o.id, o.user_id, d.prior $fn$"
 }
 
 /// Migration 0012: whether a profile's sessions trust the cloned repository's own `.mcp.json`

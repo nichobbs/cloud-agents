@@ -5,7 +5,9 @@
 //! token is minted for the session's one repository with the push permissions, its own grant row
 //! is written BEFORE it is used, the token reaches only the container and GitHub's API and is
 //! revoked in every outcome, the one branch is pushed and a DRAFT pull request opened, and
-//! nothing but the base grant of the run is ever read as the run's grant.
+//! nothing but the base grant of the run is ever read as the run's grant. The step is one ATTEMPT
+//! of a queued push (docs/runner-credentials.md "The push is queued"): it records nothing itself, and
+//! the tests that read the kept outcome go through the queue (`pushAndKeep`).
 @test_module
 package CloudAgents.HandoffPushFlowTests
 
@@ -22,7 +24,9 @@ import CloudAgents.GitHubApp
 import CloudAgents.Handoff
 import CloudAgents.HandoffPush
 import CloudAgents.HandoffSummary
+import CloudAgents.HandoffPushDrain
 import CloudAgents.HandoffPushFlow
+import CloudAgents.HandoffPushQueue
 import CloudAgents.KeyCache
 import CloudAgents.Pg
 import CloudAgents.Pg.Migrate
@@ -30,6 +34,7 @@ import CloudAgents.PgStore
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.HandoffPushOutcomes
+import CloudAgents.PgStore.HandoffPushQueue
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.SecurityEvents
 import CloudAgents.PgStore.Tenancy
@@ -167,7 +172,7 @@ func okRunLog(): String {
 }
 
 func resetLog(sessionId: in String, tenantId: in String): Unit {
-  for k in ["calls", "mints", "mintbody", "revoked", "runs", "runargs", "runtoken", "prbody", "prposts", "failmint", "failrepo", "failpr", "existingpr", "runerr", "freezeonmint", "grantsAtFirstUse", "grantsAtRun", "mintcode"] {
+  for k in ["calls", "mints", "mintbody", "revoked", "runs", "runargs", "runtoken", "prbody", "prposts", "failmint", "failrepo", "failpr", "existingpr", "runerr", "freezeonmint", "grantsAtFirstUse", "grantsAtRun", "mintcode", "lastoutcome"] {
     trace.write(k, "")
   }
   trace.write("sid", sessionId)
@@ -367,13 +372,50 @@ func platformApp(): Option[AppConfig] {
   return Some(value = AppConfig(appId = "123456", keyPem = testKey))
 }
 
+/// One attempt of the push for run 3, directly: what the queue's drain calls for a row.
 func push(w: in World): PushOutcome {
-  return pushAndOpenDraftPr(FakePort(), FakeRunner(), tenantApp(), platformApp(), w.sc, w.sessionId, "https://github.com/acme/web", w.branch, nowSec)
+  return pushAndOpenDraftPr(FakePort(), FakeRunner(), tenantApp(), platformApp(), w.sc, w.sessionId, 3, "https://github.com/acme/web", w.branch, nowSec)
 }
 
 func pushNoApp(w: in World): PushOutcome {
   val none: Option[AppConfig] = None
-  return pushAndOpenDraftPr(FakePort(), FakeRunner(), tenantApp(), none, w.sc, w.sessionId, "https://github.com/acme/web", w.branch, nowSec)
+  return pushAndOpenDraftPr(FakePort(), FakeRunner(), tenantApp(), none, w.sc, w.sessionId, 3, "https://github.com/acme/web", w.branch, nowSec)
+}
+
+record FlowAttempter {
+}
+
+/// The queue's attempter over the fake GitHub and the fake push container: the real flow, real database.
+impl PushAttempter for FlowAttempter {
+  func attempt(job: in CloudAgents.PgStore.HandoffPushQueue.QueuedPush): PushOutcome {
+    val r = pushAndOpenDraftPr(
+      FakePort(), FakeRunner(), tenantApp(), platformApp(), job.tenant, job.sessionId, job.runSeq, job.repoUrl, job.branch, nowSec
+    )
+    trace.write("lastoutcome", r.status + "|" + r.code)
+    return r
+  }
+}
+
+/// Queue the run's push, claim that one row and settle it through the queue, as the drain does, so the outcome is kept (or
+/// the retry scheduled) exactly as in production. Returns how the row was settled; the flow's own outcome is `lastOutcome()`.
+func pushAndKeep(w: in World): String {
+  trace.write("lastoutcome", "")
+  match CloudAgents.PgStore.HandoffPushQueue.enqueue(w.sc, w.sessionId, 3, "https://github.com/acme/web", w.branch, "claude", "") {
+    case Ok(_) -> ()
+    case Err(e) -> panic("enqueue failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  val claimed = match CloudAgents.PgStore.HandoffPushQueue.claimOne(w.sc, w.sessionId, 3, 600) {
+    case Ok(c) -> c
+    case Err(e) -> panic("claim failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  return match claimed {
+    case Some(job) -> CloudAgents.HandoffPushDrain.settleClaimed(FlowAttempter(), job)
+    case None -> "not_claimed"
+  }
+}
+
+func lastOutcome(): String {
+  return trace.read("lastoutcome")
 }
 
 func grants(w: in World): slice[CloudAgents.PgStore.CredentialGrants.StoredGrant] {
@@ -461,17 +503,42 @@ test "a successful hand-off run is pushed on a push token minted for its one rep
   assertTrue(events.contains("result:draft_opened:ok;pr:7"), "and the result: " + events)
 }
 
-test "a second push in the same run is refused: one push token per run" {
+test "a push that succeeded is never repeated: the queue holds one row per run and the flow refuses before it mints" {
   if not live() {
     return
   }
   val w = handoffWorld("app_token", "default", fullGrant())
-  assertEqual(push(w).status, "draft_opened", "the first push")
+  assertEqual(pushAndKeep(w), "closed", "the first push closes its row")
+  assertEqual(lastOutcome(), "draft_opened|ok", "and opened the draft")
+  // Queueing the run again adds no row, so nothing can claim it.
+  assertEqual(pushAndKeep(w), "not_claimed", "the second enqueue adds nothing and nothing is claimed")
+  // Even a caller that bypasses the queue is refused by the recorded outcome, before anything is minted.
   val again = push(w)
-  assertEqual(again.status, "refused", "the second is refused")
+  assertEqual(again.status, "refused", "refused")
   assertEqual(again.code, "already_pushed", "code")
   assertEqualInt(mints(), 1, "no second token")
   assertEqualInt(grants(w).length.toInt(), 2, "no second row")
+  assertEqualInt(trace.read("runs").length.toInt(), 1, "no second container")
+}
+
+test "a run's push has a fixed number of tokens: one grant row per attempt, and no more than the attempts" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  // Failed attempts that minted a token each wrote their own grant row; with the attempts used the flow refuses.
+  trace.write("runerr", "Docker API error creating push container")
+  var n = 0
+  while n < CloudAgents.HandoffPushQueue.maxAttempts {
+    assertEqual(push(w).code, "push_container", "attempt " + toString(n + 1) + " failed in the container")
+    n = n + 1
+  }
+  assertEqualInt(mints(), CloudAgents.HandoffPushQueue.maxAttempts, "one token per attempt")
+  assertEqualInt(grants(w).length.toInt(), 1 + CloudAgents.HandoffPushQueue.maxAttempts, "and one row per token")
+  val extra = push(w)
+  assertEqual(extra.status, "refused", "the next attempt is refused")
+  assertEqual(extra.code, "attempts_exhausted", "because the attempts are used")
+  assertEqualInt(mints(), CloudAgents.HandoffPushQueue.maxAttempts, "no token beyond the bound")
 }
 
 test "a push row never becomes the run's base grant: the run can still renew, and its renewal stays read-only" {
@@ -528,6 +595,7 @@ test "no App token, no push: with no App configured nothing is minted and the va
   val r = pushNoApp(w)
   assertEqual(r.status, "refused", "refused")
   assertEqual(r.code, "no_app_token", "code")
+  assertFalse(CloudAgents.HandoffPushQueue.isRetryable(r.status, r.code), "no App at all is permanent, never retried")
   assertTrue(r.message.contains("CLOUD_AGENTS_REQUIRE_APP_TOKENS") or r.message.contains("GitHub App"), "says why: " + r.message)
   assertEqualInt(trace.read("runs").length.toInt(), 0, "no container")
   assertEqualInt(grants(w).length.toInt(), 1, "no row")
@@ -592,6 +660,8 @@ test "a GitHub error minting the push token refuses the push and falls back to n
     trace.write("failmint", status)
     val r = push(w)
     assertEqual(r.status, "refused", status + " refused")
+    assertEqual(r.code, "app_token_failed", status + ": a failed mint is the retryable kind of refusal")
+    assertTrue(CloudAgents.HandoffPushQueue.isRetryable(r.status, r.code), status + ": and the queue retries it")
     assertEqualInt(trace.read("runs").length.toInt(), 0, status + ": no container")
     assertEqualInt(grants(w).length.toInt(), 1, status + ": no row")
     assertFalse(r.message.contains(pushToken), "no token in the message")
@@ -739,7 +809,8 @@ test "the outcome of the push is kept: the draft pull request, its number and ad
   }
   val w = handoffWorld("app_token", "default", fullGrant())
   assertFalse(keptOutcome(w).recorded, "nothing before the step")
-  assertEqual(push(w).status, "draft_opened", "the push")
+  assertEqual(pushAndKeep(w), "closed", "the push")
+  assertEqual(lastOutcome(), "draft_opened|ok", "opened")
   val k = keptOutcome(w)
   assertTrue(k.recorded, "kept")
   assertEqual(k.status, "draft_opened", "status")
@@ -762,7 +833,7 @@ test "a second push in the same run does not replace the kept outcome of the fir
     return
   }
   val w = handoffWorld("app_token", "default", fullGrant())
-  assertEqual(push(w).status, "draft_opened", "the first push")
+  assertEqual(pushAndKeep(w), "closed", "the first push")
   assertEqual(push(w).code, "already_pushed", "the second is refused")
   val k = keptOutcome(w)
   assertEqual(k.status, "draft_opened", "the first outcome still stands")
@@ -775,9 +846,10 @@ test "a refusal is kept, with its reason and nothing pushed" {
   }
   val w = handoffWorld("app_token", "default", fullGrant())
   freezeTenant(w.sc.tenantId)
-  val r = push(w)
+  val settled = pushAndKeep(w)
   unfreezeTenant(w.sc.tenantId)
-  assertEqual(r.code, "frozen", "refused for the freeze")
+  assertEqual(settled, "gave_up", "a freeze ends the push, it is not retried")
+  assertEqual(lastOutcome(), "refused|frozen", "refused for the freeze")
   val k = keptOutcome(w)
   assertEqual(k.status, "refused", "kept as refused")
   assertEqual(k.code, "frozen", "with the reason")
@@ -786,19 +858,54 @@ test "a refusal is kept, with its reason and nothing pushed" {
   assertFalse(CloudAgents.HandoffSummary.hasPullRequest(k), "no pull request")
 }
 
-test "a refusal because no run is in progress is kept against the session's last run, and a bad branch against the current run" {
+test "the push runs after the run has ended: an IDLE session's run is still pushed" {
   if not live() {
     return
   }
   val w = handoffWorld("app_token", "default", fullGrant())
   setSessionColumns(w.sc, w.sessionId, "status = 'IDLE'")
   val r = push(w)
-  assertEqual(r.code, "no_run", "no run in progress")
-  val k = keptOutcome(w)
-  assertEqual(k.code, "no_run", "kept")
-  assertEqualInt(k.runSeq, 3, "against the session's last run, not -1")
+  assertEqual(r.status, "draft_opened", "pushed: " + r.code + " " + r.message)
+  assertEqualInt(mints(), 1, "one token")
+  assertTrue(revokedOnce(), "revoked")
+}
+
+test "a run a newer run has superseded is not pushed, and its refusal is kept against its own run" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  // Run 3's push is queued; a newer run (4) starts before the push is made.
+  match CloudAgents.PgStore.HandoffPushQueue.enqueue(w.sc, w.sessionId, 3, "https://github.com/acme/web", w.branch, "claude", "") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  setSessionColumns(w.sc, w.sessionId, "status = 'RUNNING', run_seq = 4")
+  val job = match CloudAgents.PgStore.HandoffPushQueue.claimOne(w.sc, w.sessionId, 3, 600) {
+    case Ok(Some(j)) -> j
+    case _ -> panic("expected a claim")
+  }
+  assertEqual(CloudAgents.HandoffPushDrain.settleClaimed(FlowAttempter(), job), "gave_up", "the push ends")
+  assertEqual(lastOutcome(), "refused|superseded", "refused as superseded")
+  assertEqualInt(mints(), 0, "no token was minted")
+  assertEqualInt(trace.read("runs").length.toInt(), 0, "no container ran")
+  assertEqualInt(grants(w).length.toInt(), 1, "only the base grant")
+  // It is kept against run 3, so the summary of run 4 does not show it as run 4's outcome.
+  assertFalse(keptOutcome(w).recorded, "the current run (4) has no outcome of its own yet")
+  assertEqual(
+    ownerScalarIn(w.sc.tenantId, "SELECT code AS v FROM handoff_push_outcomes WHERE session_id = @p0 AND run_seq = 3", [w.sessionId]),
+    "superseded", "kept against run 3"
+  )
+}
+
+test "a bad branch is kept against the current run" {
+  if not live() {
+    return
+  }
   val bad = worldFor("handoff:" + uid(), newOrg(), "claude/not-a-handoff-branch", "app_token", "default", fullGrant())
-  assertEqual(push(bad).code, "bad_branch", "refused")
+  assertEqual(pushAndKeep(bad), "gave_up", "refused for good")
+  assertEqual(lastOutcome(), "refused|bad_branch", "refused")
+  assertEqual(keptOutcome(bad).code, "bad_branch", "kept")
   assertEqualInt(keptOutcome(bad).runSeq, 3, "recorded against the current run")
 }
 
@@ -809,8 +916,10 @@ test "a session that is not a hand-off session keeps no outcome" {
   val u = newUser()
   val personal = CloudAgents.Pg.personalScope(u)
   val w = worldFor(u, personal.tenantId, "claude/some-work", "app_token", "default", fullGrant())
-  assertEqual(push(w).status, "skipped", "skipped")
+  assertEqual(pushAndKeep(w), "closed", "a row for a session that is not a hand-off session is closed without a push")
+  assertEqual(lastOutcome(), "skipped|not_handoff", "skipped")
   assertFalse(keptOutcome(w).recorded, "nothing kept")
+  assertEqualInt(mints(), 0, "nothing minted")
 }
 
 test "a branch whose commits ahead cannot be counted is pushed but no pull request is opened blindly" {
@@ -819,9 +928,8 @@ test "a branch whose commits ahead cannot be counted is pushed but no pull reque
   }
   val w = handoffWorld("app_token", "default", fullGrant())
   trace.write("runlog", "CLOUD_AGENTS_PUSH_OK " + goodSha + " unknown\n")
-  val r = push(w)
-  assertEqual(r.status, "pushed_no_pr", "pushed, no pull request")
-  assertEqual(r.code, "ahead_unknown", "for the uncounted branch")
+  assertEqual(pushAndKeep(w), "closed", "a pushed branch closes its row, a missing pull request is not retried")
+  assertEqual(lastOutcome(), "pushed_no_pr|ahead_unknown", "pushed, no pull request, for the uncounted branch")
   assertEqualInt(trace.read("prposts").length.toInt(), 0, "no pull request was posted")
   assertTrue(revokedOnce(), "the token is revoked")
   val k = keptOutcome(w)
@@ -835,7 +943,7 @@ test "the outcome table is append-only for the service role: an update is refuse
     return
   }
   val w = handoffWorld("app_token", "default", fullGrant())
-  assertEqual(push(w).status, "draft_opened", "a row exists")
+  assertEqual(pushAndKeep(w), "closed", "a row exists")
   val u = match CloudAgents.PgStore.open(w.sc) {
     case Ok(x) -> x
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))

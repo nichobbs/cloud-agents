@@ -134,6 +134,24 @@ pub func check(conn: in DbConnection): Result[Unit, String] {
       )
     }
   }
+  // The hand-off push queue is a state table, not append-only (migration 0024): the service role may
+  // change its state columns and nothing else, and never delete a row or truncate the table. A grant of
+  // UPDATE on the table as a whole, or on any column that says what is pushed and for whom, would let a
+  // compromised service role redirect a queued push, so each is checked (docs/runner-credentials.md
+  // "The push is queued").
+  val queueBad = match one(conn, "SELECT COALESCE(has_table_privilege(current_user, to_regclass('public.handoff_push_queue'), 'UPDATE') OR " + "has_table_privilege(current_user, to_regclass('public.handoff_push_queue'), 'DELETE') OR " + "has_table_privilege(current_user, to_regclass('public.handoff_push_queue'), 'TRUNCATE') OR " + "has_column_privilege(current_user, to_regclass('public.handoff_push_queue'), 'tenant_id', 'UPDATE') OR " + "has_column_privilege(current_user, to_regclass('public.handoff_push_queue'), 'session_id', 'UPDATE') OR " + "has_column_privilege(current_user, to_regclass('public.handoff_push_queue'), 'run_seq', 'UPDATE') OR " + "has_column_privilege(current_user, to_regclass('public.handoff_push_queue'), 'user_id', 'UPDATE') OR " + "has_column_privilege(current_user, to_regclass('public.handoff_push_queue'), 'repo_url', 'UPDATE') OR " + "has_column_privilege(current_user, to_regclass('public.handoff_push_queue'), 'branch', 'UPDATE') OR " + "has_column_privilege(current_user, to_regclass('public.handoff_push_queue'), 'harness', 'UPDATE') OR " + "has_column_privilege(current_user, to_regclass('public.handoff_push_queue'), 'profile_id', 'UPDATE'), false)::text AS bad")? {
+    case Some(r) -> flag(r, "bad")
+    case None -> false
+  }
+  if queueBad {
+    return Err(
+      error = "service role '" + name + "' can DELETE, TRUNCATE or UPDATE the identity columns of public.handoff_push_queue; " +
+        "it may update only its state columns (REVOKE UPDATE, DELETE, TRUNCATE ON public.handoff_push_queue FROM " +
+        name +
+        ", then GRANT UPDATE on state columns only)" +
+        provisionHint()
+    )
+  }
   val want = CloudAgents.Pg.Schema.latestVersion()
   val have = match one(conn, "SELECT coalesce(max(version), '') AS v FROM public.schema_migrations") {
     case Ok(Some(r)) -> Db.dbGetString(r, "v")

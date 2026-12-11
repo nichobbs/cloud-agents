@@ -26,6 +26,7 @@ import CloudAgents.Ledger.Service
 import CloudAgents.Ledger.Summary
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.HandoffPushOutcomes
+import CloudAgents.PgStore.HandoffPushQueue
 import CloudAgents.PgStore.SessionEvents
 import CloudAgents.RunnerCredentials
 import CloudAgents.SessionStore
@@ -110,13 +111,22 @@ pub func handoffSummaryHandler(id: in String): Result[String, Web.ApiError] {
     case Ok(p) -> p
     case Err(e) -> return Err(error = dbError("push outcome", e))
   }
+  // A push still queued or being made is `pending`, never "not pushed"; only read when no outcome is recorded.
+  val queued = if push.recorded {
+    CloudAgents.HandoffSummary.noQueued()
+  } else {
+    match CloudAgents.PgStore.HandoffPushQueue.queueViewForCurrentRun(id, sc) {
+      case Ok(q) -> QueuedView(queued = q.isOpen, attempts = q.attempts, lastCode = q.lastCode)
+      case Err(e) -> return Err(error = dbError("push queue", e))
+    }
+  }
   val rows = match CloudAgents.PgStore.CredentialGrants.listForSession(id, sc.tenantId) {
     case Ok(r) -> r
     case Err(e) -> return Err(error = dbError("credential grants", e))
   }
   val grants = grantViews(rows, callerId)
   val input = SummaryInput(
-    sessionId = id, repoUrl = session.repoUrl, branch = session.branch, runStatus = session.status, push = push, chain = chain,
+    sessionId = id, repoUrl = session.repoUrl, branch = session.branch, runStatus = session.status, push = push, queued = queued, chain = chain,
     ledgerJson = ledger.toJson(), grants = grants, grantRowCount = grants.length.toInt()
   )
   return Ok(value = CloudAgents.HandoffSummary.renderSummary(input))
