@@ -192,7 +192,8 @@ create-fallback-branch.sh "entrypoint-antigravity" "${HARNESS}" "${BRANCH}" "${S
 # shellcheck source=repo-agy-trust.sh
 source /usr/local/bin/repo-agy-trust.sh
 cloud_agents_agy_restore /workspace
-cloud_agents_agy_quarantine /workspace || echo "entrypoint-antigravity: could not set the repository's agy config aside" >&2
+# Fail closed: if the repository's config cannot be set aside, agy must not start (#1458).
+cloud_agents_agy_quarantine_or_refuse /workspace || exit 70
 agy_pid=""
 agy_cleanup() { cloud_agents_agy_restore /workspace || true; }
 trap agy_cleanup EXIT

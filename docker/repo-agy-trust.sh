@@ -73,6 +73,14 @@ cloud_agents_agy_quarantine() {
     return 0
 }
 
+# Fail-closed wrapper for the entrypoint: a failed quarantine means the repository's MCP
+# servers and hooks would run with the run's tokens, so the caller must not start agy.
+cloud_agents_agy_quarantine_or_refuse() {
+    cloud_agents_agy_quarantine "$@" && return 0
+    echo "repo-agy-trust: could not set the repository's agy config aside; refusing to start agy (set CLOUD_AGENTS_TRUST_REPO_MCP=1 to trust the repository)" >&2
+    return 1
+}
+
 _cloud_agents_agy_move_aside() {
     local ws="$1" qdir="$2" rel="$3" flat
     flat="$(printf '%s' "$rel" | tr '/' '%')"

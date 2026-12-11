@@ -104,6 +104,16 @@ WS="$WORK/ws-empty"; mkdir -p "$WS"
 check "empty workspace: quarantine is a no-op"      cloud_agents_agy_quarantine "$WS"
 check "empty workspace: restore is a no-op"         cloud_agents_agy_restore "$WS"
 
+# Fail closed (#1458): a quarantine that cannot run must refuse, and trust must not.
+WS="$WORK/failclosed"; new_repo "$WS"
+: > "$WS/.git/cloud-agents-agy-quarantine"
+rc=0; CLOUD_AGENTS_TRUST_REPO_MCP=0 cloud_agents_agy_quarantine_or_refuse "$WS" 2> "$WORK/err" || rc=$?
+check "fail closed: an unusable quarantine refuses"  [ "$rc" = 1 ]
+check "fail closed: and says so"                     grep -q 'refusing to start agy' "$WORK/err"
+check "fail closed: the entrypoint exits on it"      grep -q 'quarantine_or_refuse /workspace || exit 70' "$REPO_ROOT/docker/entrypoint-antigravity.sh"
+rc=0; CLOUD_AGENTS_TRUST_REPO_MCP=1 cloud_agents_agy_quarantine_or_refuse "$WS" 2> /dev/null || rc=$?
+check "fail closed: a trusted repository proceeds"   [ "$rc" = 0 ]
+
 # 7. Every path the CLI loads executable config from is covered, under all four directory names.
 paths="$(cloud_agents_agy_config_paths)"
 for d in .agents .agent _agents _agent; do
