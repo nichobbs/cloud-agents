@@ -237,7 +237,8 @@ immortal and nothing broke on upgrade day.
    `DELETE /api/orgs/{id}/handoff-tokens/{tokenId}` the old one.
 
 At most 5 tokens are live per organisation, so an overlap needs a free slot. A token not rotated stops working at its
-expiry (30 days by default). See `docs/handoff-token.md`.
+expiry (30 days by default). A token also stops working (401, reason `minter_inactive`) when the person who minted it is no longer an owner or admin of the
+organisation, so remove or demote offboarded admins and revoke their tokens to free the slots; a token the operator minted has no such link. See `docs/handoff-token.md`.
 
 ## Testing a rotation end to end
 

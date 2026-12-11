@@ -85,6 +85,59 @@ pub func maxLiveTokensFrom(setting: in String): Int {
   return n
 }
 
+/// The most sessions one token may create in a rolling 24 hours when the deployment sets no limit.
+pub func defaultMaxSessionsPerDay(): Int {
+  return 100
+}
+
+/// The largest per-token daily session cap the deployment may configure.
+pub func maxSessionsPerDayCeiling(): Int {
+  return 1000
+}
+
+/// The per-token cap from `CLOUDAGENTS_HANDOFF_MAX_SESSIONS_PER_TOKEN_PER_DAY`: a whole number from
+/// 1 to the ceiling. Unset, blank, malformed, zero, negative or too large all give the default,
+/// never a larger cap than the ceiling.
+pub func maxSessionsPerDayFrom(setting: in String): Int {
+  val raw = setting.trim()
+  if raw.length == 0 or raw.length > 4 {
+    return defaultMaxSessionsPerDay()
+  }
+  var n = 0
+  var i = 0
+  while i < raw.length {
+    val c = raw.codeUnitAt(i)
+    if c < 48 or c > 57 {
+      return defaultMaxSessionsPerDay()
+    }
+    n = n * 10 + (c - 48)
+    i = i + 1
+  }
+  if n < 1 or n > maxSessionsPerDayCeiling() {
+    return defaultMaxSessionsPerDay()
+  }
+  return n
+}
+
+/// Whether a token that has created `created` sessions in the last 24 hours may create another.
+pub func sessionCapReached(created: in Int, cap: in Int): Bool {
+  return created >= cap
+}
+
+/// The `created_by` label of a token the operator minted (`CloudAgents.SecurityEvents.actorLabel`).
+/// It names no person, so the minter checks (still an owner or admin, user-scope freeze) do not
+/// apply to it: the operator is not a member of any organisation.
+pub val operatorMinter: String = "operator"
+
+/// The user a token's minter is for the per-request checks: "" when no person minted it (the
+/// operator), otherwise the `created_by` label, which is the minter's user id.
+pub func minterUserId(createdBy: in String): String {
+  if createdBy == operatorMinter {
+    return ""
+  }
+  return createdBy
+}
+
 /// The message for a label that is not 1 to `maxLabelLen` printable characters, or "" when it is fine.
 pub func labelProblem(label: in String): String {
   val l = label.trim()
@@ -303,6 +356,14 @@ pub func isAllowedRoute(r: in HandoffRoute): Bool {
   return match r {
     case HtNone -> false
     case _ -> true
+  }
+}
+
+/// Whether the route creates a session (the one the per-token daily cap counts).
+pub func isCreateRoute(r: in HandoffRoute): Bool {
+  return match r {
+    case HtCreateSession -> true
+    case _ -> false
   }
 }
 

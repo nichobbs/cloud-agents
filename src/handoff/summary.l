@@ -312,9 +312,16 @@ func proofJson(): String {
     ",\"note\":\"Captured by the runner: it shows what happened and verifies nothing. It counts for nothing in a ready condition; the review of the pull request is still the check.\"}"
 }
 
-func pushJson(p: in PushView): String {
+/// Why no push outcome is shown: the session's current run is still going (`in_progress`), or it has
+/// ended with no outcome recorded for it (`not_recorded`: the run did not succeed, the push step did
+/// not run, or its record was lost). Never read as "pushed"; an earlier run's outcome is not shown in its place.
+pub func pushStateOf(runStatus: in String): String {
+  return if runStatus == "RUNNING" { "in_progress" } else { "not_recorded" }
+}
+
+func pushJson(p: in PushView, runStatus: in String): String {
   if not p.recorded {
-    return "{\"recorded\":false}"
+    return "{\"recorded\":false,\"state\":" + str(pushStateOf(runStatus)) + "}"
   }
   return "{\"recorded\":true,\"runSeq\":" + toString(p.runSeq) + ",\"status\":" + str(p.status) + ",\"code\":" + str(p.code) + ",\"message\":" +
     str(boundedText(p.message, maxMessageLen)) +
@@ -347,7 +354,7 @@ func body(input: in SummaryInput, grants: in slice[GrantView], grantsTruncated: 
     "},\"pullRequest\":" +
     pullRequestJson(p) +
     ",\"push\":" +
-    pushJson(p) +
+    pushJson(p, input.runStatus) +
     ",\"ledger\":" +
     input.ledgerJson +
     ",\"capture\":{\"chain\":" +

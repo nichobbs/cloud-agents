@@ -25,6 +25,7 @@ import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.HandoffTokens
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.Tenancy
+import CloudAgents.Scope
 import extern System.Environment as Env
 
 func live(): Bool {
@@ -56,6 +57,7 @@ func clearAuthEnv(): Unit {
   Env.SetEnvironmentVariable("CLOUD_AGENTS_ALLOW_UNAUTHENTICATED", "")
   Env.SetEnvironmentVariable("CLOUDAGENTS_IMPORTS_ENABLED", "")
   Env.SetEnvironmentVariable("CLOUDAGENTS_HANDOFF_MAX_TOKENS_PER_ORG", "")
+  Env.SetEnvironmentVariable("CLOUDAGENTS_HANDOFF_MAX_SESSIONS_PER_TOKEN_PER_DAY", "")
 }
 
 func ownerConn(): LyricDb.DbConnection {
@@ -87,6 +89,41 @@ func ownerExec(statement: in String, params: in slice[String]): Unit {
   }
 }
 
+func ownerScalar(statement: in String, params: in slice[String]): String {
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  val rows = match conn.query(LyricDb.sql(statement), params) {
+    case Ok(r) -> r
+    case Err(e) -> panic("owner query failed: " + e.message)
+  }
+  return LyricDb.dbGetString(rows[0], "v")
+}
+
+/// Run one statement as the service role inside a tenant's scope (test set-up on a tenant table).
+func execInScope(sc: in CloudAgents.Pg.TenantScope, stmtText: in String, params: in slice[String]): Unit {
+  val conn = match CloudAgents.Pg.connectService() {
+    case Ok(c) -> c
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  defer {
+    conn.close()
+  }
+  val tx = match CloudAgents.Pg.beginTenantUnit(conn, sc) {
+    case Ok(t) -> t
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  match CloudAgents.Pg.execIn(tx, stmtText, params) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+  match CloudAgents.Pg.commitUnit(tx) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Pg.pgErrorMessage(e))
+  }
+}
+
 func uid(): String {
   return Std.Uuid.uuidToString(Std.Uuid.newUuid())
 }
@@ -108,11 +145,29 @@ func newOrg(ownerId: in String): String {
 }
 
 func mint(orgId: in String): CreatedHandoffToken {
-  return match createHandoffToken(orgId, "test", "admission", 30, 5) {
+  return match createHandoffToken(orgId, CloudAgents.Handoff.operatorMinter, "admission", 30, 5) {
     case Ok(HandoffCreated(c)) -> c
     case Ok(HandoffCapReached(n)) -> panic("cap reached at " + toString(n))
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
+}
+
+/// A token minted by `createdBy` (a user id: that person is its minter), or by the operator.
+func mintAs(orgId: in String, createdBy: in String): CreatedHandoffToken {
+  return match createHandoffToken(orgId, createdBy, "admission", 30, 5) {
+    case Ok(HandoffCreated(c)) -> c
+    case Ok(HandoffCapReached(n)) -> panic("cap reached at " + toString(n))
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func freezeUser(orgId: in String, userId: in String): CloudAgents.Freeze.FreezeKey {
+  val key = CloudAgents.Freeze.FreezeKey(kind = CloudAgents.Freeze.scopeUser, tenantId = orgId, userId = userId)
+  match CloudAgents.PgStore.Freezes.setFreeze(key, "operator", "operator", "handoff admission test") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  return key
 }
 
 func source(): String {
@@ -453,4 +508,92 @@ test "a frozen organisation refuses a token that would start work but still lets
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }
   assertTrue(admitted(admit("POST", "/api/sessions", c.token, src)), "admitted again once lifted")
+}
+
+// ─── The minter (#1436) ──────────────────────────────────────────────────────
+test "a token whose minter is no longer an owner or admin is refused 401 as minter_inactive, uncharged, and works again when restored" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_AUTH_FAIL_PER_SOURCE_PER_MINUTE", "2")
+  val owner = newUser("minter")
+  val org = newOrg(owner)
+  val c = mintAs(org, owner)
+  val src = ipv6Source()
+  assertTrue(admitted(admit("POST", "/api/sessions", c.token, src)), "admitted while the minter is the owner")
+  ownerExec("UPDATE memberships SET role = 'member' WHERE tenant_id = @p0 AND user_id = @p1", [org, owner])
+  var i = 0
+  while i < 6 {
+    assertEqualInt(statusOf(admit("GET", "/api/sessions/s1", c.token, src)), 401, "refused 401, never 429, once the minter is a plain member")
+    i = i + 1
+  }
+  val rows = rowsBySource(src)
+  assertTrue(rows.contains("auth_failure|failure|minter_inactive|handoff_token|token:" + c.info.id + ":minter_inactive"), "its own audit reason: " + rows)
+  assertFalse(rows.contains("auth_throttled"), "a genuine token is not a guess")
+  assertEqualInt(rowsMentioning(c.token), 0, "never stored")
+  // Refused, not revoked: nothing was written to the token, so restoring the role restores it.
+  assertEqual(ownerScalar("SELECT CASE WHEN revoked_at IS NULL THEN 'live' ELSE 'revoked' END AS v FROM handoff_tokens WHERE id = @p0", [c.info.id]), "live", "not revoked")
+  ownerExec("UPDATE memberships SET role = 'admin' WHERE tenant_id = @p0 AND user_id = @p1", [org, owner])
+  assertTrue(admitted(admit("POST", "/api/sessions", c.token, src)), "an admin minter is enough")
+  ownerExec("DELETE FROM memberships WHERE tenant_id = @p0 AND user_id = @p1", [org, owner])
+  assertEqualInt(statusOf(admit("POST", "/api/sessions", c.token, src)), 401, "a removed minter is refused")
+  clearAuthEnv()
+}
+
+test "a token the operator minted does not depend on any membership" {
+  if not live() {
+    return
+  }
+  val org = newOrg(newUser("opm"))
+  val c = mint(org)
+  assertTrue(admitted(admit("POST", "/api/sessions", c.token, source())), "operator-minted tokens have no minter to check")
+}
+
+test "a user-scope freeze on the minter stops the token's new work, not its reads, and the operator-minted token is unaffected" {
+  if not live() {
+    return
+  }
+  val owner = newUser("ufrz")
+  val org = newOrg(owner)
+  val c = mintAs(org, owner)
+  val other = mint(org)
+  val src = source()
+  val sid = createAs(c.token, "rf/PROJ-6-userfreeze", src)
+  val key = freezeUser(org, owner)
+  assertEqualInt(statusOf(admit("POST", "/api/sessions", c.token, src)), 403, "create is refused while the minter is frozen")
+  assertEqualInt(statusOf(admit("POST", "/api/sessions/" + sid + "/messages", c.token, src)), 403, "send is refused while the minter is frozen")
+  assertTrue(admitted(admit("GET", "/api/sessions/" + sid, c.token, src)), "reading is still allowed")
+  assertTrue(admitted(admit("POST", "/api/sessions", other.token, src)), "a token nobody minted is not that person's")
+  val rows = rowsBySource(src)
+  assertTrue(rows.contains("auth_failure|failure|frozen|handoff_token|"), "recorded as frozen: " + rows)
+  match CloudAgents.PgStore.Freezes.clearFreeze(key, "operator", "operator") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertTrue(admitted(admit("POST", "/api/sessions", c.token, src)), "admitted again once lifted")
+}
+
+// ─── The per-token session cap (#1437) ───────────────────────────────────────
+test "a token may create at most the configured number of sessions in 24 hours; another token and the reads are unaffected" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUDAGENTS_HANDOFF_MAX_SESSIONS_PER_TOKEN_PER_DAY", "2")
+  val org = newOrg(newUser("cap"))
+  val c = mint(org)
+  val other = mint(org)
+  val src = source()
+  val first = createAs(c.token, "rf/PROJ-7-one", src)
+  val second = createAs(c.token, "rf/PROJ-7-two", src)
+  assertEqualInt(statusOf(admit("POST", "/api/sessions", c.token, src)), 429, "the third creation is refused")
+  assertTrue(admitted(admit("POST", "/api/sessions/" + first + "/messages", c.token, src)), "sending to an existing session is not counted")
+  assertTrue(admitted(admit("GET", "/api/sessions/" + second, c.token, src)), "reading is unaffected")
+  assertTrue(admitted(admit("POST", "/api/sessions", other.token, src)), "another token has its own count")
+  val rows = rowsBySource(src)
+  assertTrue(rows.contains("auth_failure|failure|throttled|handoff_token|"), "the refusal is recorded: " + rows)
+  // Sessions older than a day fall out of the window.
+  val sc = CloudAgents.Scope.TenantScope(tenantId = org, userId = CloudAgents.Handoff.userIdFor(c.info.id))
+  execInScope(sc, "UPDATE sessions SET created_at = now() - interval '25 hours' WHERE user_id = @p0", [sc.userId])
+  assertTrue(admitted(admit("POST", "/api/sessions", c.token, src)), "admitted once the old sessions are past 24 hours")
+  clearAuthEnv()
 }

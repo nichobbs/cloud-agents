@@ -457,11 +457,18 @@ migration `0021`): SHA-256 only, shown once, 30 days by default (90 at most), 5 
 (create session on an `rf/<ticket-key>-<slug>` branch, send, get, events, credential-grants, ledger reads, handoff-summary), acts in its
 own tenant as the synthetic owner `handoff:<token id>` (so it sees only sessions it created), and every other route is 403
 (maintenance 401). Run starts still pass `Freezes.gate` and `RunnerCredentials.selectCredentials`; an unknown `rf_` is a
-charged guess, an expired or revoked one is refused and recorded but not charged. A token is no user, so a run it starts
+charged guess, an expired or revoked one is refused and recorded but not charged. A token ends with its minter's authority:
+`resolveHandoffTokenState` refuses it (401, audit reason `minter_inactive`, not charged, nothing written, so it revives if the
+minter is restored) when the person who minted it (`created_by`; `operator` has none) is no longer an active owner or admin of the
+organisation, and `requestRefusal` asks `Freezes.gate` for the minter as well as the synthetic owner (a user freeze stops new work).
+`last_used_at` is written at most once a minute, in a second guarded statement, and a token may create at most
+`CLOUDAGENTS_HANDOFF_MAX_SESSIONS_PER_TOKEN_PER_DAY` (default 100) sessions in 24 hours (429). A token is no user, so a run it starts
 gets no vault model credentials (a known residual). Add a route to the list only with its own test. `GET /api/sessions/{id}/handoff-summary`
 (`CloudAgents.HandoffSummary` pure, `CloudAgents.HandoffSummaryHandlers`, `handoff_push_outcomes` migration `0023`) is the one bounded
 response Rangefinder reads after a run: branch, whether it was pushed, the draft PR, commits ahead, the ledger summary, the capture chain
-check, run status and credential grants (names only). Everything in it is labelled "captured by the runner": it counts for nothing in a
+check, run status and credential grants (names only). Its `push` is the outcome of the session's CURRENT run only
+(`latestOutcome` compares `run_seq` with the session's in SQL; `push_flow.l`'s `runSeqOf` falls back to the session's last run so a refusal with no run in progress still carries one):
+a later run with none shows `state` `in_progress` or `not_recorded`, never an older run's `pushed`. Everything in it is labelled "captured by the runner": it counts for nothing in a
 ready condition, whatever it says.
 
 ## Provenance capture (Testamur §4.1 / ADR-0004; audit WP4)

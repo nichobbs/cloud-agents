@@ -157,6 +157,33 @@ pub func getSessions(
   return Ok(value = list)
 }
 
+/// How many sessions the caller has created in the last `hours` hours, on the database clock
+/// (`created_at` is the app's clock at creation, so the window is as accurate as that). Observer
+/// sessions are not counted. Used for the hand-off token's daily creation cap.
+pub func countCreatedWithinHours(
+  userId: in String, sc: in CloudAgents.Pg.TenantScope, hours: in Int
+): Result[Int, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT count(*)::text AS n FROM sessions WHERE user_id = @p0 AND observes_session_id = '' " + "AND created_at > now() - @p1::integer * interval '1 hour'", [userId, toString(hours)])?
+  CloudAgents.PgStore.commit(u)?
+  var n = 0
+  if rows.length > 0 {
+    val t = CloudAgents.PgStore.col(rows[0], "n")
+    var i = 0
+    while i < t.length.toInt() and i < 9 {
+      val c = t.codeUnitAt(i)
+      if c >= 48 and c <= 57 {
+        n = n * 10 + (c - 48)
+      }
+      i = i + 1
+    }
+  }
+  return Ok(value = n)
+}
+
 /// Persist a new session owned by the caller, and its route, in one unit.
 /// `last_message_at` starts at `created_at`.
 pub func addSession(
@@ -442,11 +469,21 @@ pub func requestCancelInSpace(
 /// The number of the run now in progress on one of the caller's sessions (bumped by
 /// every `tryBeginRun`), or None when it is not running or not the caller's.
 pub func currentRunSeq(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Option[Int], CloudAgents.Db.DbError] {
+  return runSeqWhere(sessionId, sc, " AND status = 'RUNNING'")
+}
+
+/// The number of the session's most recent run whatever its status (0 before the first), or None
+/// when the session is not the caller's.
+pub func latestRunSeq(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Option[Int], CloudAgents.Db.DbError] {
+  return runSeqWhere(sessionId, sc, "")
+}
+
+func runSeqWhere(sessionId: in String, sc: in CloudAgents.Pg.TenantScope, extra: in String): Result[Option[Int], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val rows = CloudAgents.PgStore.q(u, "SELECT run_seq::text AS v FROM sessions" + ownedWhere() + " AND status = 'RUNNING'", [sessionId, sc.userId])?
+  val rows = CloudAgents.PgStore.q(u, "SELECT run_seq::text AS v FROM sessions" + ownedWhere() + extra, [sessionId, sc.userId])?
   CloudAgents.PgStore.commit(u)?
   if rows.length == 0 {
     return Ok(value = None)

@@ -311,12 +311,17 @@ func pushStep(
   }
 }
 
-/// The runner's current run number for the session, or -1 when it cannot be read (a hand-off push runs
-/// while the run is still in progress, so it normally can).
+/// The run number a push outcome is kept against: the run in progress (a hand-off push runs while the
+/// run is still in progress, so normally this), else the session's latest run (a push refused because no
+/// run is in progress belongs to the run that just ended), else -1 when neither can be read, which matches
+/// no run in the summary (#1443: the summary shows only the current run's outcome).
 func runSeqOf(sc: in CloudAgents.Pg.TenantScope, sessionId: in String): Int {
   return match CloudAgents.PgStore.Sessions.currentRunSeq(sessionId, sc) {
     case Ok(Some(n)) -> n
-    case _ -> -1
+    case _ -> match CloudAgents.PgStore.Sessions.latestRunSeq(sessionId, sc) {
+      case Ok(Some(n)) -> n
+      case _ -> -1
+    }
   }
 }
 

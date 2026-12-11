@@ -130,7 +130,7 @@ func actAsOperator(): Unit {
 }
 
 func mint(orgId: in String, label: in String): CreatedHandoffToken {
-  return match createHandoffToken(orgId, "test", label, 30, 5) {
+  return match createHandoffToken(orgId, CloudAgents.Handoff.operatorMinter, label, 30, 5) {
     case Ok(HandoffCreated(c)) -> c
     case Ok(HandoffCapReached(n)) -> panic("cap reached at " + toString(n))
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
@@ -156,6 +156,7 @@ func stateOf(raw: in String): String {
     case HandoffResolved(_) -> "resolved"
     case HandoffExpired(_) -> "expired"
     case HandoffRevoked(_) -> "revoked"
+    case HandoffMinterInactive(_) -> "minter_inactive"
     case HandoffUnknown -> "unknown"
   }
 }
@@ -247,6 +248,110 @@ test "resolving a token stamps last_used_at" {
   }
   assertEqualInt(listed.length.toInt(), 1, "one token")
   assertTrue(listed[0].lastUsedAt.length.toInt() > 0, "last_used_at is set after use")
+}
+
+func mintBy(orgId: in String, createdBy: in String): CreatedHandoffToken {
+  return match createHandoffToken(orgId, createdBy, "by-person", 30, 5) {
+    case Ok(HandoffCreated(c)) -> c
+    case Ok(HandoffCapReached(n)) -> panic("cap reached at " + toString(n))
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "last_used_at is written at most once a minute, and a use inside the window writes nothing to the row" {
+  if not live() {
+    return
+  }
+  val org = newOrg(newUser("lu"))
+  val c = mint(org, "lu")
+  assertEqual(stateOf(c.token), "resolved", "first use stamps it")
+  val stamped = ownerScalar("SELECT extract(epoch FROM last_used_at)::text AS v FROM handoff_tokens WHERE id = @p0", [c.info.id])
+  assertTrue(stamped.length.toInt() > 0, "stamped")
+  val version = ownerScalar("SELECT xmin::text AS v FROM handoff_tokens WHERE id = @p0", [c.info.id])
+  var i = 0
+  while i < 5 {
+    assertEqual(stateOf(c.token), "resolved", "polling")
+    i = i + 1
+  }
+  assertEqual(ownerScalar("SELECT xmin::text AS v FROM handoff_tokens WHERE id = @p0", [c.info.id]), version, "no write inside the window: the row version is unchanged")
+  assertEqual(ownerScalar("SELECT extract(epoch FROM last_used_at)::text AS v FROM handoff_tokens WHERE id = @p0", [c.info.id]), stamped, "and the time is unchanged")
+  // Older than the window: the next use advances it.
+  ownerExec("UPDATE handoff_tokens SET last_used_at = now() - interval '5 minutes' WHERE id = @p0", [c.info.id])
+  val before = ownerScalar("SELECT extract(epoch FROM last_used_at)::text AS v FROM handoff_tokens WHERE id = @p0", [c.info.id])
+  assertEqual(stateOf(c.token), "resolved", "use after the window")
+  assertEqual(ownerScalar("SELECT (last_used_at > now() - interval '30 seconds')::text AS v FROM handoff_tokens WHERE id = @p0", [c.info.id]), "true", "refreshed to now")
+  assertFalse(ownerScalar("SELECT extract(epoch FROM last_used_at)::text AS v FROM handoff_tokens WHERE id = @p0", [c.info.id]) == before, "advanced")
+}
+
+test "a token that is refused writes nothing: not last_used_at, and an expired or revoked one is not refreshed" {
+  if not live() {
+    return
+  }
+  val org = newOrg(newUser("lu2"))
+  val c = mint(org, "lu2")
+  ownerExec("UPDATE handoff_tokens SET revoked_at = now() WHERE id = @p0", [c.info.id])
+  assertEqual(stateOf(c.token), "revoked", "revoked")
+  assertEqual(ownerScalar("SELECT COALESCE(last_used_at::text, 'never') AS v FROM handoff_tokens WHERE id = @p0", [c.info.id]), "never", "a refused use leaves it unset")
+}
+
+// ─── The minter (#1436) ──────────────────────────────────────────────────────
+test "a token resolves only while its minter is an active owner or admin; the operator's tokens have no minter to check" {
+  if not live() {
+    return
+  }
+  val owner = newUser("mo")
+  val org = newOrg(owner)
+  val admin = newUser("ma")
+  addMember(org, admin, "admin")
+  val member = newUser("mm")
+  addMember(org, member, "member")
+  val byOwner = mintBy(org, owner)
+  val byAdmin = mintBy(org, admin)
+  val byMember = mintBy(org, member)
+  val byOperator = mint(org, "op")
+  val byStranger = mintBy(org, "not-a-member-" + uid())
+  assertEqual(stateOf(byOwner.token), "resolved", "owner")
+  assertEqual(stateOf(byAdmin.token), "resolved", "admin")
+  assertEqual(stateOf(byOperator.token), "resolved", "operator")
+  assertEqual(stateOf(byMember.token), "minter_inactive", "a plain member is not enough")
+  assertEqual(stateOf(byStranger.token), "minter_inactive", "no membership at all")
+  // Demote, suspend, remove: each ends the admin's tokens, none touches the others.
+  ownerExec("UPDATE memberships SET role = 'member' WHERE tenant_id = @p0 AND user_id = @p1", [org, admin])
+  assertEqual(stateOf(byAdmin.token), "minter_inactive", "demoted")
+  ownerExec("UPDATE memberships SET role = 'admin', suspended = true WHERE tenant_id = @p0 AND user_id = @p1", [org, admin])
+  assertEqual(stateOf(byAdmin.token), "minter_inactive", "suspended")
+  ownerExec("UPDATE memberships SET suspended = false WHERE tenant_id = @p0 AND user_id = @p1", [org, admin])
+  assertEqual(stateOf(byAdmin.token), "resolved", "restored: refused, not revoked, so it works again")
+  ownerExec("DELETE FROM memberships WHERE tenant_id = @p0 AND user_id = @p1", [org, admin])
+  assertEqual(stateOf(byAdmin.token), "minter_inactive", "removed")
+  assertEqual(stateOf(byOwner.token), "resolved", "the owner's token is unaffected")
+  assertEqual(stateOf(byOperator.token), "resolved", "and so is the operator's")
+  // The same person's membership in ANOTHER organisation does not count.
+  val other = newOrg(newUser("mx"))
+  addMember(other, admin, "owner")
+  assertEqual(stateOf(byAdmin.token), "minter_inactive", "owner elsewhere is not owner here")
+  // An ended token keeps its own state: revoked wins over a gone minter.
+  ownerExec("UPDATE handoff_tokens SET revoked_at = now() WHERE id = @p0", [byAdmin.info.id])
+  assertEqual(stateOf(byAdmin.token), "revoked", "revoked is reported as revoked")
+  // A refused token writes nothing.
+  assertEqual(ownerScalar("SELECT COALESCE(last_used_at::text, 'never') AS v FROM handoff_tokens WHERE id = @p0", [byMember.info.id]), "never", "a refused use is not stamped")
+}
+
+test "the resolved principal carries who minted the token" {
+  if not live() {
+    return
+  }
+  val owner = newUser("mp")
+  val org = newOrg(owner)
+  val c = mintBy(org, owner)
+  match resolved(c.token) {
+    case HandoffResolved(p) -> {
+      assertEqual(p.createdBy, owner, "the minter")
+      assertEqual(p.tenantId, org, "the organisation")
+      assertEqual(p.tokenId, c.info.id, "the token")
+    }
+    case _ -> assertTrue(false, "must resolve")
+  }
 }
 
 // ─── Expiry, revoke ──────────────────────────────────────────────────────────

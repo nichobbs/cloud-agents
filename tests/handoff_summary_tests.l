@@ -194,6 +194,26 @@ test "what a recorded outcome says about the branch and the pull request" {
   assertFalse(hasPullRequest(pushed("draft_opened", "ok", "", 2)), "a pull request with no number is not one")
 }
 
+test "pushStateOf: a run still going has its push in progress, any other state is not recorded" {
+  assertEqual(pushStateOf("RUNNING"), "in_progress", "running")
+  assertEqual(pushStateOf("IDLE"), "not_recorded", "idle")
+  assertEqual(pushStateOf("ERROR"), "not_recorded", "failed")
+  assertEqual(pushStateOf(""), "not_recorded", "unknown")
+}
+
+test "a run in progress with no outcome says in_progress, never pushed; a recorded outcome carries no state" {
+  val running = SummaryInput(
+    sessionId = "s-1", repoUrl = "https://github.com/acme/web", branch = "rf/PROJ-1-add", runStatus = "RUNNING", push = noPush(),
+    chain = emptyChain(), ledgerJson = "{\"total\":\"0\"}", grants = noGrants(), grantRowCount = 0
+  )
+  val body = renderSummary(running)
+  assertTrue(parses(body), "valid JSON")
+  assertTrue(body.contains("\"push\":{\"recorded\":false,\"state\":\"in_progress\"}"), "in progress: " + body)
+  assertTrue(body.contains("\"pushed\":false"), "not pushed")
+  val done = renderSummary(baseInput(pushed("draft_opened", "ok", "7", 2), noGrants()))
+  assertFalse(done.contains("\"state\""), "a recorded outcome has no state field: " + done)
+}
+
 test "skipped outcomes and a second push in the same run are not kept" {
   assertFalse(shouldRecordOutcome("skipped", "not_handoff"), "skipped")
   assertFalse(shouldRecordOutcome("", ""), "empty")
@@ -219,7 +239,7 @@ test "an unrecorded or failed push says not pushed, with no pull request and no 
   assertTrue(parses(none), "valid JSON")
   assertTrue(none.contains("\"branch\":{\"name\":\"rf/PROJ-1-add\",\"pushed\":false,\"commitsAhead\":null,\"sha\":null}"), "not pushed: " + none)
   assertTrue(none.contains("\"pullRequest\":null"), "no pull request")
-  assertTrue(none.contains("\"push\":{\"recorded\":false}"), "nothing recorded")
+  assertTrue(none.contains("\"push\":{\"recorded\":false,\"state\":\"not_recorded\"}"), "nothing recorded: " + none)
   val refused = renderSummary(baseInput(pushed("refused", "frozen", "", 0), noGrants()))
   assertTrue(refused.contains("\"pushed\":false,\"commitsAhead\":null,\"sha\":null"), "a refusal pushed nothing: " + refused)
   val nothing = renderSummary(baseInput(pushed("nothing_to_push", "no_commits", "", 0), noGrants()))

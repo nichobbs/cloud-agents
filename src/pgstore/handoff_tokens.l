@@ -48,6 +48,8 @@ pub record CreatedHandoffToken {
 pub record HandoffPrincipal {
   pub tokenId: String
   pub tenantId: String
+  /// Who minted it: the actor label recorded at mint time (`operator`, or the minting user's id).
+  pub createdBy: String
 }
 
 /// The outcome of minting: the token, or the organisation's live-token cap.
@@ -57,11 +59,15 @@ pub union HandoffCreate {
 }
 
 /// How a presented hand-off token resolved. Distinct cases for a genuine token whose life has
-/// ended (expired or revoked): refused and recorded, but not a credential-guessing failure.
+/// ended (expired or revoked) or whose minter has left: refused and recorded, but not a credential-guessing failure.
 pub union HandoffResolution {
   case HandoffResolved(principal: HandoffPrincipal)
   case HandoffExpired(tokenId: String)
   case HandoffRevoked(tokenId: String)
+  /// A live token whose minter is no longer an active owner or admin of its organisation
+  /// (removed, suspended or demoted). Refused, nothing written: it works again if the person is
+  /// restored to owner or admin (docs/handoff-token.md "When the minter leaves").
+  case HandoffMinterInactive(tokenId: String)
   case HandoffUnknown
 }
 
@@ -169,9 +175,21 @@ pub func revokeHandoffToken(tenantId: in String, id: in String): Result[Bool, Cl
   return Ok(value = n > 0)
 }
 
-/// Resolve a raw token, telling an expired or revoked one from an unknown one. Expiry is judged by
-/// the database clock in the same statement that records the use, so an instance's clock never
-/// decides it. A token that does not start with `rf_` is `HandoffUnknown` without a query.
+/// How often a token's `last_used_at` is refreshed at most: a use inside this window of the last
+/// recorded one writes nothing.
+pub val lastUsedWindowSeconds: Int = 60
+
+/// Resolve a raw token, telling an expired, revoked or orphaned one from an unknown one. A token that
+/// does not start with `rf_` is `HandoffUnknown` without a query.
+///
+/// One read decides, on the database clock, in this order: revoked, expired, then "the minter is
+/// no longer an active owner or admin of the token's organisation" (a token the operator minted,
+/// `created_by = 'operator'`, has no minter to check). Only a live token whose minter still holds
+/// the role is `HandoffResolved`. The read is a plain SELECT: it takes no row lock and writes nothing.
+/// `last_used_at` is then advanced by a second, guarded UPDATE (`... AND (last_used_at IS NULL OR
+/// last_used_at < now() - 1 minute)`) in the same transaction, so a burst of polling writes the row
+/// at most once a minute (re-checked under the row lock, so concurrent requests do not each write)
+/// and a request that cannot be admitted writes nothing.
 pub func resolveHandoffTokenState(raw: in String): Result[HandoffResolution, CloudAgents.Db.DbError] {
   if not raw.startsWith(CloudAgents.Handoff.tokenPrefix) {
     return Ok(value = HandoffUnknown)
@@ -181,19 +199,35 @@ pub func resolveHandoffTokenState(raw: in String): Result[HandoffResolution, Clo
     CloudAgents.PgStore.release(u)
   }
   val h = hashHandoffToken(raw)
-  val rows = CloudAgents.PgStore.q(u, "UPDATE handoff_tokens SET last_used_at = now() WHERE token_hash = @p0 " + "AND revoked_at IS NULL AND expires_at > now() RETURNING id, tenant_id", [h])?
-  if rows.length.toInt() > 0 {
+  val rows = CloudAgents.PgStore.q(u, resolveSql(), [h, CloudAgents.Handoff.operatorMinter])?
+  if rows.length.toInt() == 0 {
     CloudAgents.PgStore.commit(u)?
-    val r = rows[0]
-    return Ok(value = HandoffResolved(principal = HandoffPrincipal(tokenId = col(r, "id"), tenantId = col(r, "tenant_id"))))
+    return Ok(value = HandoffUnknown)
   }
-  val ended = CloudAgents.PgStore.q(u, "SELECT id, CASE WHEN revoked_at IS NULL THEN 'expired' ELSE 'revoked' END AS why " + "FROM handoff_tokens WHERE token_hash = @p0", [h])?
+  val r = rows[0]
+  val id = col(r, "id")
+  val state = col(r, "state")
+  if state == "live" {
+    CloudAgents.PgStore.ex(u, "UPDATE handoff_tokens SET last_used_at = now() WHERE id = @p0 " + "AND (last_used_at IS NULL OR last_used_at < now() - @p1::integer * interval '1 second')", [id, toString(lastUsedWindowSeconds)])?
+    CloudAgents.PgStore.commit(u)?
+    return Ok(value = HandoffResolved(principal = HandoffPrincipal(tokenId = id, tenantId = col(r, "tenant_id"), createdBy = col(r, "created_by"))))
+  }
   CloudAgents.PgStore.commit(u)?
-  if ended.length.toInt() > 0 {
-    if col(ended[0], "why") == "revoked" {
-      return Ok(value = HandoffRevoked(tokenId = col(ended[0], "id")))
-    }
-    return Ok(value = HandoffExpired(tokenId = col(ended[0], "id")))
+  if state == "revoked" {
+    return Ok(value = HandoffRevoked(tokenId = id))
   }
-  return Ok(value = HandoffUnknown)
+  if state == "expired" {
+    return Ok(value = HandoffExpired(tokenId = id))
+  }
+  return Ok(value = HandoffMinterInactive(tokenId = id))
+}
+
+/// The statement behind `resolveHandoffTokenState`: `@p0` the token hash, `@p1` the `created_by`
+/// label of a token the operator minted. `state` is `revoked`, `expired`, `minter_inactive` or `live`.
+func resolveSql(): String {
+  return "SELECT t.id AS id, t.tenant_id AS tenant_id, t.created_by AS created_by, " + "CASE WHEN t.revoked_at IS NOT NULL THEN 'revoked' " +
+    "WHEN t.expires_at <= now() THEN 'expired' " +
+    "WHEN t.created_by <> @p1 AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.tenant_id = t.tenant_id " +
+    "AND m.user_id = t.created_by AND NOT m.suspended AND m.role IN ('owner', 'admin')) THEN 'minter_inactive' " +
+    "ELSE 'live' END AS state FROM handoff_tokens t WHERE t.token_hash = @p0"
 }

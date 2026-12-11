@@ -37,6 +37,42 @@ test "ttlDaysFor: 0 is the default, 1 to the maximum is taken as asked, anything
   assertTrue(isErr(ttlDaysFor(-30)), "negative thirty is refused")
 }
 
+test "maxSessionsPerDayFrom: unset, malformed or out of range is the default, never a larger cap" {
+  assertEqualInt(defaultMaxSessionsPerDay(), 100, "default")
+  assertEqualInt(maxSessionsPerDayFrom(""), 100, "unset")
+  assertEqualInt(maxSessionsPerDayFrom("  "), 100, "blank")
+  assertEqualInt(maxSessionsPerDayFrom("1"), 1, "one")
+  assertEqualInt(maxSessionsPerDayFrom(" 250 "), 250, "trimmed")
+  assertEqualInt(maxSessionsPerDayFrom("1000"), 1000, "the ceiling")
+  assertEqualInt(maxSessionsPerDayFrom("1001"), 100, "over the ceiling")
+  assertEqualInt(maxSessionsPerDayFrom("12345"), 100, "too long")
+  assertEqualInt(maxSessionsPerDayFrom("0"), 100, "zero")
+  assertEqualInt(maxSessionsPerDayFrom("-5"), 100, "negative")
+  assertEqualInt(maxSessionsPerDayFrom("ten"), 100, "words")
+  assertEqualInt(maxSessionsPerDayFrom("5.5"), 100, "fraction")
+}
+
+test "sessionCapReached: the cap-th session is allowed, the next is not" {
+  assertFalse(sessionCapReached(0, 2), "none yet")
+  assertFalse(sessionCapReached(1, 2), "one of two")
+  assertTrue(sessionCapReached(2, 2), "two of two: no third")
+  assertTrue(sessionCapReached(7, 2), "over")
+}
+
+test "the minter of a token: the operator has none, anyone else is the created_by label" {
+  assertEqual(operatorMinter, "operator", "the label the operator's mints carry")
+  assertEqual(minterUserId("operator"), "", "no person to check or freeze")
+  assertEqual(minterUserId("github:42"), "github:42", "a person")
+  assertEqual(minterUserId(""), "", "empty is no person")
+}
+
+test "isCreateRoute is true for session creation only" {
+  assertTrue(isCreateRoute(classifyRoute("POST", "/api/sessions").route), "create")
+  assertFalse(isCreateRoute(classifyRoute("POST", "/api/sessions/abc/messages").route), "send")
+  assertFalse(isCreateRoute(classifyRoute("GET", "/api/sessions/abc").route), "get")
+  assertFalse(isCreateRoute(classifyRoute("GET", "/api/sessions").route), "list is not a route")
+}
+
 test "maxLiveTokensFrom: unset, malformed or out of range is the default, never a larger cap" {
   assertEqualInt(maxLiveTokensFrom(""), 5, "unset")
   assertEqualInt(maxLiveTokensFrom("   "), 5, "blank")

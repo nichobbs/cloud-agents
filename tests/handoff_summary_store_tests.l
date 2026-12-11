@@ -27,6 +27,7 @@ import CloudAgents.Ledger.Store
 import CloudAgents.Pg
 import CloudAgents.Pg.Migrate
 import CloudAgents.Pg.Schema
+import CloudAgents.PgStore
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.HandoffPushOutcomes
 import CloudAgents.PgStore.HandoffTokens
@@ -123,7 +124,27 @@ func actAs(userId: in String, tenantId: in String): Unit {
   CloudAgents.Auth.setCurrentTenantId(tenantId)
 }
 
-/// A session owned by `owner` in `sc`'s tenant on the hand-off branch.
+/// Set columns of one session (test set-up: the run number and status that `tryBeginRun` and the run's end would set).
+func setSessionColumns(sc: in CloudAgents.Scope.TenantScope, sessionId: in String, assignments: in String): Unit {
+  val u = match CloudAgents.PgStore.open(sc) {
+    case Ok(x) -> x
+    case Err(e) -> panic("setup open failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  match CloudAgents.PgStore.ex(u, "UPDATE sessions SET " + assignments + " WHERE id = @p0", [sessionId]) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("setup update failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.PgStore.commit(u) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("setup commit failed: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+/// A session owned by `owner` in `sc`'s tenant on the hand-off branch, at the end of its first run
+/// (run 1, idle), which is the run `keep` records an outcome for.
 func seedSession(sc: in CloudAgents.Scope.TenantScope, branch: in String): String {
   val id = "hs-" + uid()
   match CloudAgents.SessionStore.addSession(
@@ -136,6 +157,7 @@ func seedSession(sc: in CloudAgents.Scope.TenantScope, branch: in String): Strin
     case Ok(_) -> ()
     case Err(e) -> panic("addSession failed: " + CloudAgents.Db.dbErrorMessage(e))
   }
+  setSessionColumns(sc, id, "run_seq = 1")
   return id
 }
 
@@ -189,8 +211,15 @@ func baseGrant(sid: in String, sc: in CloudAgents.Scope.TenantScope, source: in 
 }
 
 func keep(sc: in CloudAgents.Scope.TenantScope, sid: in String, branch: in String, status: in String, code: in String, pr: in String, commits: in Int): Unit {
+  keepRun(sc, sid, 1, branch, status, code, pr, commits)
+}
+
+func keepRun(
+  sc: in CloudAgents.Scope.TenantScope, sid: in String, runSeq: in Int, branch: in String, status: in String, code: in String, pr: in String,
+  commits: in Int
+): Unit {
   match CloudAgents.PgStore.HandoffPushOutcomes.recordOutcome(
-    sc, sid, 1, branch, status, code, "a message", pr, if pr.length.toInt() > 0 { "https://github.com/acme/web/pull/" + pr } else { "" },
+    sc, sid, runSeq, branch, status, code, "a message", pr, if pr.length.toInt() > 0 { "https://github.com/acme/web/pull/" + pr } else { "" },
     "0123456789abcdef0123456789abcdef01234567", commits
   ) {
     case Ok(_) -> ()
@@ -256,6 +285,66 @@ test "an outcome is kept, the latest wins, and another tenant never sees it" {
   assertFalse(other.recorded, "another tenant sees nothing, even with the same session id")
 }
 
+test "latestOutcome returns the current run's outcome only: an earlier run's is not returned, nor is one recorded for an unknown run" {
+  if not live() {
+    return
+  }
+  val a = CloudAgents.Pg.personalScope(newUser("lr"))
+  val sid = seedSession(a, "rf/PROJ-1-add")
+  keep(a, sid, "rf/PROJ-1-add", "draft_opened", "ok", "12", 3)
+  assertTrue(latestFor(sid, a).recorded, "run 1 has its outcome")
+  setSessionColumns(a, sid, "run_seq = 2")
+  assertFalse(latestFor(sid, a).recorded, "run 2 has none: run 1's is not current")
+  keepRun(a, sid, -1, "rf/PROJ-1-add", "refused", "unavailable", "", -1)
+  assertFalse(latestFor(sid, a).recorded, "a row for an unknown run matches no run")
+  keepRun(a, sid, 2, "rf/PROJ-1-add", "failed", "push_rejected", "", 0)
+  val cur = latestFor(sid, a)
+  assertTrue(cur.recorded, "run 2 recorded")
+  assertEqual(cur.status, "failed", "its own outcome")
+  assertEqualInt(cur.runSeq, 2, "for run 2")
+}
+
+func latestFor(sid: in String, sc: in CloudAgents.Scope.TenantScope): CloudAgents.HandoffSummary.PushView {
+  return match CloudAgents.PgStore.HandoffPushOutcomes.latestOutcome(sid, sc) {
+    case Ok(p) -> p
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "the summary of a later run never shows an earlier run's push as current: in progress, then not recorded, then its own" {
+  if not live() {
+    return
+  }
+  val u = newUser("stale")
+  val sc = CloudAgents.Pg.personalScope(u)
+  val branch = "rf/PROJ-3-rerun"
+  val sid = seedSession(sc, branch)
+  keep(sc, sid, branch, "draft_opened", "ok", "7", 2)
+  actAs(u, sc.tenantId)
+  val first = fetchSummary(sid)
+  assertTrue(first.contains("\"branch\":{\"name\":\"" + branch + "\",\"pushed\":true"), "run 1: pushed: " + first)
+  assertTrue(first.contains("\"pullRequest\":{\"number\":7"), "run 1: its pull request")
+  // A second run starts.
+  setSessionColumns(sc, sid, "run_seq = 2, status = 'RUNNING'")
+  val running = fetchSummary(sid)
+  assertTrue(parses(running), "valid JSON: " + running)
+  assertTrue(running.contains("\"pushed\":false,\"commitsAhead\":null,\"sha\":null"), "not pushed yet: " + running)
+  assertTrue(running.contains("\"pullRequest\":null"), "the old pull request is not current")
+  assertTrue(running.contains("\"push\":{\"recorded\":false,\"state\":\"in_progress\"}"), "the push is in progress: " + running)
+  assertFalse(running.contains("draft_opened"), "the earlier outcome is not shown")
+  // It ends without an outcome being recorded for it.
+  setSessionColumns(sc, sid, "status = 'IDLE'")
+  val ended = fetchSummary(sid)
+  assertTrue(ended.contains("\"push\":{\"recorded\":false,\"state\":\"not_recorded\"}"), "unknown, not pushed: " + ended)
+  assertTrue(ended.contains("\"pushed\":false"), "not reported as pushed")
+  assertFalse(ended.contains("draft_opened"), "still not the earlier outcome")
+  // Its own outcome, once recorded, is what shows.
+  keepRun(sc, sid, 2, branch, "pushed_no_pr", "pr_failed", "", 1)
+  val own = fetchSummary(sid)
+  assertTrue(own.contains("\"push\":{\"recorded\":true,\"runSeq\":2,\"status\":\"pushed_no_pr\""), "run 2's own outcome: " + own)
+  assertTrue(own.contains("\"pullRequest\":null"), "and no pull request")
+}
+
 test "the table refuses a status the flow never records, and a bad pull request number" {
   if not live() {
     return
@@ -288,7 +377,7 @@ test "a fresh hand-off session: not pushed, nothing captured, an empty ledger, n
   assertTrue(body.contains("\"proof\":{\"status\":\"captured_by_runner\",\"label\":\"captured by the runner\",\"verified\":false,\"countsTowardReady\":false"), "the proof label: " + body)
   assertTrue(body.contains("\"branch\":{\"name\":\"rf/PROJ-1-add\",\"pushed\":false,\"commitsAhead\":null,\"sha\":null}"), "branch: " + body)
   assertTrue(body.contains("\"pullRequest\":null"), "no pull request")
-  assertTrue(body.contains("\"push\":{\"recorded\":false}"), "no push recorded")
+  assertTrue(body.contains("\"push\":{\"recorded\":false,\"state\":\"not_recorded\"}"), "no push recorded: " + body)
   assertTrue(body.contains("\"capture\":{\"chain\":\"none\",\"eventsChecked\":0,\"truncated\":false"), "nothing captured: " + body)
   assertTrue(body.contains("\"ledger\":{\"sessionId\":\"" + sid + "\",\"total\":\"0\""), "an empty ledger: " + body)
   assertTrue(body.contains("\"credentialGrants\":{\"rows\":0,\"listed\":0,\"truncated\":false,\"grants\":[]}"), "no grants: " + body)
@@ -441,7 +530,7 @@ test "another user's grant row on the same session is not listed" {
 
 // ─── The handler for an rf_ token, through the real admission ───────────────
 func mint(orgId: in String): CreatedHandoffToken {
-  return match createHandoffToken(orgId, "test", "summary", 30, 5) {
+  return match createHandoffToken(orgId, CloudAgents.Handoff.operatorMinter, "summary", 30, 5) {
     case Ok(HandoffCreated(c)) -> c
     case Ok(HandoffCapReached(n)) -> panic("cap reached at " + toString(n))
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
@@ -484,6 +573,7 @@ test "an rf_ token reads the summary of its own session, and only its own" {
   val sc = CloudAgents.Auth.requestScope()
   assertEqual(sc.tenantId, org, "in its organisation")
   assertEqual(sc.userId, CloudAgents.Handoff.userIdFor(mine.info.id), "as its synthetic owner")
+  setSessionColumns(sc, sid, "run_seq = 1")
   keep(sc, sid, "rf/PROJ-9-token", "draft_opened", "ok", "21", 4)
   val body = fetchSummary(sid)
   assertTrue(parses(body), "valid JSON")

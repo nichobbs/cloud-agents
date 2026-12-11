@@ -74,6 +74,7 @@ test "outcomes, reasons and mechanisms have fixed names" {
   assertEqual(reasonName(RsNotAllowed), "not_allowed", "not_allowed")
   assertEqual(reasonName(RsThrottled), "throttled", "throttled")
   assertEqual(reasonName(RsFrozen), "frozen", "frozen")
+  assertEqual(reasonName(RsMinterInactive), "minter_inactive", "a hand-off token whose minter left")
   assertEqual(actionName(ActAuthThrottled), "auth_throttled", "auth_throttled")
   assertEqual(reasonName(RsNone), "", "no reason")
   assertEqual(mechanismName(parseMechanism("operator_token")), "operator_token", "operator_token")
