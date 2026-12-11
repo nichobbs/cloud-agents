@@ -18,6 +18,7 @@ import CloudAgents.PgStore
 import CloudAgents.PgStore.Credentials as Vault
 import CloudAgents.PgStore.GraphIngest as Ingest
 import CloudAgents.PgStore.Reencrypt as Reencrypt
+import CloudAgents.PgStore.TenantModelCredentials as ModelKeys
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.PgStore.WebSessions as Sessions
 import CloudAgents.ReencryptPlan
@@ -413,5 +414,107 @@ test "a value under a configured key that fails authentication is reported unrea
   forget(uid, hash)
   val clean = report(false, 0)
   assertEqual(clean.refusal, "", "no refusal")
+  keysUnder(keyA, "")
+}
+
+// ─── Organisation model credentials (migration 0025, several rows a tenant, keyed by name) ──────────
+func putModelKey(userId: in String, name: in String, plain: in String): Unit {
+  val outcome = match ModelKeys.putModelCredential(ts(userId), name, plain) {
+    case Ok(o) -> o
+    case Err(e) -> panic("put model key: " + credentialErrorMessage(e))
+  }
+  assertTrue(outcome.stored, "model key stored: " + outcome.refusal)
+}
+
+func modelKeyBlob(userId: in String, name: in String): String {
+  val u = match CloudAgents.PgStore.open(ts(userId)) { case Ok(x) -> x; case Err(e) -> panic(dbErrorMessage(e)) }
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = match CloudAgents.PgStore.q(u, "SELECT value_encrypted AS v FROM tenant_model_credentials WHERE name = @p0", [name]) {
+    case Ok(r) -> r
+    case Err(e) -> panic(dbErrorMessage(e))
+  }
+  return CloudAgents.PgStore.col(rows[0], "v")
+}
+
+func modelKeyValue(userId: in String, name: in String): String {
+  return match ModelKeys.modelCredentialValue(ts(userId), name) { case Ok(Some(v)) -> v; case _ -> "<bad>" }
+}
+
+func forgetModelKeys(userId: in String): Unit {
+  match ModelKeys.deleteModelCredential(ts(userId), "ANTHROPIC_API_KEY") { case _ -> () }
+  match ModelKeys.deleteModelCredential(ts(userId), "GEMINI_API_KEY") { case _ -> () }
+}
+
+test "the model credential target is keyed by name, so a tenant's several rows are each rewritten" {
+  if not live() {
+    return
+  }
+  migrate()
+  var target = ""
+  for t in Reencrypt.targets() {
+    if t.table == "tenant_model_credentials" {
+      target = t.kind + "/" + t.ownerCol + "/" + t.keyCol + "/" + t.valueCol
+    }
+  }
+  assertEqual(target, "tenant/tenant_id/name/value_encrypted", "the target as the design states it")
+  keysUnder(keyA, "")
+  val uid = fresh("modelkeys")
+  okDb(CloudAgents.PgStore.Tenancy.provisionPersonalTenant(uid), "provision")
+  putModelKey(uid, "ANTHROPIC_API_KEY", "ant-org-secret")
+  putModelKey(uid, "GEMINI_API_KEY", "gem-org-secret")
+  assertEqual(blobKeyId(modelKeyBlob(uid, "ANTHROPIC_API_KEY")), idOf(keyA), "anthropic under A")
+  assertEqual(blobKeyId(modelKeyBlob(uid, "GEMINI_API_KEY")), idOf(keyA), "gemini under A")
+  keysUnder(keyB, keyA)
+  assertEqual(modelKeyValue(uid, "ANTHROPIC_API_KEY"), "ant-org-secret", "the previous key still decrypts mid-rotation")
+  val dry = report(true, 0)
+  assertEqualInt(dry.rewritten, 0, "a dry run changes nothing")
+  assertTrue(pendingCount(dry.before, idOf(keyB), idOf(keyA)) >= 2, "the dry run counts both rows")
+  assertEqual(blobKeyId(modelKeyBlob(uid, "ANTHROPIC_API_KEY")), idOf(keyA), "still under A after the dry run")
+  val run1 = report(false, 0)
+  assertEqualInt(run1.failed, 0, "nothing failed")
+  assertTrue(run1.rewritten >= 2, "rewrote at least this tenant's two rows")
+  assertEqual(blobKeyId(modelKeyBlob(uid, "ANTHROPIC_API_KEY")), idOf(keyB), "anthropic is now under B")
+  assertEqual(blobKeyId(modelKeyBlob(uid, "GEMINI_API_KEY")), idOf(keyB), "gemini is now under B: the second row of a tenant is not skipped")
+  keysUnder(keyB, "")
+  assertEqual(modelKeyValue(uid, "ANTHROPIC_API_KEY"), "ant-org-secret", "anthropic reads with the previous key gone")
+  assertEqual(modelKeyValue(uid, "GEMINI_API_KEY"), "gem-org-secret", "gemini reads with the previous key gone")
+  keysUnder(keyB, keyA)
+  val run2 = report(false, 0)
+  assertEqualInt(run2.rewritten, 0, "the second run rewrites nothing: idempotent")
+  forgetModelKeys(uid)
+  keysUnder(keyA, "")
+}
+
+test "a tampered organisation key is reported unreadable and left alone while its sibling is rewritten" {
+  if not live() {
+    return
+  }
+  migrate()
+  keysUnder(keyA, "")
+  val uid = fresh("modeltamper")
+  okDb(CloudAgents.PgStore.Tenancy.provisionPersonalTenant(uid), "provision")
+  putModelKey(uid, "ANTHROPIC_API_KEY", "ant-tamper-secret")
+  putModelKey(uid, "GEMINI_API_KEY", "gem-tamper-secret")
+  val good = modelKeyBlob(uid, "ANTHROPIC_API_KEY")
+  val lastChar = good.substring(good.length.toInt() - 1, 1)
+  val tampered = good.substring(0, good.length.toInt() - 1) + (if lastChar == "A" then "B" else "A")
+  val u = match CloudAgents.PgStore.open(ts(uid)) { case Ok(x) -> x; case Err(e) -> panic(dbErrorMessage(e)) }
+  match CloudAgents.PgStore.ex(u, "UPDATE tenant_model_credentials SET value_encrypted = @p0 WHERE name = 'ANTHROPIC_API_KEY'", [tampered]) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(dbErrorMessage(e))
+  }
+  okDb(CloudAgents.PgStore.commit(u), "commit")
+  CloudAgents.PgStore.release(u)
+  keysUnder(keyB, keyA)
+  val r = report(false, 0)
+  assertTrue(tallyCount(r.after, "unreadable") >= 1, "reported as unreadable")
+  assertEqualInt(r.exitCode, 1, "and the run does not claim success")
+  assertEqual(modelKeyBlob(uid, "ANTHROPIC_API_KEY"), tampered, "left byte-for-byte unchanged")
+  assertEqual(blobKeyId(modelKeyBlob(uid, "GEMINI_API_KEY")), idOf(keyB), "the sibling row was rewritten")
+  forgetModelKeys(uid)
+  val clean = report(false, 0)
+  assertEqual(clean.refusal, "", "no refusal once the tampered row is gone")
   keysUnder(keyA, "")
 }

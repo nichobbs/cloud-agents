@@ -74,12 +74,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0021_handoff_tokens", statements = handoffTokenStatements()),
     PgMigration(version = "0022_handoff_push_grants", statements = handoffPushGrantStatements()),
     PgMigration(version = "0023_handoff_push_outcomes", statements = handoffPushOutcomeStatements()),
-    PgMigration(version = "0024_handoff_push_queue", statements = handoffPushQueueStatements())
+    PgMigration(version = "0024_handoff_push_queue", statements = handoffPushQueueStatements()),
+    PgMigration(version = "0025_tenant_model_credentials", statements = tenantModelCredentialStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0024_handoff_push_queue"
+  return "0025_tenant_model_credentials"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1583,4 +1584,22 @@ func securityEventRetentionStatements(): slice[String] {
     "REVOKE ALL ON FUNCTION public.prune_security_events(integer, integer) FROM PUBLIC",
     "GRANT EXECUTE ON FUNCTION public.prune_security_events(integer, integer) TO cloudagents_app"
   ]
+}
+
+/// Migration 0025: the organisation's stored model API keys (docs/org-model-credentials.md section 2.2).
+/// A tenant table (forced RLS on `tenant_id`) like `tenant_github_apps`, with one row per (tenant, name):
+/// `PRIMARY KEY (tenant_id, name)` makes a write replace the value atomically (rotation). The value is
+/// `CloudAgents.Crypto.encrypt` output, `k1:<key id>:<body>` exactly as the vault's, and the column is a
+/// `--reencrypt` target (`CloudAgents.PgStore.Reencrypt.targets`, keyed by `name`, since a tenant has
+/// several rows). `created_by` is the actor of the first write and `updated_by` of the latest, a user id
+/// and never `operator`; `created_at` and `updated_at` default to the database clock. The service role
+/// has the usual DML grant: a revoke deletes the row, and the history is the security events, not this
+/// table. Nothing reads a value but the model proxy's authorisation service (a later build).
+func tenantModelCredentialStatements(): slice[String] {
+  return tenantTable(
+    "tenant_model_credentials",
+    "name text NOT NULL, value_encrypted text NOT NULL, created_by text NOT NULL, updated_by text NOT NULL, " +
+      "created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), " +
+      "PRIMARY KEY (tenant_id, name)"
+  )
 }

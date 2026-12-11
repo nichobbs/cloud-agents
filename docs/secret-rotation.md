@@ -100,6 +100,8 @@ dotnet bin/CloudAgents.dll --reencrypt --limit 500 # stop after 500 rewrites (re
 - **What it covers**, and only this (a test fails if a new `*_encrypted` column is not listed):
   `credentials.value_encrypted`, `github_oauth_refresh.refresh_token`,
   `tenant_graph_ingest_tokens.value_encrypted`, `tenant_github_apps.key_encrypted`,
+  `tenant_model_credentials.value_encrypted` (the table exists from migration `0025`, empty until the management route ships;
+  its inventory row and runbook come with that route, docs/org-model-credentials.md section 2.9),
   `web_sessions.github_token_encrypted`.
 - **Idempotent, resumable.** A value already under the current key is left alone, so an interrupted
   run is finished by running it again. A rewrite is `UPDATE ... WHERE value = <the old blob>`, so a
@@ -170,7 +172,7 @@ still on the old value, which is the point), or run step 5 straight after step 3
    the **orphan check** as the table owner, because RLS hides these rows from the service role and
    `--reencrypt` cannot count them (the credential tables have no foreign keys to `users`/`tenants`):
    `SELECT count(*) FROM credentials c WHERE NOT EXISTS (SELECT 1 FROM users u WHERE u.id = c.user_id)`
-   and the same shape for `github_oauth_refresh` (user) and `tenant_graph_ingest_tokens` / `tenant_github_apps` (tenant). Any
+   and the same shape for `github_oauth_refresh` (user) and `tenant_graph_ingest_tokens` / `tenant_github_apps` / `tenant_model_credentials` (tenant). Any
    non-zero count is a value still under the old key that removing the previous key would strand.
 5. Remove `ENCRYPTION_KEY_PREVIOUS`; redeploy.
 6. **Backups.** A database backup taken before step 3 holds ciphertext under the old key: it is
