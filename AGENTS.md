@@ -467,7 +467,7 @@ gets no vault model credentials (a known residual). Add a route to the list only
 (`CloudAgents.HandoffSummary` pure, `CloudAgents.HandoffSummaryHandlers`, `handoff_push_outcomes` migration `0023`) is the one bounded
 response Rangefinder reads after a run: branch, whether it was pushed, the draft PR, commits ahead, the ledger summary, the capture chain
 check, run status and credential grants (names only). Its `push` is the outcome of the session's CURRENT run only
-(`latestOutcome` compares `run_seq` with the session's in SQL; the push step reads the run number before its refusals so they carry it):
+(`latestOutcome` compares `run_seq` with the session's in SQL; `push_flow.l`'s `runSeqOf` falls back to the session's last run so a refusal with no run in progress still carries one):
 a later run with none shows `state` `in_progress` or `not_recorded`, never an older run's `pushed`. Everything in it is labelled "captured by the runner": it counts for nothing in a
 ready condition, whatever it says.
 
