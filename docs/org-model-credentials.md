@@ -18,7 +18,7 @@ The author answered the open questions of the first review. The author's numberi
 | 2. Cap numbers | **200 runs per hand-off token per day and 500 organisation-keyed runs per organisation per day are accepted** as the starting values (section 2.7). |
 | 3. Opt-in immutability | **The opt-in flag is fixed at mint and never toggled.** To change it, mint a new token and revoke the old one (section 2.4). |
 | 4. Refuse early | **A send with no stored key for the harness gets an early 409**, before a run is queued (section 2.10). |
-| 6. Which harnesses | **The first harnesses are `claude` and `antigravity`.** The author wrote "agy". Assumption, stated plainly: `antigravity` is this repository's harness name (`HARNESS=antigravity`, image `antigravity:base`) and `agy` is the command that image runs, so "agy" is read as the `antigravity` harness. What `agy` actually is in this repository's image matters for the proxy and is spelled out in section 2.11.3; it is also open question 1. |
+| 6. Which harnesses | **The first harnesses are `claude` and `antigravity`.** The author wrote "agy". Assumption, stated plainly: `antigravity` is this repository's harness name (`HARNESS=antigravity`, image `antigravity:base`) and `agy` is the command that image runs, so "agy" is read as the `antigravity` harness. What `agy` actually is in this repository's image matters for the proxy: today it is the Gemini CLI under another name. The author has since asked for the proxy to serve **both** the Gemini CLI (`gemini`) and the genuine Antigravity CLI (`antigravity`) as separate harnesses; the evidence for each and the recommended changes are in section 2.11.3 and open question 1. |
 | 7. Model proxy | **A model proxy is to be built before the first release, so the agent never holds the organisation's key.** This reverses the first review's position ("key readable by the agent, proxy deferred"). Section 2.11 designs it; alternative 8 moves from deferred to chosen; the build plan is re-sequenced (section 4). |
 
 Resolved by the design rather than by an answer: the old question 5 (provider rejection). Every model call now passes
@@ -27,8 +27,8 @@ visible to the operator without parsing the harness's output (section 2.11.9). S
 needs a component that records upstream statuses, which stock Caddy cannot do, so that display is a follow-up and is
 not in the first release. It is no longer a question.
 
-Still open: the old question 8 (organisation-owned automation) and one new question about which binary `agy` is
-(section 5).
+Still open: the old question 8 (organisation-owned automation) and the question of the Google harnesses: which binary
+`agy` is has been investigated, and what remains is a terms confirmation and a timing decision (section 5, question 1).
 
 ## 1. The problem, and what exists today
 
@@ -112,10 +112,11 @@ Decisions:
   model proxy only). A separate table keeps each policy simple and keeps `request_secret` from ever seeing these rows.
 - **Name allowlist at write time, narrowed to the first harnesses.** A stored name must be on
   `CloudAgents.OrgModelCredentials.storableNames`, which in the first build is exactly **`ANTHROPIC_API_KEY`**
-  (harness `claude`) and **`GEMINI_API_KEY`** (harness `antigravity`). Both are already in `modelCredentialNames`
+  (harness `claude`) and **`GEMINI_API_KEY`** (harnesses `gemini` and `antigravity`, which share it). Both are already in `modelCredentialNames`
   for their harness (`src/runner_credentials/core.l`). One canonical name per provider keeps the proxy's choice
   unambiguous; the harness's other accepted names (`GOOGLE_API_KEY`, `ANTIGRAVITY_API_KEY`) are aliases the
-  entrypoint copies into `GEMINI_API_KEY` (`docker/entrypoint-antigravity.sh`) and are not storable. The earlier
+  entrypoint copies into `GEMINI_API_KEY` (`docker/entrypoint-antigravity.sh`) and are not storable (the genuine
+  Antigravity CLI accepts only `GEMINI_API_KEY`, 2.11.3, so the aliases go when its image lands). The earlier
   draft allowed eight names across all harnesses; a name for a harness with no proxy route would be storable but
   unusable, so the list grows with the proxy's routes, one provider at a time, in that one function. A name must
   also not be `isReservedCredentialName` or `isGitHubCredentialName`. **Subscription logins are refused**
@@ -304,7 +305,7 @@ provider (there is no run-in-flight window to wait for, because no run holds the
 |---|---|
 | Token opted in, **no stored name** for the harness | **Decision (author): early 409.** The send is refused at admission with **409** `no_model_credential` (a cheap existence check on names, no decryption), so the integrator learns before a run is queued. If it races past (the key was deleted in between), the run is refused at start with the same message and a `runner_credentials` failure. It never runs with no key and never falls back to anything else. |
 | Token opted in, the **model proxy is not configured** (`CLOUD_AGENTS_MODEL_PROXY_*_URL` empty for the harness's provider) | 409 `model_proxy_not_configured` at admission, and the same refusal at start. Never a direct key. |
-| Token opted in, harness has **no proxy route** (anything but `claude` and `antigravity` in the first build) | 409 `no_model_credential` (nothing storable for it). |
+| Token opted in, harness has **no proxy route** (anything but `claude`, `gemini` and `antigravity` in the first build) | 409 `no_model_credential` (nothing storable for it). |
 | Key **revoked** (deleted) while a run is in flight | The run's next model request fails (the proxy answers 503 `no_model_credential`); the agent sees a provider-style error. The next send is refused at admission. |
 | Key **rotated** | The very next proxied request, in a run already in flight or a new one, uses the new value. No overlap window to manage. |
 | Stored value **unreadable** (`ENCRYPTION_KEY` rotated without the previous key, tampered blob) | The proxy answers 503 `model_credential_unreadable`, records `model_proxy_refused`, and the organisation page shows it. The API cannot detect this at send time because it never decrypts; `PUT` proves the value round-trips when it is written, so this arises only from key-management mistakes that `--reencrypt` and `docs/secret-rotation.md` already cover. It never becomes a run that silently has another key. |
@@ -463,37 +464,111 @@ so a delegated Claude worker uses the same proxy token (one run, one token; the 
 The proxy variables `HTTP(S)_PROXY` and `NO_PROXY` are already passed. Workers on other harnesses get no key, because
 the organisation stored none for them.
 
-**`antigravity`: what is and is not known.** Plainly:
+**The Google route serves two separate harnesses.** The author wants the model proxy to serve **both** the Gemini CLI
+and the genuine Google Antigravity CLI, as different harnesses: `gemini` (image `gemini:base`, the npm package
+`@google/gemini-cli`, command `gemini`) and `antigravity` (the Antigravity CLI, command `agy`). Today the
+`antigravity:base` image (`docker/Dockerfile.antigravity`) is **not** the genuine product: it installs
+`@google/gemini-cli` and runs `ln -sf "$(command -v gemini)" /usr/local/bin/agy`, so `HARNESS=antigravity` runs the Gemini
+CLI under another name. Both harnesses reach the Google route (`CLOUD_AGENTS_MODEL_PROXY_GOOGLE_URL`, 2.11.6) with the
+same stored name `GEMINI_API_KEY` and the same per-run token; they differ in how they are installed, configured and
+started, which is what the rest of this subsection records.
 
-- *What the repository runs.* The `antigravity:base` image (`docker/Dockerfile.antigravity`) installs the npm package
-  **`@google/gemini-cli`** (the newest release at least 7 days old; `docker/install-harness-cli.sh` falls back to a
-  pinned 0.51.0) and links it as `agy` (`ln -sf "$(command -v gemini)" /usr/local/bin/agy`). The entrypoint
-  (`docker/entrypoint-antigravity.sh`) execs `agy` if present, else `gemini`. So today the `antigravity` harness **is
-  the Gemini CLI binary under the name `agy`**.
-- *Verified (read from the published bundles of `@google/gemini-cli` 0.51.0 and 0.73.0, the current npm release when
-  checked, not run).* The CLI reads **`GOOGLE_GEMINI_BASE_URL`** from the environment, requires only that it parse as a
-  URL, and passes it to its Gemini client as the base URL. Setting it **selects an auth type called `gateway`**, whose
-  key is `GEMINI_API_KEY` (an empty key is allowed) and which the client sends in the **`x-goog-api-key`** request
-  header (the default `GEMINI_API_KEY_AUTH_MECHANISM`). So `GOOGLE_GEMINI_BASE_URL=<proxy>` with
-  `GEMINI_API_KEY=<proxy token>` is the documented-in-code way to point this binary at a gateway.
-- *Not verified.* The request paths and any other hosts the CLI calls through the gateway type (the allowlist sketch
-  in 2.11.6 is the Gemini API's `/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`
-  shape, to be confirmed by capture in PR 5); that an `http://` base URL works end to end (the code only checks
-  `new URL(...)`); and any behaviour of the real run.
-- *What is not known at all.* The README inside that same npm package states that the **Antigravity CLI (`agy`) is a
-  separate Google product** and that Google moved free and AI Pro users from Gemini CLI to it. The repository's `agy`
-  is a link to the Gemini CLI, not that product. Google's published Antigravity documentation that was reachable
-  documents `GEMINI_API_KEY` for its SDK and a configurable endpoint in the SDK's `LocalAgentConfig`; **I found no
-  documented base-URL or gateway setting for the Antigravity CLI binary, and none can be assumed.** If the image is
-  ever switched to the real Antigravity CLI, proxy support for the harness is unproven until it passes the same live
-  check, and until then an opted-in `antigravity` run must be refused (fail closed), never given a direct key. That is
-  open question 1.
+*Evidence levels used below.* **source** = read in the vendor's own documentation, installer script or published
+package, not executed. **run** = observed by running the real artefact in a throwaway directory with a throwaway
+`HOME`, a dummy token (no real credential) and a local stub standing in for the upstream, on 2026-12-11. **inferred** =
+my reasoning from the above, not observed. **not verified** = said plainly.
 
-For `antigravity` the API sets `GOOGLE_GEMINI_BASE_URL=<CLOUD_AGENTS_MODEL_PROXY_GOOGLE_URL>` and
-`GEMINI_API_KEY=<proxy token>`. The entrypoint then copies `GEMINI_API_KEY` into `GOOGLE_API_KEY`
-(`docker/entrypoint-antigravity.sh`), so both hold only the token. `ANTIGRAVITY_API_KEY` is not set. The delegation
-`gemini` branch gains `pass_env GOOGLE_GEMINI_BASE_URL`. PR 5's live check runs the real `antigravity:base` image
-against a stub and fails if it does not send a Gemini-shaped request with the token to the base URL.
+##### Genuine Antigravity CLI (`agy`), investigated against 1.5.29
+
+| # | Question | Finding | Level |
+|---|---|---|---|
+| 1 | Name and relation to the Gemini CLI | Product "Antigravity CLI", command `agy`. A separate Google product from the Gemini CLI (`@google/gemini-cli`, Apache-2.0, npm); Google's docs have a "Migrate from Gemini CLI" page and the Gemini CLI README says users were moved to it. The binary reports its own usage name `antigravity` and version `1.5.29`. | source, run |
+| 2 | Install | **Not an npm package.** The official route is `curl -fsSL https://antigravity.google/cli/install.sh \| bash`. I read the script in full before using it and did not execute it. It reads a per-platform manifest from `https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/<platform>.json` (platforms `linux_amd64`, `linux_arm64`, the two `_musl` variants, darwin, android), which gives `version`, a `url` under `https://storage.googleapis.com/antigravity-public/antigravity-cli/...` and a `sha512`. The script checks the SHA-512, copies the binary to `~/.local/bin/agy` (or `--dir`) and then runs `agy install`, which edits shell profiles unless `--skip-path --skip-aliases` is given. The npm name `antigravity-cli` is a third-party placeholder (version 0.0.1, not Google's): never install it. | source (script, manifest), run (I fetched the manifest and tarball by hand and the SHA-512 matched) |
+| 3 | The artefact | A 117 MB `.tar.gz` holding one 339 MB ELF x86-64 executable named `antigravity` (a Go program, from the `gl-go` in its user agent), dynamically linked only against glibc (`libc`, `libm`, `libresolv`, `libdl`, `libpthread`, `librt`). No Node.js is needed. `agy` is the name the installer gives it. Linux x64 and arm64, glibc and musl are published. The documented glibc floor (>= 2.28) is stated for the desktop app; none is stated for the CLI. It ran on this host (Debian-family glibc). | run, source |
+| 4 | Licence | **No open-source licence found.** It is a closed binary distributed under Google's Antigravity terms. I could not retrieve the terms text in a readable form, so what they say about redistribution, baking the binary into a container image or running it in an automated service is **not verified**. The image would download it at build time from Google (as the installer does) rather than redistribute it, but the author should confirm the terms. Google's FAQ does say that running the unmodified CLI headless (`agy -p`), including calling it as a tool or subagent from another harness, is permitted, and that using Antigravity *entitlements or OAuth tokens* in third-party software, repurposing the harness as a raw model proxy for an external agent loop, or pooling entitlements across users is not. This design uses a Gemini API key (not an entitlement or login) and runs `agy` itself, so it falls on the permitted side as I read it; that is a reading, not legal advice. | source (FAQ), not verified (terms) |
+| 5 | Updates | The binary has a native background self-updater (15 minute debounce, `update.lock` under `~/.gemini/antigravity-cli/updater/`) and `agy update`. `AGY_CLI_DISABLE_AUTO_UPDATE=true` disables it. I ran everything with it set; I did not test that it suppresses the traffic. The manifest carries no publish date, so the 7-day cool-down of `docker/install-harness-cli.sh` cannot be applied from the manifest: a pin plus a deliberate bump is the equivalent. | source, inferred |
+| 6 | Headless flags | `-p` / `--print` / `--prompt` (one shot, response on stdout, diagnostics on stderr), `--output-format text\|json\|stream-json`, `--input-format stream-json`, `--model <slug>`, `--effort`, `--mode accept-edits\|auto\|plan`, `--dangerously-skip-permissions` (the equivalent of `--yolo`), `--print-timeout`, `--continue`/`-c`, `--conversation`/`-r`/`--resume <id>`, `--add-dir`, `--sandbox`, `--settings '<json>'` (settings for this run only, never saved). **`--yolo` does not exist: `agy --yolo` exits with "flags provided but not defined: -yolo"**, so the current entrypoint line `agy --model ... --yolo --prompt ...` would fail. Without `--dangerously-skip-permissions` a tool needing approval is soft-denied (exit 0, notice on stderr). | run (`--help`, the `--yolo` failure), source |
+| 7 | Models | `--model` takes a slug such as `gemini-4-neon-high` (list: `agy models`, which printed a built-in list with no upstream available); the current entrypoint default `gemini-2.5-pro` is rejected ("not recognized as a known model"). With no `--model` the first request named `gemini-3.1-pro-preview`. The `-high`/`-medium`/`-low` suffix is an effort level the CLI strips before the request (`gemini-4-neon-high` was sent as `models/gemini-4-neon`). `customModelsConfig` in settings adds extra models for the API-key setup. | run, source |
+| 8 | Resume | The conversation id is **generated by `agy`** and returned as `conversation_id` (json output, and the `init` event of stream-json). `--conversation <id>` resumed it and carried the earlier turns (`num_turns` 2) [run]. An id `agy` did not create is refused ("conversation ... not found"), so `NATIVE_SESSION_ID` cannot be chosen by cloud-agents: it must be read from the first run's output and the conversation database under `~/.gemini/antigravity-cli/conversations/` must live on the persisted home volume. | run |
+| 9 | Output format | `stream-json` is NDJSON of `init`, `step_update` (with `text_delta` for agent text) and `result` events. It is **not** Claude's stream-json shape, so `CloudAgents.Capture` (`docs/capture-stream-json.md`) does not parse it; the first release should use `--output-format text` (or `json` for the id and usage) and leave capture for this harness to a later adapter. | run |
+| 10 | MCP | Global `~/.gemini/config/mcp_config.json`, workspace `<workspace>/.agents/mcp_config.json`, both `{"mcpServers": {...}}`; stdio servers take `command`/`args`/`env`, remote servers `serverUrl` (Streamable HTTP only). `agy mcp list` read a global entry I wrote [run]; it did not list a workspace entry [run], which is inconclusive (it may list only the global file). `docker/register-callbacks-mcp.sh` writes `.gemini/settings.json` (the Gemini CLI's file) for `antigravity`, which `agy` does not read as an MCP source [inferred]. | source, run, inferred |
+| 11 | Auth modes | Default: Google OAuth in the OS keyring, or Gemini Enterprise / pay-as-you-go via a Google Cloud project, or ADC with `AGY_ADC_AUTH=true`. **API-key mode exists** (documented for headless and CI): it needs **both** `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` (or inline `--settings '{"modelProvider":"gemini"}'`) **and** `GEMINI_API_KEY` in the environment. `GEMINI_API_KEY` alone has no effect (documented), and the CLI "does not load `.env` files". `GOOGLE_API_KEY` is not accepted: with `modelProvider` set and only `GOOGLE_API_KEY`, `agy` exits with "the GEMINI_API_KEY environment variable is not set" [run]. `ANTIGRAVITY_API_KEY`, which the current entrypoint accepts as an alias, appears in none of Google's documentation I read. With no `modelProvider` and no login, `agy -p` prints an OAuth URL ("Authentication required"); a run with the key set but no `modelProvider` did not complete within 30 seconds [run]. In API-key mode the CLI never establishes an account session. | source, run |
+| 12 | Endpoint override | **Documented for the CLI** ("Point the CLI to a custom endpoint"): `GOOGLE_GEMINI_BASE_URL`, an environment variable, for Gemini-compatible endpoints; the SDK page adds that it does not apply to Vertex endpoints. **Run, with `modelProvider` gemini, `GEMINI_API_KEY=<dummy token>` and `GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:<port>` (plain http, no TLS):** one `POST /v1beta/models/<model>:streamGenerateContent?alt=sse` per turn, the token in the **`X-Goog-Api-Key`** header, **no `Authorization` header**, a JSON body, `User-Agent: google-genai-sdk/1.82.0 gl-go/...`. A canned SSE reply was parsed and the run ended `SUCCESS` with the usage mapped. A single prompt turn made no other request to the base URL (no model-list, no `countTokens`). So the API surface is the Gemini Developer API's `generateContent` family on `/v1beta`, and a plain `http://` internal base URL works. Undocumented environment variables in the binary's strings, `AGY_LLM_GATEWAY_URL`, `AGY_LLM_GATEWAY_MODELS` and `AGY_CA_CERT`, exist; I did not use or test them and nothing here relies on them. | source, run |
+| 13 | Hosts contacted | With the base URL overridden and an `HTTPS_PROXY` that refused every `CONNECT`, the **only** other destination seen was `play.googleapis.com:443`, attempted on every run (11 attempts across the runs), and the runs still succeeded, so it is non-essential. It is not in Google's published allowlist (below) [run vs source]. One resumed run took 12.5 s against 0.03 s for the others, which I suspect (inferred, not tested) was retry delay on that blocked host. Not seen in these short runs: `cloudcode-pa.googleapis.com`, `oauth2.googleapis.com`, the update hosts. Google's published allowlist for the product in general (port 443) is `businessaicode*.googleapis.com`, `aiplatform*.googleapis.com`, `discoveryengine*.googleapis.com`, `cloudcode-pa.googleapis.com` ("telemetry and client services", also contacted at sign-in), the two `antigravity-*-auto-updater-974169037036.us-central1.run.app` hosts and `storage.googleapis.com/antigravity-public/`; those are the Google Cloud-account paths, not the API-key path. The binary honours `HTTPS_PROXY`. | run, source |
+| 14 | What could block a proxy-injected key | **Nothing found in API-key mode.** No certificate pinning is in play for the internal hop (it is plain http and worked). No hard-coded model host was used when the base URL was set. The auth flow that bypasses an API key is the default OAuth flow, which is selected whenever `modelProvider` is absent, so the per-run configuration must always set it (inline `--settings`, never a file a cloned repository could supply) and must never leave the run able to fall into a login prompt. Whether a repository's own files (`.agents/`, a workspace settings file) can change `modelProvider` or the base URL is **not verified**; the environment variable cannot be set from a repository, and a redirected run only sends the worthless run token. | run, source, not verified |
+
+##### Gemini CLI (`gemini`), re-checked against 0.73.0 (the npm `latest` when checked)
+
+The earlier note here said the `gateway` auth type made `GOOGLE_GEMINI_BASE_URL` + `GEMINI_API_KEY` "the documented-in-code
+way". Running it shows that is **not enough in headless mode**, and the current `gemini` and `antigravity` entrypoints
+would both fail on 0.73.0 as written:
+
+- **run:** with only `GOOGLE_GEMINI_BASE_URL` and `GEMINI_API_KEY` set, `gemini -p` exits with `Invalid auth method
+  selected.` (code 41). Reading the bundle shows why: the env-derived type `gateway` is chosen, but `validateAuthMethod`
+  has no case for it. Pinning the type in `~/.gemini/settings.json` (`{"security":{"auth":{"selectedType":"gemini-api-key"}}}`)
+  fixes it: the run then sent `POST /v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse` with the token in
+  `x-goog-api-key` to the plain-http stub and returned the reply. The base URL is honoured for that type.
+- **run:** an untrusted workspace stops headless runs: "Gemini CLI is not running in a trusted directory", and `--yolo`
+  is overridden to the default approval mode. `GEMINI_CLI_TRUST_WORKSPACE=true` (or `--skip-trust`) clears it. Neither
+  `docker/entrypoint-gemini.sh`, `docker/entrypoint-antigravity.sh` nor anything else in `docker/` sets it (I searched for
+  both strings). Whether the image's pinned fallback (0.51.0) behaves the same was not run.
+- **run:** the same `play.googleapis.com:443` attempt appears; the run succeeds without it.
+- A new harness check (`docker/check-harness-cli.sh`) and the live check in PR 5 must therefore run the real CLI against the
+  stub, because flag-presence checks cannot see either failure.
+
+##### What a live check in a runner must prove (not proven by the above)
+
+My runs used a throwaway home on a developer-style host with a stub, not the runner image, the egress proxy or the model
+proxy. The PR 5 live check must show, per harness and with the real images: (1) the first request reaches the model proxy
+with the token and the expected path; (2) a tool-using turn (several requests, a long stream) completes through Caddy and
+`model-auth`, including a `countTokens` or other path if the CLI sends one in a longer session, because I saw only one
+request per short turn; (3) under `restricted` egress with `play.googleapis.com` blocked, a run is not slowed or failed by
+it (the resumed run's 12.5 s is the thing to watch); (4) `agy` survives a cloned repository containing `.agents/`,
+`.gemini/` or a settings file that tries to set `modelProvider`, a base URL or an MCP server; (5) the shim registers and
+its tools list under the path `agy` really reads; (6) `agy --conversation <id>` resumes across two runs on the persisted
+home volume; (7) with the self-updater disabled there is no update traffic over a full run; (8) a mid-run revoke of the
+token ends the run with a clear error.
+
+##### Variables the API sets (both Google harnesses)
+
+`GOOGLE_GEMINI_BASE_URL=<CLOUD_AGENTS_MODEL_PROXY_GOOGLE_URL>` and `GEMINI_API_KEY=<proxy token>`; `GOOGLE_API_KEY` and
+`ANTIGRAVITY_API_KEY` are not set. The entrypoints also set, per run and never from the repository: `gemini`:
+`GEMINI_CLI_TRUST_WORKSPACE=true` and a `selectedType` of `gemini-api-key`; `antigravity`: `AGY_CLI_DISABLE_AUTO_UPDATE=true`,
+`modelProvider` `gemini` (inline `--settings`) and `--dangerously-skip-permissions`. The delegation `gemini` branch gains
+`pass_env GOOGLE_GEMINI_BASE_URL`, and an `antigravity` branch (once the image exists) needs the same variables.
+
+##### Recommendation: image and entrypoint changes for a later PR, and timing
+
+1. **Do not ship genuine `agy` as the existing `antigravity:base` by relinking.** Build it as its own image change in a
+   separate PR: replace the `install-harness-cli.sh ... gemini` and `ln -sf ... agy` lines in
+   `docker/Dockerfile.antigravity` with a manifest-based install (fetch
+   `.../manifests/linux_amd64.json` and the matching arm64 and musl variants, verify the SHA-512, extract to
+   `/usr/local/bin/agy`, as the non-root user; no `agy install` step, which only edits shell profiles), pinned to a
+   reviewed version with an explicit bump (no manifest date, so no age cool-down); set `AGY_CLI_DISABLE_AUTO_UPDATE=true`
+   in the image. Keep `@google/gemini-cli` only in `docker/Dockerfile.gemini`.
+2. **`docker/entrypoint-antigravity.sh`:** `exec agy --settings '{"modelProvider":"gemini"}' --model "${MODEL}"
+   --dangerously-skip-permissions -p "${PROMPT}" --output-format text` (resume: add `--conversation "${NATIVE_SESSION_ID}"`
+   once the id has been captured from the first run's `json` output); accept only `GEMINI_API_KEY` (drop the
+   `GOOGLE_API_KEY` and `ANTIGRAVITY_API_KEY` aliases); a default `MODEL` that is a real slug from `agy models`
+   (a model name the settings do not know fails the run); never fall back to `gemini`; write MCP registration to
+   `~/.gemini/config/mcp_config.json` (and update `docker/register-callbacks-mcp.sh` and `docker/inject-library.sh`), each
+   confirmed by the live check above.
+3. **`docker/entrypoint-gemini.sh`:** export `GEMINI_CLI_TRUST_WORKSPACE=true` and write
+   `security.auth.selectedType = gemini-api-key` into the rendered settings, or the proxy route does not work on current
+   Gemini CLI releases. This is independent of the antigravity work and is needed for the first release.
+4. **`docker/check-harness-cli.sh`:** a separate `antigravity` tool entry with its own flag list (`--model`,
+   `--dangerously-skip-permissions`, `--print`, `--output-format`, `--conversation`, `--settings`) instead of "agy is
+   the gemini binary"; add the tool to `delegate-task.sh` and the proxy-variable `pass_env` lists.
+5. **Egress and proxy:** squid needs nothing extra for either harness when the model proxy is the only model route, and
+   `play.googleapis.com` should stay blocked (or be tested allowed) per the live check. The model proxy's Google route
+   (2.11.6) can keep the single Gemini Developer API upstream, `generativelanguage.googleapis.com`; the `agy` request
+   paths observed are inside the existing allowlist shape. `docs/runner-isolation.md` gets the row updated in this PR.
+6. **Timing.** The `gemini` harness can ship in the first release once item 3 is in and the live check passes. **Genuine
+   `antigravity` can ship in the first release too, with a stronger evidence base than the Gemini CLI had (a real run),
+   but only if** the author confirms the Antigravity terms for a build-time download into an image, items 1, 2 and 4 are
+   built, and the live check above passes with the real image. If any of those is not ready the harness stays on the
+   current image and an opted-in `antigravity` run is refused (fail closed), never given a direct key; the first release
+   then routes `claude` and `gemini` only. The terms confirmation is the one item I cannot settle from here.
 
 #### 2.11.4 The per-run proxy token
 
@@ -574,7 +649,7 @@ that is close to allowed is refused with the reason, never silently repaired.
 | Provider (port) | Allowed | Notes |
 |---|---|---|
 | Anthropic (8081) | `POST /v1/messages`, `POST /v1/messages/count_tokens`, `GET /v1/models`; query only `beta`, `limit`, `before_id`, `after_id` | the paths and `?beta=true` are from the documentation above (**verified**); `HEAD /api/hello` gets a local 404, not an upstream call |
-| Google (8082) | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `:embedContent`, `GET /v1beta/models`; query only `alt` | **unverified**: the shape is the Gemini API's, to be confirmed by capturing the real binary in PR 5; a path the binary needs that is missing shows up as a 403 in that check, and the list is extended there, not guessed |
+| Google (8082) | `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens`, `:embedContent`, `GET /v1beta/models`; query only `alt` | the shape is the Gemini API's. **Observed (run, 2026-12-11)** from the real Antigravity CLI 1.5.29 and Gemini CLI 0.73.0 against a stub: one `POST /v1beta/models/{model}:streamGenerateContent?alt=sse` per short turn with the token in `x-goog-api-key` and no other path; longer sessions are **unverified** and are to be confirmed by capturing the real binaries in PR 5; a path the binary needs that is missing shows up as a 403 in that check, and the list is extended there, not guessed |
 
 - **Non-model paths.** Any other path: files, batches, tuned models, `cachedContents`, admin or organisation endpoints,
   `/v1/messages/batches`, anything under `/upload`: refused. The model name in a Google path matches
@@ -678,7 +753,7 @@ Rollback: unset `CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET` and recreate the API. Op
   a Postgres and a stub upstream; asserts a valid token reaches the stub with the stub's received credential equal to the
   canary key and no runner credential; a missing, wrong-run, revoked, expired and over-cap token never reaches the stub;
   a streamed response arrives chunk by chunk; a 33 MiB body is refused; each refusal row in 2.11.6 is refused; the
-  runner network cannot reach `model-auth`, `api` or `postgres`; and the real `claude` and `antigravity` images, given
+  runner network cannot reach `model-auth`, `api` or `postgres`; and the real `claude`, `gemini` and `antigravity` images, given
   the variables of 2.11.3, send the expected first request to the stub.
 - **Not verifiable without a real provider key and a Docker host:** a real harness completing a real task through the
   proxy. It is the same manual end-to-end step as the rest of this arc, and the build plan keeps it last.
@@ -696,7 +771,7 @@ Rollback: unset `CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET` and recreate the API. Op
   An API compromise (code execution in the API process, which already holds `ENCRYPTION_KEY` and the vault) can still
   read it, as it can read every vault credential. The design keeps the key out of the **agent**, which is the stated goal;
   it does not claim to keep it out of a compromised API.
-- **Subscription logins are out** (2.2), and **only `claude` and `antigravity` are routed** in the first build.
+- **Subscription logins are out** (2.2), and **only `claude` and the Google route (the `gemini` and `antigravity` harnesses) are routed** in the first build, subject to open question 1.
 - **Observer and imported-session runs** are not covered: they use their own credential path and are not hand-off runs.
 
 ## 3. Alternatives rejected
@@ -829,13 +904,20 @@ Ordering rules, and why:
 The first review's questions 1 to 4, 6 and 7 are decisions now (see the top of this document) and question 5 is
 resolved by the design. What is left:
 
-1. **Which binary is "agy"?** In this repository's `antigravity:base` image, `agy` is a link to the Gemini CLI
-   (`@google/gemini-cli`), which supports a gateway base URL (verified in its published code, 2.11.3). The Gemini CLI's
-   own README says the Antigravity CLI is a separate Google product, and I could find no documented base-URL setting for
-   it. **Recommendation: build the first release against what the image runs today** (Gemini CLI under the name `agy`),
-   with a live check that fails if it ever stops honouring `GOOGLE_GEMINI_BASE_URL`. If you meant the genuine
-   Antigravity CLI, that is an image change plus proof of an endpoint override, and an opted-in `antigravity` run stays
-   refused until that proof exists. Which do you want?
+1. **Which binary is "agy", and does the proxy serve both Google CLIs?** Investigated (section 2.11.3, evidence-marked).
+   In this repository's `antigravity:base` image `agy` is a link to the Gemini CLI; the genuine Antigravity CLI is a
+   separate closed binary installed from Google's own manifest, not npm. It has a documented API-key mode and a
+   documented `GOOGLE_GEMINI_BASE_URL` override, and a real run against a stub showed it sending a Gemini-shaped request
+   with the token in `x-goog-api-key` over plain http, so a proxy-injected key design works for it. Two things are still
+   needed: **(a)** your confirmation of Google's Antigravity terms for a build-time download into the runner image (I could not read the
+   terms text; the FAQ permits headless `agy -p`), and **(b)** the image and entrypoint changes listed in 2.11.3 (the
+   current entrypoint's `--yolo` flag does not exist in `agy`, and its default model and key aliases are wrong for it).
+   Separately, the `gemini` harness needs a fix before it works through the proxy on current Gemini CLI releases
+   (`GEMINI_CLI_TRUST_WORKSPACE=true` and a pinned `selectedType`), which the earlier reading of its code missed.
+   **Recommendation: route `claude` and `gemini` in the first release; ship genuine `antigravity` in the first release
+   only if (a) is confirmed and its image PR and live check are done, otherwise keep an opted-in `antigravity` run refused
+   (fail closed) until they are.** Do you confirm (a), and do you want `antigravity` held to the first release or allowed
+   to follow it?
 2. **Org-owned automation** (the old question 8, still unanswered). The `optIn` function is the extension point. Do you
    want that design (an organisation identity, organisation-owned profiles) written now, or after this lands?
    **Recommendation: after.** It changes who owns a run, which is a bigger decision than this feature, and nothing here

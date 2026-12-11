@@ -274,7 +274,7 @@ Sessions with no profile get the default (off). The runner receives
 | **codex** | `CODEX_HOME=/workspace/.codex` is **inside the checkout**, so a committed `.codex/config.toml` (MCP servers, `notify` command) is read | auto-loaded | documented residual (below): codex runs with approvals and sandbox bypassed, so a repo-defined server adds no capability the agent does not already have in the container |
 | **gemini** | `.gemini/settings.json` in the workspace (MCP servers) | loaded; `--yolo` | residual, same reasoning |
 | **opencode** | `opencode.json`, `.opencode/` in the repository | loaded | residual, same reasoning |
-| **antigravity** | not documented upstream; assumed to read workspace config like gemini | `--yolo` | residual, unverified |
+| **antigravity** | today the image runs the Gemini CLI under the name `agy`, so it reads `.gemini/settings.json` like gemini. The genuine Antigravity CLI (`agy`, investigated in `docs/org-model-credentials.md` 2.11.3) loads MCP servers from the workspace's `.agents/mcp_config.json` and the global `~/.gemini/config/mcp_config.json` per Google's documentation; whether it also reads other repository files that change its model provider, endpoint or tools, and whether `agy mcp list` shows the workspace file, is not verified | `--yolo` today; the genuine CLI's equivalent is `--dangerously-skip-permissions` (`--yolo` is not a flag of `agy`) | residual, unverified until the live check in 2.11.3 |
 
 For the harnesses that already run commands unprompted, a repository-defined server runs in the
 same container with the same environment as the agent's own tools: it gains nothing the agent
