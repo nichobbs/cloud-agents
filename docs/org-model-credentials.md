@@ -1,6 +1,6 @@
 # Organisation model credentials (design)
 
-Status: design, second review (the author's answers to the first review are recorded below). Nothing here is built. It
+Status: design, second review (the author's answers to the first review are recorded below). Build plan PR 1 (storage) is built, see "Build status" in section 4; the rest is not. It
 closes the main residual in `docs/handoff-token.md` ("No vault model credentials") so that a run started with an
 `rf_` hand-off token (`docs/rangefinder-handoff.md`) works end to end, **without the agent ever holding the
 organisation's key**: the key stays in the database and a new model proxy injects it per request (section 2.11).
@@ -812,6 +812,20 @@ new migrations are `0025` or later); take the next free number if another lands 
    runbook J, and `docs/runner-credentials.md` D3 (a new source) updated. The Docker-side live check (a real run with
    a stored key and a real harness through the proxy, an exhausted cap, a revoke between two sends, a revoke during a
    run) is the same manual step as the rest of this arc and needs a Docker host and a real provider key.
+
+**Build status.**
+
+- **PR 1 (core and storage): built.** Migration `0025_tenant_model_credentials` (a `tenantTable`: forced row-level
+  security on `tenant_id`, `PRIMARY KEY (tenant_id, name)`, the usual `appDml` grant, no trigger, no column-level
+  grant), `CloudAgents.OrgModelCredentials` (`src/org_model_credentials/core.l`), `CloudAgents.PgStore.
+  TenantModelCredentials` (`src/pgstore/tenant_model_credentials.l`: `putModelCredential`, `deleteModelCredential`,
+  `listNames`, `modelCredentialValue`) and the `Reencrypt.targets` entry. It changes no route, run or audit action:
+  nothing calls the store yet. Differences from the text above, all in the direction of stricter: `put` re-applies the
+  pure rules (name, value, actor) so the store cannot be bypassed; a value may not contain a control character (the proxy
+  puts it into a request header); the ceiling on names is checked under a per-tenant advisory lock in the same
+  transaction as the write; the actor label may not be `operator` or `operator:...`. `optIn` is not in this PR: it
+  reads the `org_model_credentials` column of `handoff_tokens`, which arrives with the opt-in flag in PR 6, so it is
+  built there. The `docs/secret-rotation.md` inventory row (2.9) waits for PR 2, the PR that exposes the route.
 
 Ordering rules, and why:
 
