@@ -30,6 +30,7 @@ import CloudAgents.Pg.Schema
 import CloudAgents.PgStore
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.HandoffPushOutcomes
+import CloudAgents.PgStore.HandoffPushQueue
 import CloudAgents.PgStore.HandoffTokens
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.SessionEvents
@@ -90,6 +91,23 @@ func ownerScalar(statement: in String, params: in slice[String]): String {
   val conn = ownerConn()
   defer {
     conn.close()
+  }
+  val rows = match conn.query(LyricDb.sql(statement), params) {
+    case Ok(r) -> r
+    case Err(e) -> panic("owner query failed: " + e.message)
+  }
+  return LyricDb.dbGetString(rows[0], "v")
+}
+
+/// A statement as the table owner inside one tenant (the owner is bound by forced row security).
+func ownerScalarIn(tenant: in String, statement: in String, params: in slice[String]): String {
+  val conn = ownerConn()
+  defer {
+    conn.close()
+  }
+  match conn.query(LyricDb.sql("SELECT set_config('app.current_tenant', @p0, false) AS v"), [tenant]) {
+    case Ok(_) -> ()
+    case Err(e) -> panic("owner set_config failed: " + e.message)
   }
   val rows = match conn.query(LyricDb.sql(statement), params) {
     case Ok(r) -> r
@@ -232,7 +250,7 @@ test "migration 0023 creates the outcome table with forced row-level security an
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0023_handoff_push_outcomes", "0023 is the latest")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0024_handoff_push_queue", "0024 is the latest")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0023_handoff_push_outcomes'", []), "1", "recorded once")
   assertEqual(
     ownerScalar("SELECT (relrowsecurity AND relforcerowsecurity)::text AS v FROM pg_class WHERE oid = 'public.handoff_push_outcomes'::regclass", []),
@@ -343,6 +361,91 @@ test "the summary of a later run never shows an earlier run's push as current: i
   val own = fetchSummary(sid)
   assertTrue(own.contains("\"push\":{\"recorded\":true,\"runSeq\":2,\"status\":\"pushed_no_pr\""), "run 2's own outcome: " + own)
   assertTrue(own.contains("\"pullRequest\":null"), "and no pull request")
+}
+
+test "a push that is queued or being made reads pending in the summary, never not pushed, and ends in its outcome (docs/handoff-token.md)" {
+  if not live() {
+    return
+  }
+  val u = newUser("queued")
+  val sc = CloudAgents.Pg.personalScope(u)
+  val branch = "rf/PROJ-4-queued"
+  val sid = seedSession(sc, branch)
+  setSessionColumns(sc, sid, "status = 'IDLE'")
+  actAs(u, sc.tenantId)
+  // The run ended with nothing queued: unknown, not pushed.
+  assertTrue(fetchSummary(sid).contains("\"push\":{\"recorded\":false,\"state\":\"not_recorded\"}"), "nothing queued: not_recorded")
+  // The end of the run queues its push: pending, whether the run reads RUNNING (still ending) or IDLE.
+  assertTrue(
+    match CloudAgents.PgStore.HandoffPushQueue.enqueue(sc, sid, 1, "https://github.com/acme/web", branch, "claude", "") {
+      case Ok(b) -> b
+      case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+    },
+    "queued"
+  )
+  val pending = fetchSummary(sid)
+  assertTrue(parses(pending), "valid JSON: " + pending)
+  assertTrue(pending.contains("\"push\":{\"recorded\":false,\"state\":\"pending\",\"attempts\":0,\"maxAttempts\":4,\"lastCode\":\"\"}"), "pending: " + pending)
+  assertTrue(pending.contains("\"pushed\":false"), "not pushed yet")
+  assertFalse(pending.contains("not_recorded"), "never settled while queued")
+  setSessionColumns(sc, sid, "status = 'RUNNING'")
+  assertTrue(fetchSummary(sid).contains("\"state\":\"pending\""), "pending while the run is still ending")
+  setSessionColumns(sc, sid, "status = 'IDLE'")
+  // An attempt is made and fails in a way that is retried: still pending, with the attempt and its code.
+  val job = match CloudAgents.PgStore.HandoffPushQueue.claimOne(sc, sid, 1, 600) {
+    case Ok(Some(j)) -> j
+    case _ -> panic("expected a claim")
+  }
+  assertTrue(fetchSummary(sid).contains("\"state\":\"pending\",\"attempts\":1"), "pending while it is being pushed")
+  assertTrue(
+    match CloudAgents.PgStore.HandoffPushQueue.scheduleRetry(sc, job.id, 60, "push_container", "the container did not run") {
+      case Ok(b) -> b
+      case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+    },
+    "scheduled for a retry"
+  )
+  val waiting = fetchSummary(sid)
+  assertTrue(waiting.contains("\"state\":\"pending\",\"attempts\":1,\"maxAttempts\":4,\"lastCode\":\"push_container\""), "waiting for a retry: " + waiting)
+  // The retry is made and the push ends: the outcome replaces the pending state.
+  // The wait (a minute) is made due, as time would, and the retry is claimed.
+  assertEqual(
+    ownerScalarIn(
+      sc.tenantId,
+      "WITH x AS (UPDATE handoff_push_queue SET next_attempt_at = now() - interval '1 second' WHERE session_id = @p0 RETURNING 1) SELECT count(*)::text AS v FROM x",
+      [sid]
+    ),
+    "1", "made due"
+  )
+  val job2 = match CloudAgents.PgStore.HandoffPushQueue.claimOne(sc, sid, 1, 600) {
+    case Ok(Some(j)) -> j
+    case _ -> panic("expected a claim after the wait")
+  }
+  assertEqualInt(job2.attempts, 2, "the second attempt is counted")
+  val ending = FinalOutcome(
+    keep = true, status = "draft_opened", code = "ok", message = "", prNumber = "7", prUrl = "https://github.com/acme/web/pull/7",
+    sha = "0123456789abcdef0123456789abcdef01234567", commits = 2
+  )
+  assertTrue(
+    match CloudAgents.PgStore.HandoffPushQueue.finish(sc, job2.id, sid, 1, branch, "done", ending) {
+      case Ok(b) -> b
+      case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+    },
+    "closed with its outcome"
+  )
+  val done = fetchSummary(sid)
+  assertFalse(done.contains("\"state\""), "an outcome has no state: " + done)
+  assertTrue(done.contains("\"pushed\":true"), "pushed")
+  assertTrue(done.contains("\"pullRequest\":{\"number\":7"), "with its pull request")
+  // A queued row of an earlier run is not the current run's push.
+  setSessionColumns(sc, sid, "run_seq = 2, status = 'RUNNING'")
+  assertFalse(
+    match CloudAgents.PgStore.HandoffPushQueue.enqueue(sc, sid, 1, "https://github.com/acme/web", branch, "claude", "") {
+      case Ok(b) -> b
+      case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+    },
+    "run 1's row exists already"
+  )
+  assertTrue(fetchSummary(sid).contains("\"push\":{\"recorded\":false,\"state\":\"in_progress\"}"), "run 2 has nothing queued yet: in progress")
 }
 
 test "the table refuses a status the flow never records, and a bad pull request number" {

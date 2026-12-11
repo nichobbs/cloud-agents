@@ -28,6 +28,7 @@ import CloudAgents.PgStore.HandoffTokens
 import CloudAgents.Handoff
 import CloudAgents.HandoffHandlers
 import CloudAgents.HandoffSummaryHandlers
+import CloudAgents.HandoffPushDocker
 import CloudAgents.PgStore.Reencrypt
 import CloudAgents.ImportHandlers
 import CloudAgents.Orgs
@@ -2821,6 +2822,15 @@ impl Web.Handler for RouteDrainGraphIngestOutbox {
   }
 }
 
+record RouteDrainHandoffPush {
+}
+
+impl Web.Handler for RouteDrainHandoffPush {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.HandoffPushDocker.drainHandler())
+  }
+}
+
 record RoutePruneSecurityEvents {
 }
 
@@ -3575,6 +3585,8 @@ pub func main(): Unit {
   router = Web.addDelete(router, "/api/jobs/{jid}", RouteDeleteJob())
   router = Web.addPost(router, "/api/maintenance/trigger-jobs", RouteTriggerDueJobs())
   router = Web.addPost(router, "/api/maintenance/drain-graph-ingest", RouteDrainGraphIngestOutbox())
+  // The queued end-of-run push of hand-off sessions (docs/runner-credentials.md "The push is queued").
+  router = Web.addPost(router, "/api/maintenance/drain-handoff-push", RouteDrainHandoffPush())
   router = Web.addPost(router, "/api/sessions/{id}/callbacks/jobs", RouteScheduleJobCallback())
   router = Web.addGet(router, "/api/sessions/{id}/callbacks/jobs", RouteListJobsCallback())
   router = Web.addPost(router, "/api/sessions/{id}/callbacks/jobs/{jid}/update", RouteUpdateJobCallback())

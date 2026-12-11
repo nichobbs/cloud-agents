@@ -247,7 +247,7 @@ listed in the PR and in `docs/phase9-message-search.md`.
 
 ### 5.3 Cross-tenant background work
 
-Maintenance endpoints (`trigger-jobs`, `drain-graph-ingest`, `observe`,
+Maintenance endpoints (`trigger-jobs`, `drain-graph-ingest`, `drain-handoff-push`, `observe`,
 `ledger-sync`, `reap`) must find due work across all tenants. This is done
 without a login role that bypasses RLS: a small set of `SECURITY DEFINER`
 claim functions each return `(tenant_id, id)` pairs for due items using

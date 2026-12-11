@@ -220,7 +220,7 @@ remove the previous key.
 The `maintenance` container POSTs the API's operator-only maintenance
 endpoints with `CLOUD_AGENTS_MAINTENANCE_TOKEN`, a credential the API accepts
 only on those routes (the container holds no operator token): `reap`, `trigger-jobs`,
-`drain-graph-ingest` and `observe` every 60 s, and `ledger-sync` and
+`drain-graph-ingest` and `observe` every 60 s, `drain-handoff-push` every 15 s, and `ledger-sync` and
 `membership-sync` every 300 s.
 Each interval is set by a `MAINTENANCE_*_SECONDS` variable in `.env` (0
 disables it); `COOLIFY.md` "Maintenance poller" lists them. Every call and

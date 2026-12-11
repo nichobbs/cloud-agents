@@ -48,6 +48,37 @@ func parseCount(s: in String): Int {
   return if negative { -1 } else { n }
 }
 
+/// Insert one outcome row inside an open unit (the caller commits). `recordOutcome` is the unit of its
+/// own; `CloudAgents.PgStore.HandoffPushQueue.finish` calls this in the same transaction that closes the
+/// queue row, so a push's outcome and its end are never one without the other.
+pub func insertOutcomeIn(
+  u: in CloudAgents.PgStore.PgUnit,
+  sessionId: in String,
+  runSeq: in Int,
+  branch: in String,
+  status: in String,
+  code: in String,
+  message: in String,
+  prNumber: in String,
+  prUrl: in String,
+  sha: in String,
+  commits: in Int,
+): Result[Int, CloudAgents.Db.DbError] {
+  val number = if isDigits(prNumber) { prNumber } else { "" }
+  val params: slice[String] = [
+    sessionId, toString(runSeq), CloudAgents.HandoffSummary.boundedText(branch, 200), status,
+    CloudAgents.HandoffSummary.boundedText(code, 64),
+    CloudAgents.HandoffSummary.boundedText(message, CloudAgents.HandoffSummary.maxMessageLen), number,
+    CloudAgents.HandoffSummary.boundedText(prUrl, 300), CloudAgents.HandoffSummary.boundedText(sha, 64), toString(commits)
+  ]
+  return CloudAgents.PgStore.ex(
+    u,
+    "INSERT INTO handoff_push_outcomes (session_id, run_seq, branch, status, code, message, pr_number, pr_url, sha, commits) " +
+      "VALUES (@p0, @p1::integer, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9::integer)",
+    params
+  )
+}
+
 /// Record the outcome of one push step for `sessionId`'s run `runSeq` (-1 when the run could not be
 /// determined). `status` must be one of the outcomes the table allows (never `skipped`; the caller
 /// filters with `CloudAgents.HandoffSummary.shouldRecordOutcome`). `commits` is -1 when unknown.
@@ -68,21 +99,34 @@ pub func recordOutcome(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val number = if isDigits(prNumber) { prNumber } else { "" }
-  val params: slice[String] = [
-    sessionId, toString(runSeq), CloudAgents.HandoffSummary.boundedText(branch, 200), status,
-    CloudAgents.HandoffSummary.boundedText(code, 64),
-    CloudAgents.HandoffSummary.boundedText(message, CloudAgents.HandoffSummary.maxMessageLen), number,
-    CloudAgents.HandoffSummary.boundedText(prUrl, 300), CloudAgents.HandoffSummary.boundedText(sha, 64), toString(commits)
-  ]
-  CloudAgents.PgStore.ex(
+  insertOutcomeIn(u, sessionId, runSeq, branch, status, code, message, prNumber, prUrl, sha, commits)?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = ())
+}
+
+/// Whether run `runSeq` of the session already has an outcome that says its push ended: the branch
+/// reached GitHub (`draft_opened`, `draft_exists`, `pushed_no_pr`) or there was nothing to push. The
+/// push flow asks it before it mints anything, so a push that succeeded is never repeated whatever
+/// asks for it (the queue never offers a closed row, this is the second lock on the same door).
+pub func pushEndedForRun(
+  sessionId: in String, runSeq: in Int, sc: in CloudAgents.Pg.TenantScope
+): Result[Bool, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val params: slice[String] = [sessionId, toString(runSeq)]
+  val rows = CloudAgents.PgStore.q(
     u,
-    "INSERT INTO handoff_push_outcomes (session_id, run_seq, branch, status, code, message, pr_number, pr_url, sha, commits) " +
-      "VALUES (@p0, @p1::integer, @p2, @p3, @p4, @p5, @p6, @p7, @p8, @p9::integer)",
+    "SELECT count(*)::text AS n FROM handoff_push_outcomes WHERE session_id = @p0 AND run_seq = @p1::integer " +
+      "AND status IN ('draft_opened', 'draft_exists', 'pushed_no_pr', 'nothing_to_push')",
     params
   )?
   CloudAgents.PgStore.commit(u)?
-  return Ok(value = ())
+  if rows.length == 0 {
+    return Ok(value = false)
+  }
+  return Ok(value = CloudAgents.PgStore.col(rows[0], "n") != "0")
 }
 
 /// The most recent push outcome recorded for the session's CURRENT run, or `noPush()` when that run

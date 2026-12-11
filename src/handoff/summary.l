@@ -25,6 +25,7 @@ package CloudAgents.HandoffSummary
 
 import Std.Core
 import CloudAgents.Capture
+import CloudAgents.HandoffPushQueue
 import CloudAgents.Streaming
 import CloudAgents.Text
 
@@ -252,6 +253,8 @@ pub record SummaryInput {
   pub branch: String
   pub runStatus: String
   pub push: PushView
+  /// The queue's view of the current run's push; only read when `push` is not recorded.
+  pub queued: QueuedView
   pub chain: ChainView
   /// `LedgerSummary.toJson()`, a fixed-size object.
   pub ledgerJson: String
@@ -312,16 +315,54 @@ func proofJson(): String {
     ",\"note\":\"Captured by the runner: it shows what happened and verifies nothing. It counts for nothing in a ready condition; the review of the pull request is still the check.\"}"
 }
 
-/// Why no push outcome is shown: the session's current run is still going (`in_progress`), or it has
-/// ended with no outcome recorded for it (`not_recorded`: the run did not succeed, the push step did
-/// not run, or its record was lost). Never read as "pushed"; an earlier run's outcome is not shown in its place.
-pub func pushStateOf(runStatus: in String): String {
-  return if runStatus == "RUNNING" { "in_progress" } else { "not_recorded" }
+/// A push that is queued or being made for the session's current run (`handoff_push_queue`, state
+/// `pending` or `pushing`), as the summary reads it: how many attempts have started and the code of the
+/// last failed one (empty before the first failure).
+pub record QueuedView {
+  pub queued: Bool
+  pub attempts: Int
+  pub lastCode: String
 }
 
-func pushJson(p: in PushView, runStatus: in String): String {
+pub func noQueued(): QueuedView {
+  return QueuedView(queued = false, attempts = 0, lastCode = "")
+}
+
+/// The run states in which a run is over: nothing of it is still being worked on.
+func runEnded(runStatus: in String): Bool {
+  return runStatus == "IDLE" or runStatus == "WARM"
+}
+
+/// Why no push outcome is shown for the session's current run. `pending`: the push is queued or being
+/// made (it will end in an outcome; read it as "not pushed YET", never as "not pushed"). `in_progress`:
+/// the run is still going. `not_recorded`: the run has ended (`IDLE`, `WARM`) with no push queued or
+/// recorded for it: it did not succeed, the push step did not run for it, or the queueing failed. Any
+/// other status is `unknown` (never `not_recorded`, which would read as settled). None of these is
+/// "pushed", and an earlier run's outcome is not shown in their place.
+pub func pushStateOf(runStatus: in String, queued: in Bool): String {
+  if queued {
+    return "pending"
+  }
+  if runStatus == "RUNNING" {
+    return "in_progress"
+  }
+  if runEnded(runStatus) {
+    return "not_recorded"
+  }
+  return "unknown"
+}
+
+func pushJson(p: in PushView, runStatus: in String, q: in QueuedView): String {
   if not p.recorded {
-    return "{\"recorded\":false,\"state\":" + str(pushStateOf(runStatus)) + "}"
+    val state = pushStateOf(runStatus, q.queued)
+    if state == "pending" {
+      return "{\"recorded\":false,\"state\":\"pending\",\"attempts\":" + toString(q.attempts) + ",\"maxAttempts\":" +
+        toString(CloudAgents.HandoffPushQueue.maxAttempts) +
+        ",\"lastCode\":" +
+        str(boundedText(q.lastCode, 64)) +
+        "}"
+    }
+    return "{\"recorded\":false,\"state\":" + str(state) + "}"
   }
   return "{\"recorded\":true,\"runSeq\":" + toString(p.runSeq) + ",\"status\":" + str(p.status) + ",\"code\":" + str(p.code) + ",\"message\":" +
     str(boundedText(p.message, maxMessageLen)) +
@@ -354,7 +395,7 @@ func body(input: in SummaryInput, grants: in slice[GrantView], grantsTruncated: 
     "},\"pullRequest\":" +
     pullRequestJson(p) +
     ",\"push\":" +
-    pushJson(p, input.runStatus) +
+    pushJson(p, input.runStatus, input.queued) +
     ",\"ledger\":" +
     input.ledgerJson +
     ",\"capture\":{\"chain\":" +

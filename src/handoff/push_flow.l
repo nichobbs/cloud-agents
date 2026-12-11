@@ -20,6 +20,13 @@
 //!     API for the default branch and the pull request; it is never logged or stored, and it is
 //!     revoked when the step ends, whatever happened.
 //!
+//! The step is QUEUED, not run in the end of the run (docs/runner-credentials.md "The push is
+//! queued"): `CloudAgents.HandoffPushDrain` calls it for a queue row, after the run has ended, and
+//! keeps its outcome (or schedules a bounded retry) in one transaction. The step itself records
+//! nothing: one attempt is one token, one grant row and one `PushOutcome`. A push that already
+//! succeeded for the run (an outcome that says so) is refused before anything is minted, and a run
+//! has at most `CloudAgents.HandoffPushQueue.maxAttempts` push grant rows.
+//!
 //! Only the session's `rf/<KEY>-<NUM>-<slug>` branch is pushed, never forced, never the default
 //! branch. The pull request is always a draft; cloud-agents never marks one ready or merges it.
 //! The Docker side sits behind `PushRunner` and GitHub behind `GitHubPort`, so every outcome here
@@ -35,7 +42,7 @@ import CloudAgents.GitHubApi
 import CloudAgents.GitHubApp
 import CloudAgents.Handoff
 import CloudAgents.HandoffPush
-import CloudAgents.HandoffSummary
+import CloudAgents.HandoffPushQueue
 import CloudAgents.Pg
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.Freezes
@@ -216,6 +223,7 @@ func pushStep(
   app: in Option[CloudAgents.GitHubApp.AppConfig],
   sc: in CloudAgents.Pg.TenantScope,
   sessionId: in String,
+  runSeq: in Int,
   repoUrl: in String,
   branch: in String,
   nowSeconds: in Long
@@ -225,21 +233,40 @@ func pushStep(
   }
   val problem = CloudAgents.HandoffPush.branchProblem(branch)
   if problem.length > 0 {
-    return refuseRecorded(sc, sessionId, -1, "bad_branch", "the session's branch is not a hand-off branch, so it is not pushed: " + problem)
+    return refuseRecorded(sc, sessionId, runSeq, "bad_branch", "the session's branch is not a hand-off branch, so it is not pushed: " + problem)
   }
   // 1. The kill switch and the cancel marker.
   val early = CloudAgents.PgStore.Freezes.startRefusal(sessionId, sc)
   if early.length > 0 {
-    return refuseRecorded(sc, sessionId, -1, "frozen", early)
+    return refuseRecorded(sc, sessionId, runSeq, "frozen", early)
   }
-  // 2. The run's own base grant.
-  val runSeq = match CloudAgents.PgStore.Sessions.currentRunSeq(sessionId, sc) {
+  // 2. The run this push belongs to is still the session's latest: the push runs after the run ended, and a
+  // newer run may have started since (its own end queues its own push, of the same branch). The workspace of a
+  // newer run is not this run's, so this run's push is not made.
+  val latest = match CloudAgents.PgStore.Sessions.latestRunSeq(sessionId, sc) {
     case Ok(Some(n)) -> n
-    case Ok(None) -> return refuseRecorded(sc, sessionId, -1, "no_run", "no run is in progress for this session, so nothing is pushed")
+    case Ok(None) -> return refuseRecorded(sc, sessionId, runSeq, "no_run", "the session was not found, so nothing is pushed")
     case Err(e) -> {
       println("ERROR: could not read the run number for a hand-off push: " + CloudAgents.Db.dbErrorMessage(e))
-      return refuseRecorded(sc, sessionId, -1, "unavailable", "could not determine the run in progress")
+      return refuseRecorded(sc, sessionId, runSeq, "unavailable", "could not determine the session's latest run")
     }
+  }
+  if latest != runSeq {
+    return refuseRecorded(
+      sc, sessionId, runSeq, CloudAgents.HandoffPushQueue.supersededCode,
+      "a newer run of this session has started, so this run's branch is not pushed: that run's own push covers the branch"
+    )
+  }
+  // A push that already ended for this run (the branch is on GitHub, or there was nothing to push) is never repeated.
+  val ended = match CloudAgents.PgStore.HandoffPushOutcomes.pushEndedForRun(sessionId, runSeq, sc) {
+    case Ok(b) -> b
+    case Err(e) -> {
+      println("ERROR: could not read the push outcomes for a hand-off push: " + CloudAgents.Db.dbErrorMessage(e))
+      return refuseRecorded(sc, sessionId, runSeq, "unavailable", "the run's earlier push outcome could not be read")
+    }
+  }
+  if ended {
+    return refuseRecorded(sc, sessionId, runSeq, "already_pushed", "this run's branch was already pushed once; a new message starts a new run")
   }
   val rows = match CloudAgents.PgStore.CredentialGrants.listForSession(sessionId, sc.tenantId) {
     case Ok(r) -> r
@@ -249,18 +276,21 @@ func pushStep(
     }
   }
   var baseRow: Option[CloudAgents.PgStore.CredentialGrants.StoredGrant] = None
-  var alreadyPushed = false
+  var pushTokens = 0
   for r in rows {
     if r.runSeq == runSeq {
       if r.repoSource == CloudAgents.RunnerCredentials.pushGrantSource {
-        alreadyPushed = true
+        pushTokens = pushTokens + 1
       } else if CloudAgents.RunnerCredentials.isBaseGrantSource(r.repoSource) {
         baseRow = Some(value = r)
       }
     }
   }
-  if alreadyPushed {
-    return refuseRecorded(sc, sessionId, runSeq, "already_pushed", "this run's branch was already pushed once; a new message starts a new run")
+  // One push token per attempt, each with its own grant row: a run's push has a fixed number of attempts, then no more.
+  if pushTokens >= CloudAgents.HandoffPushQueue.maxAttempts {
+    return refuseRecorded(
+      sc, sessionId, runSeq, "attempts_exhausted", "this run's push has used all of its attempts; a new message starts a new run"
+    )
   }
   val base = match baseRow {
     case Some(b) -> b
@@ -303,7 +333,9 @@ func pushStep(
       }
       return result
     }
-    case RepoRefused(message) -> return refuseRecorded(sc, sessionId, runSeq, "no_app_token", message)
+    case RepoRefused(message) -> return refuseRecorded(
+      sc, sessionId, runSeq, CloudAgents.HandoffPushQueue.appTokenRefusalCode(message), message
+    )
     case VaultFallback(_, reason) -> return refuseRecorded(
       sc, sessionId, runSeq, "no_app_token", "no GitHub App token could be minted for the push (" + reason + "); the user's own token is never used to push"
     )
@@ -311,44 +343,12 @@ func pushStep(
   }
 }
 
-/// The run number a push outcome is kept against: the run in progress (a hand-off push runs while the
-/// run is still in progress, so normally this), else the session's latest run (a push refused because no
-/// run is in progress belongs to the run that just ended), else -1 when neither can be read, which matches
-/// no run in the summary (#1443: the summary shows only the current run's outcome).
-func runSeqOf(sc: in CloudAgents.Pg.TenantScope, sessionId: in String): Int {
-  return match CloudAgents.PgStore.Sessions.currentRunSeq(sessionId, sc) {
-    case Ok(Some(n)) -> n
-    case _ -> match CloudAgents.PgStore.Sessions.latestRunSeq(sessionId, sc) {
-      case Ok(Some(n)) -> n
-      case _ -> -1
-    }
-  }
-}
-
-/// Keep the outcome of a push step in `handoff_push_outcomes`, for `GET /api/sessions/{id}/handoff-summary`.
-/// Best-effort like the rest of the step: a failure to record is logged, never changes the outcome and
-/// never fails the run. A `skipped` outcome and the refusal of a second push in one run are not recorded
-/// (`CloudAgents.HandoffSummary.shouldRecordOutcome`), so they never replace what the first push did.
-func keepOutcome(sc: in CloudAgents.Pg.TenantScope, sessionId: in String, branch: in String, result: in PushOutcome): Unit {
-  if not CloudAgents.HandoffSummary.shouldRecordOutcome(result.status, result.code) {
-    return ()
-  }
-  match CloudAgents.PgStore.HandoffPushOutcomes.recordOutcome(
-    sc, sessionId, runSeqOf(sc, sessionId), branch, result.status, result.code, result.message, result.prNumber, result.prUrl, result.sha,
-    result.commits
-  ) {
-    case Ok(_) -> ()
-    case Err(e) -> println("WARNING: could not record the hand-off push outcome of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
-  }
-  return ()
-}
-
-/// Push the session's hand-off branch and open its draft pull request, at the end of a
-/// SUCCESSFUL run (the caller guarantees that; a failed run is never pushed). Never throws; the
-/// outcome says what happened, the security trail records it and `handoff_push_outcomes` keeps it
-/// for the hand-off summary. See the package comment for the order of the steps. `tenantApp` and
-/// `app` are the organisation's own App and the platform App, as
-/// `RunnerBroker.resolveRepoCredentialWith` takes them; the deployment's
+/// Push the session's hand-off branch for run `runSeq` and open its draft pull request, ONE attempt,
+/// after a SUCCESSFUL run (the caller guarantees that; a failed run is never queued). Never throws; the
+/// outcome says what happened and the security trail records it. It keeps nothing: the queue's drain
+/// (`CloudAgents.HandoffPushDrain`) decides from the outcome whether to retry, and records the final one.
+/// See the package comment for the order of the steps. `tenantApp` and `app` are the organisation's own
+/// App and the platform App, as `RunnerBroker.resolveRepoCredentialWith` takes them; the deployment's
 /// `CLOUD_AGENTS_REQUIRE_APP_TOKENS` is not consulted because the push always requires an App token.
 pub func pushAndOpenDraftPr(
   port: in CloudAgents.GitHubApp.GitHubPort,
@@ -357,11 +357,10 @@ pub func pushAndOpenDraftPr(
   app: in Option[CloudAgents.GitHubApp.AppConfig],
   sc: in CloudAgents.Pg.TenantScope,
   sessionId: in String,
+  runSeq: in Int,
   repoUrl: in String,
   branch: in String,
   nowSeconds: in Long
 ): PushOutcome {
-  val result = pushStep(port, runner, tenantApp, app, sc, sessionId, repoUrl, branch, nowSeconds)
-  keepOutcome(sc, sessionId, branch, result)
-  return result
+  return pushStep(port, runner, tenantApp, app, sc, sessionId, runSeq, repoUrl, branch, nowSeconds)
 }
