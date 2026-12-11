@@ -348,6 +348,13 @@ simultaneous requests are serialised:
    died with the old process), so it too expires on its own. The exposure is bounded by one live token
    per such session (at most one extra, each at most 1 hour) and by the 24-renewal cap. Only a full
    table (2000 stashed tokens) with no run key drops a renewed token entirely, logged as above.
+   **Eviction (#1430):** an entry nothing takes out (a straggler renewal after its run ended, an
+   untracked slot of a session that never renews again) is dropped by the next insert once it is older
+   than 2 hours, twice a token's lifetime, so its token is already refused by GitHub and revoking it
+   would do nothing. The table is kept in insertion order (in memory only, tokens never logged), each
+   insert first evicts the expired entries oldest first, and a swap refreshes the entry's age. A run
+   token still inside the retention is never evicted, whatever else is inserted; the 2000 cap and its
+   `untracked_dropped` / not-kept behaviour apply only to entries still inside it.
 
 **Concurrency (migration `0019`, `run_renewal_leases`).** Reading the run's grant rows, deciding, minting
 and recording used to be unsynchronised, so two simultaneous callbacks (a duplicated or leaked callback
