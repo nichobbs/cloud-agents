@@ -58,6 +58,7 @@ lint-sh:
 	    docker/entrypoint-opencode.sh \
 	    docker/entrypoint-gemini.sh \
 	    docker/entrypoint-antigravity.sh \
+	    docker/repo-agy-trust.sh \
 	    docker/cloud-agents-shim \
 	    deploy/install-docker.sh \
 	    deploy/backup.sh \

@@ -480,7 +480,7 @@ prepare_harness() {
       elif [ -n "${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}" ]; then
         env_for+=("GEMINI_API_KEY=${GEMINI_API_KEY:-$GOOGLE_API_KEY}"); auth_mode="api_key"
       fi
-      pass_env GOOGLE_CLOUD_PROJECT
+      pass_env GOOGLE_CLOUD_PROJECT GOOGLE_GEMINI_BASE_URL
       ;;
     opencode)
       # shellcheck disable=SC2086

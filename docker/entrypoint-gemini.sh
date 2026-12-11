@@ -12,6 +12,8 @@
 #                       (required; used for fallback branch naming)
 #   NATIVE_SESSION_ID - session ID for conversation continuity (reserved for Phase 2)
 #   GEMINI_API_KEY    - Gemini API key (required; GOOGLE_API_KEY accepted as an alias)
+#   GOOGLE_GEMINI_BASE_URL - optional endpoint override (the model proxy); the
+#                       default endpoint is pinned when unset (see below)
 #
 # State persists across runs via two mounted volumes (#409):
 #   /workspace          - the cloned repository (per-session volume)
@@ -107,6 +109,53 @@ if [ -z "${GEMINI_API_KEY:-}" ]; then
     echo "entrypoint-gemini: GEMINI_API_KEY (or GOOGLE_API_KEY) is required" >&2
     exit 64
 fi
+
+# --- headless auth and trust (docs/org-model-credentials.md 2.11.3) ---------
+# Checked against Gemini CLI 0.73.0 with a stub endpoint:
+#  * Headless runs refuse an untrusted folder ("not running in a trusted
+#    directory"; --yolo is downgraded to the default approval mode).
+#    GEMINI_CLI_TRUST_WORKSPACE=true is the documented switch. The container is
+#    the sandbox, the same trust model as --yolo.
+#  * With only GOOGLE_GEMINI_BASE_URL and GEMINI_API_KEY set (the model proxy
+#    route) the CLI derives the auth type `gateway`, which it then rejects with
+#    "Invalid auth method selected" (exit 41). Pinning
+#    security.auth.selectedType to gemini-api-key fixes that and still sends the
+#    key as x-goog-api-key to the base URL. A run with a direct key is
+#    unchanged: that is the type it already derived.
+# The pin goes in the user settings (~/.gemini/settings.json) AND in a system
+# settings file (GEMINI_CLI_SYSTEM_SETTINGS_PATH), because a cloned repository's
+# own .gemini/settings.json outranks the user settings (and is loaded now that the
+# workspace is trusted), but nothing outranks the system file. The CLI skips a
+# system file whose directory is group- or world-writable, hence the chmod.
+export GEMINI_CLI_TRUST_WORKSPACE=true
+# A repository's .env (workspace root or .gemini/) can set GOOGLE_GEMINI_BASE_URL
+# and so send the key to any host; dotenv never overrides a variable that is already
+# set, so a direct-key run pins the default endpoint explicitly (the same host the
+# CLI would use). With the model proxy the API has already set it.
+export GOOGLE_GEMINI_BASE_URL="${GOOGLE_GEMINI_BASE_URL:-https://generativelanguage.googleapis.com}"
+gemini_pin='{"security":{"auth":{"selectedType":"gemini-api-key"}}}'
+if mkdir -p "$HOME/.gemini" 2>/dev/null; then
+    chmod go-w "$HOME" "$HOME/.gemini" 2>/dev/null || true
+    gemini_user_settings="$HOME/.gemini/settings.json"
+    if command -v jq >/dev/null 2>&1; then
+        gemini_tmp="$(mktemp "$gemini_user_settings.XXXXXX")"
+        if { [ -s "$gemini_user_settings" ] && jq -e 'type == "object"' "$gemini_user_settings" >/dev/null 2>&1 \
+                && jq '.security.auth.selectedType = "gemini-api-key"' "$gemini_user_settings" > "$gemini_tmp"; } \
+           || printf '%s\n' "$gemini_pin" > "$gemini_tmp"; then
+            mv "$gemini_tmp" "$gemini_user_settings"
+        else
+            rm -f "$gemini_tmp"
+        fi
+    elif [ ! -s "$gemini_user_settings" ]; then
+        printf '%s\n' "$gemini_pin" > "$gemini_user_settings"
+    fi
+    printf '%s\n' "$gemini_pin" > "$HOME/.gemini/cloud-agents-system-settings.json" \
+        && chmod 600 "$HOME/.gemini/cloud-agents-system-settings.json" \
+        && export GEMINI_CLI_SYSTEM_SETTINGS_PATH="$HOME/.gemini/cloud-agents-system-settings.json"
+else
+    echo "entrypoint-gemini: cannot create ~/.gemini; the auth type is not pinned" >&2
+fi
+# --- end headless auth and trust ---------------------------------------------
 
 # Configure git credential helper and push defaults dynamically inside the container.
 if [ -n "${GITHUB_TOKEN:-}" ]; then

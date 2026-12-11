@@ -1,8 +1,14 @@
 # antigravity:base — Antigravity CLI runner image.
 #
-# Provides Google's Antigravity CLI (agy) inside an ephemeral container.
+# Provides Google's genuine Antigravity CLI (`agy`, a closed binary; NOT the
+# Gemini CLI, which is the separate gemini:base image) inside an ephemeral
+# container. It is downloaded at build time from Google's own release storage
+# through the vendor manifest, at the version pinned in docker/antigravity-cli.pin,
+# with its SHA-512 verified (docker/install-harness-cli.sh antigravity); the
+# vendor's install.sh is not run and the npm package named antigravity-cli is
+# never used.
 # The API server sets HARNESS=antigravity, MODEL, NATIVE_SESSION_ID, PROMPT,
-# REPO_URL, BRANCH, and GEMINI_API_KEY (or GOOGLE_API_KEY / ANTIGRAVITY_API_KEY) at runtime.
+# REPO_URL, BRANCH, and GEMINI_API_KEY (the only key agy reads) at runtime.
 #
 # Build:  docker build -t antigravity:base -f docker/Dockerfile.antigravity .   (repo-root context — needs docker/ AND shim/, #601)
 # Arch:   multi-arch / portable
@@ -88,8 +94,10 @@ ENV NODE_EXTRA_CA_CERTS=/usr/local/share/ca-certificates/extra-combined.pem
 # (docker/install-harness-cli.sh). Each ADD fetches the registry's or
 # installer's current `latest` on every build; Docker reruns the install step
 # only when that content changes, i.e. on a new release.
+# Applies to uv below; agy is pinned instead (the vendor manifest has no publish date).
 ARG HARNESS_CLI_MIN_AGE_DAYS=7
 COPY docker/check-harness-cli.sh docker/install-harness-cli.sh /usr/local/bin/
+COPY docker/antigravity-cli.pin /usr/local/bin/antigravity-cli.pin
 RUN chmod +x /usr/local/bin/check-harness-cli.sh /usr/local/bin/install-harness-cli.sh
 
 ADD https://astral.sh/uv/install.sh /tmp/cli-latest/uv-install.sh
@@ -112,9 +120,12 @@ RUN mkdir -p -m 755 /etc/apt/keyrings \
 # Install Antigravity CLI binary (agy).
 # Built on Google's agent CLI runtime and exposed as `agy` with Antigravity
 # settings, skill, and directory conventions.
-ADD https://registry.npmjs.org/@google/gemini-cli/latest /tmp/cli-latest/gemini.json
-RUN install-harness-cli.sh --latest-json /tmp/cli-latest/gemini.json gemini \
-    && ln -sf "$(command -v gemini)" /usr/local/bin/agy
+# The genuine Antigravity CLI at the pinned version (see the header). Fails the
+# build when the download does not match the pinned SHA-512 or the binary no
+# longer accepts the flags the entrypoint passes (check-harness-cli.sh).
+RUN install-harness-cli.sh antigravity
+# Its self-updater would replace the pinned binary at run time.
+ENV AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 RUN useradd --create-home --home-dir /home/antigravity-user --shell /bin/bash antigravity-user
 WORKDIR /workspace
@@ -127,6 +138,7 @@ COPY docker/reconcile-repos.sh /usr/local/bin/reconcile-repos.sh
 COPY docker/create-fallback-branch.sh /usr/local/bin/create-fallback-branch.sh
 COPY docker/inject-library.sh /usr/local/bin/inject-library.sh
 COPY docker/user-tools.sh /usr/local/bin/user-tools.sh
+COPY docker/repo-agy-trust.sh /usr/local/bin/repo-agy-trust.sh
 # Any harness can orchestrate workers on other harnesses (docs/delegation.md).
 COPY docker/delegate-task.sh /usr/local/bin/delegate-task
 COPY docker/render-branch-policy.sh /usr/local/bin/render-branch-policy.sh

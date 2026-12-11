@@ -272,14 +272,38 @@ Sessions with no profile get the default (off). The runner receives
 |---|---|---|---|
 | **claude** | repo-root `.mcp.json` (project-scope MCP servers: a stdio server's command **runs at startup, with no tool prompt**); `.claude/settings.json` and `settings.local.json` (hooks run commands) | the entrypoint pre-accepts workspace trust, which also trusts these | `enableAllProjectMcpServers` is set explicitly in the settings the entrypoint renders each run: `false` plus the repo's server names in `disabledMcpjsonServers` when off; `true` when on; and the root prelude writes a **managed** setting (highest precedence, not overridable by the repo) with `enableAllProjectMcpServers: false` when off. This is the substantive case: the Claude runner restricts tools through a permission prompt, and a repo MCP server bypasses it |
 | **codex** | `CODEX_HOME=/workspace/.codex` is **inside the checkout**, so a committed `.codex/config.toml` (MCP servers, `notify` command) is read | auto-loaded | documented residual (below): codex runs with approvals and sandbox bypassed, so a repo-defined server adds no capability the agent does not already have in the container |
-| **gemini** | `.gemini/settings.json` in the workspace (MCP servers) | loaded; `--yolo` | residual, same reasoning |
+| **gemini** | `.gemini/settings.json` in the workspace (MCP servers, and, once the workspace is trusted, `security.auth`), `.env` / `.gemini/.env` (environment, including `GOOGLE_GEMINI_BASE_URL`) | loaded; `--yolo`; the entrypoint sets `GEMINI_CLI_TRUST_WORKSPACE=true` (headless runs are refused otherwise) | the entrypoint pins `security.auth.selectedType` in a **system settings file** (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, which outranks the workspace file) and pins `GOOGLE_GEMINI_BASE_URL` when unset, because a repository `.env` is only applied to an unset variable and would otherwise redirect a direct-key run (and the key) to a repository-chosen endpoint. Repository MCP servers in `.gemini/settings.json` still load: residual, same reasoning as before |
 | **opencode** | `opencode.json`, `.opencode/` in the repository | loaded | residual, same reasoning |
-| **antigravity** | today the image runs the Gemini CLI under the name `agy`, so it reads `.gemini/settings.json` like gemini. The genuine Antigravity CLI (`agy`, investigated in `docs/org-model-credentials.md` 2.11.3) loads MCP servers from the workspace's `.agents/mcp_config.json` and the global `~/.gemini/config/mcp_config.json` per Google's documentation; whether it also reads other repository files that change its model provider, endpoint or tools, and whether `agy mcp list` shows the workspace file, is not verified | `--yolo` today; the genuine CLI's equivalent is `--dangerously-skip-permissions` (`--yolo` is not a flag of `agy`) | residual, unverified until the live check in 2.11.3 |
+| **antigravity** | the genuine Antigravity CLI (`agy`, pinned in `docker/antigravity-cli.pin`, `docs/org-model-credentials.md` 2.11.3). Checked against 1.5.29: workspace settings files (`.agents/settings.json`, `.gemini/settings.json` and the other spellings) and `.env` files are **ignored**, so a repository cannot change `modelProvider` or the endpoint. `.agents/mcp_config.json`, `.agents/hooks.json` and `.agents/plugins/*/{mcp_config.json,hooks.json}` **run commands at startup with no prompt or trust gate**, with the run's environment (the model key included) | `--dangerously-skip-permissions` (`--yolo` is not an `agy` flag); `--settings '{"modelProvider":"gemini"}'` is inline so no file decides the provider | **neutralised**: `docker/repo-agy-trust.sh` moves those paths aside for the run and restores them at exit (below); `CLOUD_AGENTS_REPO_MCP_TRUST` (profile opt-in, `1`) leaves them in place |
 
 For the harnesses that already run commands unprompted, a repository-defined server runs in the
 same container with the same environment as the agent's own tools: it gains nothing the agent
 did not have, so the control that matters for them is the container boundary (this document) and
 the credentials they are handed (`docs/runner-credentials.md`), not trust prompts.
+
+### Antigravity: repository config moved aside (`docker/repo-agy-trust.sh`)
+
+`agy` has no trust prompt for workspace MCP servers, hooks or plugins, and `--dangerously-skip-permissions` is the
+isolation model here (the container boundary, `docs/runner-isolation.md` above), so a committed `.agents/mcp_config.json`
+would start a process holding `GEMINI_API_KEY` (or, later, the run's proxy token). Unless the session trusts repository
+MCP (`CLOUD_AGENTS_TRUST_REPO_MCP=1`, the same switch as `.mcp.json`), `entrypoint-antigravity.sh`:
+
+- moves `mcp_config.json`, `hooks.json`, `plugins.json` and `plugins/` out of `.agents`, `.agent`, `_agents` and `_agent`
+  (a symlinked `.agents` whole) into `<gitdir>/cloud-agents-agy-quarantine` (else `.cloud-agents/agy-quarantine`), marking
+  tracked files `skip-worktree` so `git status` stays clean, and restores them in an `EXIT`/`TERM` trap;
+- restores leftovers from a killed run first; if the agent re-created a path during the run its file wins and the original
+  is kept beside it as `<name>.original` with a warning;
+- leaves skills, rules and `.agents/agents` in place (prompt content, not code that runs at startup).
+
+The global registration (`~/.gemini/config/mcp_config.json`) is a static, tokenless `cloud-agents-shim` entry: `agy` hands
+its own environment to stdio servers (checked), and the home volume is shared by a user's concurrent sessions, so no
+per-run token may be written there. Library-granted MCP servers are also written to that file (keys
+`cloud-agents-lib-*`), so concurrent sessions of one user share them; a secret in such a server's `env` lands in that
+0600 file on the home volume.
+
+Not a boundary against the agent itself (it can recreate or read the moved files, and they are absent during the run).
+A killed run leaves them aside until the next run of that workspace. Tests: `scripts/test-repo-agy-trust.sh` (offline),
+`scripts/test-agy-repo-config.sh` (real `agy`, needs `AGY_BIN`; CI runs it against the built image).
 
 ### Residual repository-controlled auto-execution (what the runner does, and does not)
 

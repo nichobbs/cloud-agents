@@ -63,16 +63,23 @@ register_callbacks_mcp "gemini" "$WS"
 check "gemini: entry stripped when inactive"  bash -c "! jq -e '.mcpServers[\"cloud-agents\"]' '$WS/.gemini/settings.json' >/dev/null"
 rm -rf "$WS"
 
-# ── Antigravity: adds .mcpServers["cloud-agents"] in .gemini/settings.json ────
+# ── Antigravity: a static, tokenless entry in the home's global MCP file ─────
+# agy reads ~/.gemini/config/mcp_config.json and passes its own environment to
+# the server, so the token never lands in a file (the home volume is shared by
+# a user's concurrent sessions). Nothing is written to the workspace.
 WS="$(mktemp -d)"
+AGYHOME="$(mktemp -d)"
+AGYCFG="$AGYHOME/.gemini/config/mcp_config.json"
 live_env
-register_callbacks_mcp "antigravity" "$WS"
-check "antigravity: settings.json created"         test -f "$WS/.gemini/settings.json"
-check "antigravity: entry added"                   bash -c "jq -e '.mcpServers[\"cloud-agents\"].command == \"cloud-agents-shim\"' '$WS/.gemini/settings.json' >/dev/null"
+HOME="$AGYHOME" register_callbacks_mcp "antigravity" "$WS"
+check "antigravity: global mcp_config.json created"  test -f "$AGYCFG"
+check "antigravity: entry added"                   bash -c "jq -e '.mcpServers[\"cloud-agents\"].command == \"cloud-agents-shim\"' '$AGYCFG' >/dev/null"
+check "antigravity: the entry holds no token"      bash -c "! grep -q 'tok-with' '$AGYCFG'"
+check "antigravity: nothing written to the workspace" bash -c "[ -z \"\$(ls -A '$WS')\" ]"
 dead_env
-register_callbacks_mcp "antigravity" "$WS"
-check "antigravity: entry stripped when inactive"  bash -c "! jq -e '.mcpServers[\"cloud-agents\"]' '$WS/.gemini/settings.json' >/dev/null"
-rm -rf "$WS"
+HOME="$AGYHOME" register_callbacks_mcp "antigravity" "$WS"
+check "antigravity: entry stripped when inactive"  bash -c "! jq -e '.mcpServers[\"cloud-agents\"]' '$AGYCFG' >/dev/null"
+rm -rf "$WS" "$AGYHOME"
 
 # ── Codex: marker-delimited TOML block, idempotent, strip on inactive ────────
 WS="$(mktemp -d)"

@@ -11,7 +11,7 @@
 #     lacks any, and the installer falls back to the known-good release when
 #     the newest one fails the check.
 # Stubs only; no network. Set REAL_CLI_DIR to a directory holding real claude,
-# codex, gemini and opencode binaries (and uv/uvx) to also check those.
+# codex, gemini, opencode and agy binaries (and uv/uvx) to also check those.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,9 +38,11 @@ launch_text() {
       grep -hE '^\s*exec claude ' "$D/entrypoint.sh"
       grep -hE '^(STREAM_JSON_ARGS|\s*PERMISSION_PROMPT_ARGS)=\(' "$D/entrypoint.sh" ;;
     codex)    grep -hE '^\s*exec codex ' "$D/entrypoint-codex.sh" ;;
-    gemini)
-      grep -hE '^\s*exec gemini ' "$D/entrypoint-gemini.sh"
-      grep -hE '^\s*exec (agy|gemini) ' "$D/entrypoint-antigravity.sh" ;;
+    gemini)   grep -hE '^\s*exec gemini ' "$D/entrypoint-gemini.sh" ;;
+    antigravity)
+      # agy is run as a child (so its conversation id can be captured), not exec'd.
+      grep -hE '^\s*agy_args(\+)?=\(' "$D/entrypoint-antigravity.sh"
+      grep -hE '^\s*agy "\$\{agy_args\[@\]\}"' "$D/entrypoint-antigravity.sh" ;;
     opencode) grep -hE '^\s*exec opencode ' "$D/entrypoint-opencode.sh" ;;
   esac
   grep -hE "^\s*$1\)\s+cmd=\(" "$D/delegate-task.sh"
@@ -48,7 +50,7 @@ launch_text() {
 }
 
 # 1. Every flag passed is checked at build time.
-for tool in claude codex gemini opencode; do
+for tool in claude codex gemini opencode antigravity; do
   text="$(launch_text "$tool")"
   check "$tool: launch lines found" [ "$(grep -c . <<< "$text")" -ge 2 ]
   listed="$("$CHECK" --list "$tool")"
@@ -73,10 +75,20 @@ for img in $images; do
   done < <(grep -oE 'install-harness-cli\.sh --latest-json /tmp/cli-latest/[a-z]+\.json [a-z]+' "$f" | awk '{print $NF}' | grep -vx uv)
 done
 for pair in "Dockerfile claude" "Dockerfile opencode" "Dockerfile.codex codex" "Dockerfile.gemini gemini" \
-            "Dockerfile.opencode opencode" "Dockerfile.antigravity gemini"; do
+            "Dockerfile.opencode opencode"; do
   set -- $pair
   check "$1 installs $2" grep -qE "install-harness-cli\.sh --latest-json /tmp/cli-latest/$2\.json $2( |$)" "$D/$1"
 done
+# The genuine Antigravity CLI: pinned, from the vendor manifest, never npm, never the gemini binary.
+AG="$D/Dockerfile.antigravity"
+check "antigravity image: installs the genuine CLI through the installer" grep -qxF 'RUN install-harness-cli.sh antigravity' "$AG"
+check "antigravity image: ships the pin file next to the installer" grep -qxF 'COPY docker/antigravity-cli.pin /usr/local/bin/antigravity-cli.pin' "$AG"
+check "antigravity image: no gemini-cli install"      bash -c '! grep -vE "^\s*#" "$0" | grep -q "gemini-cli\|install-harness-cli.sh.* gemini"' "$AG"
+check "antigravity image: agy is not a link to gemini" bash -c '! grep -vE "^\s*#" "$0" | grep -qE "ln -sf.*agy|command -v gemini"' "$AG"
+check "antigravity image: the self-updater is off"    grep -qxF 'ENV AGY_CLI_DISABLE_AUTO_UPDATE=true' "$AG"
+check "antigravity image: ships the repo config guard" grep -qxF 'COPY docker/repo-agy-trust.sh /usr/local/bin/repo-agy-trust.sh' "$AG"
+check "the gemini image does not install agy"         bash -c '! grep -q "antigravity" "$0"' "$D/Dockerfile.gemini"
+check "nothing installs the npm package antigravity-cli" bash -c '! grep -rnE "(npm|npx|pnpm|yarn)[^#]*antigravity-cli|\"antigravity-cli\"" "$0/docker" "$0/scripts" --include=*.sh --include=Dockerfile* --include=*.json --include=*.yml | grep -v "^[^:]*:[0-9]*:\s*#" | grep -v "test-check-harness-cli.sh"' "$REPO_ROOT"
 check "delegate-task installs through the installer" grep -q 'install-harness-cli.sh" --prefix' "$D/delegate-task.sh"
 check "delegate-task keeps no version pins" bash -c '! grep -qE "@(anthropic-ai/claude-code|openai/codex|google/gemini-cli)@[0-9]|opencode-ai@[0-9]" "$0"' "$D/delegate-task.sh"
 
@@ -100,9 +112,11 @@ stub() {
   chmod +x "$dir/$tool"
   echo "$dir/$tool"
 }
-for tool in claude codex gemini opencode; do
+for tool in claude codex gemini opencode antigravity; do
   check "checker: complete $tool passes" "$CHECK" --bin "$(stub "$tool")" "$tool"
 done
+check "checker: antigravity missing --conversation fails" bash -c '! "$0" --bin "$1" antigravity 2>/dev/null' "$CHECK" "$(stub antigravity --conversation)"
+check "checker: antigravity is found as agy on PATH" bash -c 'mkdir -p "$1/agybin"; cp "$2" "$1/agybin/agy"; PATH="$1/agybin:$PATH" "$0" antigravity > /dev/null' "$CHECK" "$WORK" "$(stub antigravity)"
 out="$("$CHECK" --bin "$(stub codex --ephemeral)" codex 2>&1)" && rc=0 || rc=$?
 check "checker: missing flag fails"             [ "$rc" -ne 0 ]
 check "checker: ...and names the flag"          grep -q -- '--ephemeral' <<< "$out"
@@ -237,11 +251,99 @@ for img in $images; do
 done
 check "delegate-task passes the cool-down on"   grep -q '"HARNESS_CLI_MIN_AGE_DAYS=${HARNESS_CLI_MIN_AGE_DAYS:-7}"' "$D/delegate-task.sh"
 
+# 4b. The genuine Antigravity CLI: manifest-based, pinned, SHA-512 verified. Local file:// "vendor" only.
+export AGY_ALLOW_FILE_URLS=1
+AGYW="$WORK/agy"; mkdir -p "$AGYW/mf/manifests" "$AGYW/dl"
+agy_tarball() {  # agy_tarball NAME [extra member]: a tarball whose one member is a stub antigravity binary
+  local name="$1" extra="${2:-}" t="$AGYW/build-$1"
+  rm -rf "$t"; mkdir -p "$t"; cp "$(stub antigravity)" "$t/antigravity"
+  [ -z "$extra" ] || echo x > "$t/$extra"
+  tar -czf "$AGYW/dl/$name.tgz" -C "$t" antigravity ${extra:+"$extra"}
+}
+agy_pin() {  # agy_pin FILE VERSION TARBALL-NAME [SHA-OVERRIDE]
+  local sha; sha="${4:-$(sha512sum "$AGYW/dl/$3.tgz" | cut -d' ' -f1)}"
+  { echo "version $2"; for p in linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl; do echo "$p $sha file://$AGYW/dl/$3.tgz"; done; } > "$1"
+}
+agy_manifest() {  # agy_manifest VERSION TARBALL-NAME [SHA-OVERRIDE]: the vendor manifests for every platform
+  local sha; sha="${3:-$(sha512sum "$AGYW/dl/$2.tgz" | cut -d' ' -f1)}"
+  for p in linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl; do
+    jq -n --arg v "$1" --arg u "file://$AGYW/dl/$2.tgz" --arg s "$sha" '{version: $v, url: $u, sha512: $s}' > "$AGYW/mf/manifests/$p.json"
+  done
+}
+agy_install() {  # agy_install PINFILE PREFIX: PATH has no npm, and the cool-down setting must not matter
+  AGY_PIN_FILE="$1" AGY_PLATFORM=linux_amd64 AGY_MANIFEST_BASE_URL="file://$AGYW/mf" HARNESS_CLI_MIN_AGE_DAYS=1000 \
+    PATH="/usr/bin:/bin" "$INSTALL" --prefix "$2" antigravity > "$AGYW/out" 2>&1
+}
+# reject PIN PREFIX: the install fails and leaves no agy behind.
+reject() { ! agy_install "$1" "$2" && [ ! -e "$2/bin/agy" ]; }
+agy_tarball good
+agy_pin "$AGYW/good.pin" 1.5.29 good
+agy_manifest 1.5.29 good
+check "agy: pinned install from the manifest"         agy_install "$AGYW/good.pin" "$AGYW/p1"
+check "agy: ...puts an executable agy in PREFIX/bin"  test -x "$AGYW/p1/bin/agy"
+check "agy: ...and it passes the flag check"          grep -q 'check-harness-cli: antigravity 9.9.9 ok' "$AGYW/out"
+check "agy: ...with no warning when the manifest agrees" bash -c '! grep -q WARNING "$0"' "$AGYW/out"
+check "agy: --fallback is the pinned version"         bash -c '[ "$(AGY_PIN_FILE="$1" "$0" --fallback antigravity)" = 1.5.29 ]' "$INSTALL" "$AGYW/good.pin"
+check "agy: the committed pin file names its version" bash -c '[ "$("$0" --fallback antigravity)" = "$(awk "\$1 == \"version\" {print \$2}" "$1")" ]' "$INSTALL" "$D/antigravity-cli.pin"
+# the manifest moved on: the pin still installs, with a note to bump deliberately
+agy_manifest 1.6.0 good
+check "agy: a newer manifest still installs the pin"  agy_install "$AGYW/good.pin" "$AGYW/p2"
+check "agy: ...and says to bump deliberately"         grep -q 'installing the pinned 1.5.29' "$AGYW/out"
+# the manifest names our version with different bytes: refuse
+agy_manifest 1.5.29 good "$(printf 'c%.0s' $(seq 128))"
+check "agy: same version, different SHA-512 in the manifest is refused" reject "$AGYW/good.pin" "$AGYW/p3"
+rm -rf "$AGYW/p3"
+agy_manifest 1.5.29 good "$(printf 'a%.0s' $(seq 128))"
+check "agy: ...nothing is installed"                  reject "$AGYW/good.pin" "$AGYW/p3"
+# no manifest at all: a warning, the pin installs
+rm -rf "$AGYW/mf/manifests"
+check "agy: an unreachable manifest falls back to the pin" agy_install "$AGYW/good.pin" "$AGYW/p4"
+check "agy: ...with a warning"                        grep -q 'WARNING: could not read the vendor manifest' "$AGYW/out"
+mkdir -p "$AGYW/mf/manifests"; agy_manifest 1.5.29 good
+# the download does not match the pin
+agy_pin "$AGYW/badsha.pin" 1.5.29 good "$(printf 'b%.0s' $(seq 128))"
+agy_manifest 1.5.29 good "$(printf 'b%.0s' $(seq 128))"
+check "agy: a download that fails its SHA-512 is refused" reject "$AGYW/badsha.pin" "$AGYW/p5"
+check "agy: ...and says so"                           grep -q 'SHA-512 of the download does not match' "$AGYW/out"
+# an archive with anything besides the one binary
+agy_tarball extra extra-file
+agy_pin "$AGYW/extra.pin" 1.5.29 extra
+agy_manifest 1.5.29 extra
+check "agy: an archive with extra members is refused" reject "$AGYW/extra.pin" "$AGYW/p6"
+# a binary that no longer accepts the entrypoint's flags fails the build (no silent fallback)
+t="$AGYW/build-noflag"; mkdir -p "$t"; cp "$(stub antigravity --settings)" "$t/antigravity"; tar -czf "$AGYW/dl/noflag.tgz" -C "$t" antigravity
+agy_pin "$AGYW/noflag.pin" 1.5.29 noflag
+agy_manifest 1.5.29 noflag
+noflag_fails() { ! agy_install "$AGYW/noflag.pin" "$AGYW/p7"; }
+check "agy: a binary missing a required flag fails the install" noflag_fails
+check "agy: ...naming the flag"                       grep -q -- '--settings' "$AGYW/out"
+# a platform with no pin
+grep -v '^linux_amd64 ' "$AGYW/good.pin" > "$AGYW/nopin.pin"
+check "agy: a platform without a pin is refused"      reject "$AGYW/nopin.pin" "$AGYW/p8"
+# the bump helper
+agy_manifest 1.5.29 good
+bump="$(AGY_MANIFEST_BASE_URL="file://$AGYW/mf" "$INSTALL" --print-pin antigravity)"
+check "agy: --print-pin prints a version line and four platforms" [ "$(grep -c . <<< "$bump")" -eq 5 ] && head -1 <<< "$bump" | grep -qx 'version 1.5.29'
+printf '%s\n' "$bump" > "$AGYW/bump.pin"
+check "agy: --print-pin output installs"              agy_install "$AGYW/bump.pin" "$AGYW/p9"
+jq '.version = "1.5.30"' "$AGYW/mf/manifests/linux_arm64.json" > "$AGYW/x.json"; mv "$AGYW/x.json" "$AGYW/mf/manifests/linux_arm64.json"
+check "agy: --print-pin refuses platforms that disagree" bash -c '! AGY_MANIFEST_BASE_URL="file://$1/mf" "$0" --print-pin antigravity > /dev/null 2>&1' "$INSTALL" "$AGYW"
+unset AGY_ALLOW_FILE_URLS
+# The committed pin file itself.
+PINF="$D/antigravity-cli.pin"
+check "pin file: has a version"                       grep -qE '^version [0-9]+\.[0-9]+\.[0-9]+$' "$PINF"
+for p in linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl; do
+  check "pin file: $p has a SHA-512 and a vendor URL" grep -qE "^$p [0-9a-f]{128} https://storage\.googleapis\.com/antigravity-public/antigravity-cli/[0-9.]+-[0-9]+/[a-z0-9-]+/[a-z0-9_]+\.tar\.gz$" "$PINF"
+done
+check "pin file: every URL carries the pinned version" bash -c 'v="$(awk "\$1 == \"version\" {print \$2}" "$0")"; [ "$(grep -c "antigravity-cli/$v-" "$0")" -ge 4 ]' "$PINF"
+check "agy: a bad --print-pin target is a usage error" bash -c '"$0" --print-pin gemini 2>/dev/null; [ $? -eq 2 ]' "$INSTALL"
+
 # 5. Real CLIs, when provided.
 if [ -n "${REAL_CLI_DIR:-}" ]; then
   for tool in claude codex gemini opencode uv; do
     [ -x "$REAL_CLI_DIR/$tool" ] && check "real $tool passes the check" "$CHECK" --bin "$REAL_CLI_DIR/$tool" "$tool"
   done
+  [ -x "$REAL_CLI_DIR/agy" ] && check "real agy passes the check" "$CHECK" --bin "$REAL_CLI_DIR/agy" antigravity
 fi
 
 if [ "$fails" -gt 0 ]; then

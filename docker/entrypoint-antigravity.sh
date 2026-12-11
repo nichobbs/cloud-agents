@@ -1,23 +1,45 @@
 #!/bin/bash
-# Runner entrypoint for a single Antigravity CLI (agy) invocation.
+# Runner entrypoint for a single invocation of the genuine Antigravity CLI
+# (`agy`, a closed Google binary installed from the vendor manifest at a pinned
+# version, docker/antigravity-cli.pin; NOT the Gemini CLI, which is the separate
+# `gemini` harness). docs/org-model-credentials.md 2.11.3 has the evidence.
 #
 # Inputs (environment variables set by the API server):
 #   PROMPT              - the user's message text (required)
 #   REPO_URL            - git remote to clone on first run (required)
 #   BRANCH              - branch to check out (default: main)
-#   MODEL               - model identifier (default: gemini-2.5-pro)
-#   HARNESS             - harness identifier, e.g. "antigravity" (required; used by
+#   MODEL               - an `agy --model` slug (see `agy models`; default
+#                         ${CLOUD_AGENTS_AGY_DEFAULT_MODEL:-gemini-3.1-pro}).
+#                         gemini-2.5-pro, the API's default for this harness, is
+#                         not a slug agy knows and is replaced by the default.
+#   HARNESS             - harness identifier, "antigravity" (required; used by
 #                         create-fallback-branch.sh and inject-library.sh)
-#   SESSION_ID          - cloud-agents session ID, distinct from NATIVE_SESSION_ID
-#                         (required; used for fallback branch naming)
-#   NATIVE_SESSION_ID   - session ID for conversation continuity (reserved for Phase 2)
-#   GEMINI_API_KEY      - Gemini API key (GOOGLE_API_KEY or ANTIGRAVITY_API_KEY accepted as aliases)
+#   SESSION_ID          - cloud-agents session ID (required; fallback branch
+#                         naming, the conversation-id state file and the shim)
+#   NATIVE_SESSION_ID   - used only if it already names an agy conversation on
+#                         the home volume. agy generates its own conversation
+#                         ids and refuses others, so the id is captured from
+#                         the first run's JSON output and kept per session.
+#   GEMINI_API_KEY      - Gemini API key (required). The only key agy reads:
+#                         GOOGLE_API_KEY and ANTIGRAVITY_API_KEY are NOT
+#                         accepted (agy exits "GEMINI_API_KEY ... is not set").
+#   GOOGLE_GEMINI_BASE_URL - optional endpoint override (the model proxy);
+#                         taken from the environment only, never from a repo.
+#   CLOUD_AGENTS_TRUST_REPO_MCP - exactly 1: leave the repository's own agy
+#                         MCP/hook/plugin config in place (docker/repo-agy-trust.sh)
 #
 # State persists across runs via two mounted volumes:
 #   /workspace              - the cloned repository (per-session volume)
-#   /home/antigravity-user  - Antigravity CLI config and session history
-#                             (antigravity-home-default, mounted per harness — see
+#   /home/antigravity-user  - agy config and conversation history
+#                             (antigravity-home-default, mounted per harness; see
 #                             CloudAgents.Db.homeVolumeBindForHarness)
+#
+# Output: `--output-format json` (one JSON object when the run ends). Its
+# `response` field is rendered by CloudAgents.Capture.Render as-is, but agy's
+# stream-json is NOT Claude's shape and is not parsed by the capture layer
+# (text_delta lives under step_update, the result under result.response), so
+# there is no live streaming and no hash-chained capture for this harness
+# until an adapter exists (docs/org-model-credentials.md 2.11.3, row 9).
 
 set -euo pipefail
 
@@ -91,28 +113,31 @@ if [ -n "${CLOUD_AGENTS_INSPECT_MODE:-}" ]; then
 fi
 
 BRANCH="${BRANCH:-main}"
-MODEL="${MODEL:-gemini-2.5-pro}"
+AGY_DEFAULT_MODEL="${CLOUD_AGENTS_AGY_DEFAULT_MODEL:-gemini-3.1-pro}"
+MODEL="${MODEL:-}"
+# gemini-2.5-pro is what the API passes for any harness that has no model of its
+# own; agy rejects it ("not recognized as a known model"), so it means "default".
+if [ -z "$MODEL" ] || [ "$MODEL" = "gemini-2.5-pro" ]; then
+    [ -z "$MODEL" ] || echo "entrypoint-antigravity: model gemini-2.5-pro is not an agy model; using ${AGY_DEFAULT_MODEL}" >&2
+    MODEL="$AGY_DEFAULT_MODEL"
+fi
 
 if [ -z "${PROMPT:-}" ]; then
     echo "entrypoint-antigravity: PROMPT is required" >&2
     exit 64
 fi
 
-# Antigravity CLI reads GEMINI_API_KEY, GOOGLE_API_KEY, or ANTIGRAVITY_API_KEY.
+# agy reads GEMINI_API_KEY and nothing else (checked against 1.5.29: with only
+# GOOGLE_API_KEY it exits). No alias is accepted and no other binary is tried.
 if [ -z "${GEMINI_API_KEY:-}" ]; then
-    if [ -n "${ANTIGRAVITY_API_KEY:-}" ]; then
-        export GEMINI_API_KEY="${ANTIGRAVITY_API_KEY}"
-    elif [ -n "${GOOGLE_API_KEY:-}" ]; then
-        export GEMINI_API_KEY="${GOOGLE_API_KEY}"
-    fi
-fi
-if [ -z "${GOOGLE_API_KEY:-}" ] && [ -n "${GEMINI_API_KEY:-}" ]; then
-    export GOOGLE_API_KEY="${GEMINI_API_KEY}"
-fi
-if [ -z "${GEMINI_API_KEY:-}" ] && [ -z "${GOOGLE_API_KEY:-}" ]; then
-    echo "entrypoint-antigravity: GEMINI_API_KEY, GOOGLE_API_KEY, or ANTIGRAVITY_API_KEY is required" >&2
+    echo "entrypoint-antigravity: GEMINI_API_KEY is required (GOOGLE_API_KEY and ANTIGRAVITY_API_KEY are not accepted by agy)" >&2
     exit 64
 fi
+# The vendor's self-updater would replace the pinned binary and phone home.
+export AGY_CLI_DISABLE_AUTO_UPDATE=true
+# The callbacks shim is registered once, without secrets, in ~/.gemini/config
+# (register-callbacks-mcp.sh); agy hands it this environment.
+export CLOUD_AGENTS_SESSION_ID="${SESSION_ID:-}"
 
 # Configure git credential helper and push defaults dynamically inside the container.
 if [ -n "${GITHUB_TOKEN:-}" ]; then
@@ -159,8 +184,22 @@ cd /workspace
 # Safety net: ensure we're not on the starting branch. Shared across harness entrypoints.
 create-fallback-branch.sh "entrypoint-antigravity" "${HARNESS}" "${BRANCH}" "${SESSION_ID:-}"
 
-# Render the session's profile-granted skills/subagents/MCP servers into
-# Antigravity's native config (.agents/skills, .gemini/antigravity-cli/settings.json).
+# The repository's own agy config can start MCP servers and run hooks with this
+# run's environment (checked against 1.5.29: .agents/mcp_config.json,
+# .agents/hooks.json, .agents/plugins/*). Set it aside for this run unless the
+# session trusts it (docker/repo-agy-trust.sh), and put it back when we exit. It
+# must come before the library injection, which writes its own files.
+# shellcheck source=repo-agy-trust.sh
+source /usr/local/bin/repo-agy-trust.sh
+cloud_agents_agy_restore /workspace
+cloud_agents_agy_quarantine /workspace || echo "entrypoint-antigravity: could not set the repository's agy config aside" >&2
+agy_pid=""
+agy_cleanup() { cloud_agents_agy_restore /workspace || true; }
+trap agy_cleanup EXIT
+trap '[ -z "$agy_pid" ] || kill -TERM "$agy_pid" 2>/dev/null; exit 143' TERM INT
+
+# Render the session's profile-granted skills/subagents/MCP servers into agy's
+# own config (.agents/skills, .agents/agents, ~/.gemini/config/mcp_config.json).
 /usr/local/bin/inject-library.sh "antigravity" || echo "entrypoint-antigravity: library injection failed, continuing without it" >&2
 
 # User-space tool installs (~/.local, on the shared home volume) and the
@@ -171,16 +210,70 @@ source /usr/local/bin/user-tools.sh
 cloud_agents_user_tools_env
 cloud_agents_run_setup_script "entrypoint-antigravity"
 
-# Register (or strip) the cloud-agents MCP callback shim in .gemini/antigravity-cli/settings.json.
+# Register (or strip) the cloud-agents MCP callback shim in
+# ~/.gemini/config/mcp_config.json, the file agy reads MCP servers from.
 if [ -f /usr/local/bin/register-callbacks-mcp.sh ]; then
     # shellcheck source=register-callbacks-mcp.sh
     source /usr/local/bin/register-callbacks-mcp.sh
     register_callbacks_mcp "antigravity" /workspace || echo "entrypoint-antigravity: callback MCP registration failed, continuing without it" >&2
 fi
 
-# Antigravity CLI invocation: prefer agy with auto-approval in container sandbox
-if command -v agy >/dev/null 2>&1; then
-    exec agy --model "${MODEL}" --yolo --prompt "${PROMPT}"
-else
-    exec gemini --model "${MODEL}" --yolo --prompt "${PROMPT}"
+# --- launch ---------------------------------------------------------------
+# agy runs as a child (not exec'd) so the conversation id can be captured and
+# the repository config put back afterwards. Flags (checked against 1.5.29):
+#   --settings '{"modelProvider":"gemini"}'  API-key mode for this run only. Without
+#                       it agy starts an OAuth login. It is inline, never a file a
+#                       cloned repository could supply (agy reads settings only from
+#                       ~/.gemini/antigravity-cli/settings.json, this flag and the
+#                       environment; scripts/test-agy-repo-config.sh checks the
+#                       repository's copies are ignored).
+#   --dangerously-skip-permissions   agy has no --yolo. Same trust model as the
+#                       other harnesses: the container is the sandbox. Without it a
+#                       tool needing approval is silently soft-denied.
+#   --output-format json             gives conversation_id and the response.
+#   --conversation ID   resume (ids are agy's own, captured below).
+state_dir="${HOME}/.cloud-agents/agy-conversations"
+conv_file="${state_dir}/${SESSION_ID:-none}"
+conv_dir="${HOME}/.gemini/antigravity-cli/conversations"
+uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+conversation_id=""
+case "${SESSION_ID:-}" in
+    ''|*[!A-Za-z0-9._-]*) conv_file="" ;;
+esac
+if [ -n "$conv_file" ] && [ -f "$conv_file" ]; then
+    conversation_id="$(head -c 64 "$conv_file" | tr -d '[:space:]')"
+elif [[ "${NATIVE_SESSION_ID:-}" =~ $uuid_re ]] && [ -f "${conv_dir}/${NATIVE_SESSION_ID}.db" ]; then
+    conversation_id="$NATIVE_SESSION_ID"
 fi
+if [ -n "$conversation_id" ] && { ! [[ "$conversation_id" =~ $uuid_re ]] || [ ! -f "${conv_dir}/${conversation_id}.db" ]; }; then
+    echo "entrypoint-antigravity: conversation ${conversation_id} is not on this home volume; starting a new one" >&2
+    conversation_id=""
+fi
+
+agy_args=(--settings '{"modelProvider":"gemini"}' --model "${MODEL}" --dangerously-skip-permissions --output-format json)
+if [ -n "$conversation_id" ]; then
+    agy_args+=(--conversation "${conversation_id}")
+fi
+
+agy_out="$(mktemp)"
+agy "${agy_args[@]}" --print "${PROMPT}" > "$agy_out" &
+agy_pid=$!
+rc=0
+wait "$agy_pid" || rc=$?
+agy_pid=""
+cat "$agy_out"
+
+# Keep this session's conversation id for the next message.
+new_id="$(jq -rs '[.[] | select(type == "object") | .conversation_id // empty | select(. != "")] | last // empty' "$agy_out" 2>/dev/null || true)"
+if [ -n "$conv_file" ] && [[ "$new_id" =~ $uuid_re ]]; then
+    mkdir -p "$state_dir"
+    printf '%s\n' "$new_id" > "${conv_file}.tmp.$$" && mv "${conv_file}.tmp.$$" "$conv_file"
+fi
+# A failed run can still exit 0: agy reports it as status ERROR in the JSON.
+status="$(jq -rs '[.[] | select(type == "object") | .status // empty] | last // empty' "$agy_out" 2>/dev/null || true)"
+rm -f "$agy_out"
+if [ "$rc" -eq 0 ] && [ -n "$status" ] && [ "$status" != "SUCCESS" ]; then
+    echo "entrypoint-antigravity: agy finished with status ${status}" >&2
+    rc=1
+fi
+exit "$rc"

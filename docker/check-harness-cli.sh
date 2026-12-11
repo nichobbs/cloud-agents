@@ -2,17 +2,18 @@
 # check-harness-cli.sh: verifies that an installed tool still accepts what the
 # entrypoints and delegate-task.sh pass it.
 #
-# The runner images install the newest release of each harness CLI and of uv
-# that is past its cool-down (install-harness-cli.sh) at build time, with no
-# version pins, and delegate-task.sh installs worker CLIs the same way on
-# demand. A release that drops or renames a flag would otherwise
+# The runner images install the newest release of each npm harness CLI and of
+# uv that is past its cool-down (install-harness-cli.sh) at build time, with no
+# version pins (the genuine Antigravity CLI is the one exception: a pinned
+# version, docker/antigravity-cli.pin), and delegate-task.sh installs worker
+# CLIs the same way on demand. A release that drops or renames a flag would otherwise
 # only show up as every session failing at launch, as `codex --full-auto` and
 # `opencode run -q` once did. Each Dockerfile runs this right after the
 # install, so such a release fails the image build instead.
 #
 # Usage: check-harness-cli.sh [--bin PATH] TOOL...
 #        check-harness-cli.sh --list TOOL
-#   TOOL: claude | codex | gemini | opencode | uv
+#   TOOL: claude | codex | gemini | opencode | antigravity | uv
 #   --bin PATH  check this binary instead of the one on PATH (one TOOL only)
 #   --list      print TOOL's required flags, one per line, and exit
 #
@@ -29,6 +30,7 @@ help_cmd() {
     codex)    echo "exec --help" ;;
     gemini)   echo "--help" ;;
     opencode) echo "run --help" ;;
+    antigravity) echo "--help" ;;
     uv)       echo "--help" ;;
   esac
 }
@@ -36,8 +38,9 @@ help_cmd() {
 # required TOOL: one required flag per line.
 #   claude:   docker/entrypoint.sh, delegate-task.sh
 #   codex:    docker/entrypoint-codex.sh, delegate-task.sh
-#   gemini:   docker/entrypoint-gemini.sh, docker/entrypoint-antigravity.sh
-#             (agy is the gemini binary), delegate-task.sh
+#   gemini:   docker/entrypoint-gemini.sh, delegate-task.sh
+#   antigravity: docker/entrypoint-antigravity.sh (the genuine `agy`, a
+#             separate Google product, not the gemini binary)
 #   opencode: docker/entrypoint-opencode.sh, delegate-task.sh
 #   uv:       uvx (seed/mcp-servers/fetch.json), user-tools.sh's UV_TOOL_BIN_DIR
 required() {
@@ -48,6 +51,8 @@ required() {
                 --skip-git-repo-check -o --output-last-message ;;
     gemini)   printf '%s\n' --model --yolo --output-format --prompt ;;
     opencode) printf '%s\n' --model --format --print-logs ;;
+    antigravity) printf '%s\n' --model --dangerously-skip-permissions --print --output-format \
+                --conversation --settings ;;
     uv)       printf '%s\n' tool ;;
     *) return 1 ;;
   esac
@@ -67,6 +72,7 @@ required_values() {
   case "$1" in
     claude|gemini) echo stream-json ;;
     opencode)      echo json ;;
+    antigravity)   echo json ;;
   esac
 }
 
@@ -74,6 +80,14 @@ if [ "${1:-}" = --list ]; then
   required "${2:-}" || { echo "check-harness-cli: unknown tool '${2:-}'" >&2; exit 2; }
   exit 0
 fi
+
+# binary_name TOOL: the command the tool installs (only the genuine Antigravity CLI differs).
+binary_name() {
+  case "$1" in
+    antigravity) echo agy ;;
+    *)           echo "$1" ;;
+  esac
+}
 
 bin_override=""
 if [ "${1:-}" = --bin ]; then
@@ -90,7 +104,7 @@ trap 'rm -rf "$scratch"' EXIT
 failed=0
 for tool in "$@"; do
   required "$tool" > /dev/null || { echo "check-harness-cli: unknown tool '$tool'" >&2; exit 2; }
-  bin="${bin_override:-$(command -v "$tool" || true)}"
+  bin="${bin_override:-$(command -v "$(binary_name "$tool")" || true)}"
   if [ -z "$bin" ] || [ ! -x "$bin" ]; then
     echo "check-harness-cli: $tool: not installed" >&2
     failed=1; continue
