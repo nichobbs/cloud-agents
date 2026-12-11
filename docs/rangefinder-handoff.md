@@ -61,6 +61,12 @@ on one by one; each still needs its own review when built.
    Proposal: an `rf_` token minted by an organisation owner or admin that may only create sessions and read the
    sessions it created, with an expiry, recorded in security events and covered by `docs/secret-rotation.md`.
    Rangefinder holds it in its own vault, never in the browser.
+   Built (`docs/handoff-token.md`): the token ends with its minter's authority. It is refused (401, reason
+   `minter_inactive`, not charged as a guess, reversible if the person is restored) once the person who minted it is no
+   longer an active owner or admin of the organisation, and a user-scope freeze on that person stops its new sessions and
+   runs. It is capped at 100 sessions created per token per 24 hours
+   (`CLOUDAGENTS_HANDOFF_MAX_SESSIONS_PER_TOKEN_PER_DAY`). Rangefinder should treat a 401 as "ask for a new token", and a
+   429 on create as "wait".
 3. **Where Rangefinder may run it.** Hand-off refuses to start unless Rangefinder is loopback-only, because it starts
    an agent as whoever runs Rangefinder. A cloud hand-off acts as the organisation, so the loopback rule is the wrong
    lock. Recommendation: allow it on a shared server only with a signed-in person and the `rf_` token, and leave the
@@ -86,7 +92,7 @@ cloud-agents: the `rf_` token and its route allowlist (built), an end-of-run pus
 `draft` default for pull requests it opens (a per-profile setting, on unless an owner turns it off) with the
 end-of-run opener described above, a
 `GET /api/sessions/{id}/handoff-summary` (built) that returns the branch, whether it was pushed, the draft pull request, the commit count, the ledger summary and the chain
-check in one bounded response, with the "captured by the runner" label on every response and a durable record of the push outcome (migration `0023`), and tests for each. The credential and freeze rules do not loosen, but the end-of-run push and draft-PR step is a NEW credential
+check in one bounded response, with the "captured by the runner" label on every response and a durable record of the push outcome (migration `0023`), shown only for the session's current run (`push.state` is `in_progress` or `not_recorded` when the current run has no outcome, which a consumer must read as not pushed), and tests for each. The credential and freeze rules do not loosen, but the end-of-run push and draft-PR step is a NEW credential
 path, so it must be minted after `Freezes.gate`, go through `RunnerCredentials.selectCredentials`, be restricted to
 the session's repositories, and be recorded as its own `run_credential_grants` row before it is used. It also needs a
 section in `docs/runner-credentials.md` (#1429, #1433).

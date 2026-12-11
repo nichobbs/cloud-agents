@@ -85,7 +85,11 @@ pub func recordOutcome(
   return Ok(value = ())
 }
 
-/// The most recent push outcome recorded for the session in the tenant, or `noPush()` when none.
+/// The most recent push outcome recorded for the session's CURRENT run, or `noPush()` when that run
+/// has none. The run is the session's `run_seq` read in the same statement, so an earlier run's
+/// outcome is never returned as the current one (#1443): while a later run is in progress, or when its
+/// outcome was not recorded (the write is best-effort), the answer is `noPush()`, not the old row.
+/// A row recorded with an unknown run (-1) matches no run and is never returned.
 pub func latestOutcome(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[CloudAgents.HandoffSummary.PushView, CloudAgents.Db.DbError] {
@@ -97,7 +101,9 @@ pub func latestOutcome(
     u,
     "SELECT run_seq::text AS run_seq, branch, status, code, message, pr_number, pr_url, sha, commits::text AS commits, " +
       "to_char(recorded_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS recorded_at " +
-      "FROM handoff_push_outcomes WHERE session_id = @p0 ORDER BY handoff_push_outcomes.id DESC LIMIT 1",
+      "FROM handoff_push_outcomes WHERE session_id = @p0 AND run_seq = " +
+      "(SELECT s.run_seq FROM sessions s WHERE s.tenant_id = handoff_push_outcomes.tenant_id AND s.id = handoff_push_outcomes.session_id) " +
+      "ORDER BY handoff_push_outcomes.id DESC LIMIT 1",
     [sessionId]
   )?
   CloudAgents.PgStore.commit(u)?

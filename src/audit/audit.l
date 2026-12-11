@@ -189,6 +189,9 @@ pub enum Reason {
   case RsThrottled
   // Refused because the kill switch is active for the scope (docs/kill-switch.md).
   case RsFrozen
+  // A hand-off token refused because the person who minted it is no longer an active owner or
+  // admin of its organisation (docs/handoff-token.md "When the minter leaves").
+  case RsMinterInactive
 }
 
 pub func reasonName(r: in Reason): String {
@@ -200,6 +203,7 @@ pub func reasonName(r: in Reason): String {
     case RsNotAllowed -> "not_allowed"
     case RsThrottled -> "throttled"
     case RsFrozen -> "frozen"
+    case RsMinterInactive -> "minter_inactive"
   }
 }
 

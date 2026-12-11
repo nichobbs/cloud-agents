@@ -352,7 +352,7 @@ pub func admitRequestFull(
         CloudAgents.Auth.setCurrentTenantId(p.tenantId)
         CloudAgents.Auth.setCurrentHandoffTokenId(p.tokenId)
         CloudAgents.Auth.setCurrentMechanism(CloudAgents.Audit.mechanismName(CloudAgents.Audit.MechHandoffToken))
-        match CloudAgents.HandoffHandlers.requestRefusal(method, path, p.tokenId, p.tenantId) {
+        match CloudAgents.HandoffHandlers.requestRefusal(method, path, p.tokenId, p.tenantId, p.createdBy) {
           case Some(e) -> return Some(value = e)
           case None -> ()
         }
@@ -378,6 +378,18 @@ pub func admitRequestFull(
           "token:" + tokenId + ":revoked",
           path,
           "this hand-off token has been revoked; ask an organisation owner or admin for a new one",
+          false
+        )
+      }
+      case Ok(HandoffMinterInactive(tokenId)) -> {
+        // A genuine, live token whose minter is no longer an active owner or admin of its
+        // organisation: refused with its own audit reason, and not charged as a guess.
+        return failedAuthRefusal(
+          CloudAgents.Audit.MechHandoffToken,
+          CloudAgents.Audit.RsMinterInactive,
+          "token:" + tokenId + ":minter_inactive",
+          path,
+          "the person who minted this hand-off token is no longer an owner or admin of the organisation; ask an owner or admin for a new one",
           false
         )
       }

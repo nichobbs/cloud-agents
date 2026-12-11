@@ -781,8 +781,25 @@ test "a refusal is kept, with its reason and nothing pushed" {
   val k = keptOutcome(w)
   assertEqual(k.status, "refused", "kept as refused")
   assertEqual(k.code, "frozen", "with the reason")
+  assertEqualInt(k.runSeq, 3, "against the run it belongs to, so the summary of that run shows it")
   assertFalse(CloudAgents.HandoffSummary.branchPushed(k), "not pushed")
   assertFalse(CloudAgents.HandoffSummary.hasPullRequest(k), "no pull request")
+}
+
+test "a refusal because no run is in progress is kept against the session's last run, and a bad branch against the current run" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  setSessionColumns(w.sc, w.sessionId, "status = 'IDLE'")
+  val r = push(w)
+  assertEqual(r.code, "no_run", "no run in progress")
+  val k = keptOutcome(w)
+  assertEqual(k.code, "no_run", "kept")
+  assertEqualInt(k.runSeq, 3, "against the session's last run, not -1")
+  val bad = worldFor("handoff:" + uid(), newOrg(), "claude/not-a-handoff-branch", "app_token", "default", fullGrant())
+  assertEqual(push(bad).code, "bad_branch", "refused")
+  assertEqualInt(keptOutcome(bad).runSeq, 3, "recorded against the current run")
 }
 
 test "a session that is not a hand-off session keeps no outcome" {

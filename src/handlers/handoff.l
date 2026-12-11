@@ -24,6 +24,7 @@ import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.HandoffTokens
 import CloudAgents.SessionStore
+import CloudAgents.PgStore.Sessions
 
 @generate(Json)
 pub record CreateHandoffTokenRequest {
@@ -36,6 +37,12 @@ pub record CreateHandoffTokenRequest {
 /// The per-organisation cap on live tokens (`CLOUDAGENTS_HANDOFF_MAX_TOKENS_PER_ORG`, default 5).
 pub func maxLiveTokens(): Int {
   return CloudAgents.Handoff.maxLiveTokensFrom(Std.Environment.getVarOrDefault("CLOUDAGENTS_HANDOFF_MAX_TOKENS_PER_ORG", ""))
+}
+
+/// The per-token cap on sessions created in a rolling 24 hours
+/// (`CLOUDAGENTS_HANDOFF_MAX_SESSIONS_PER_TOKEN_PER_DAY`, default 100).
+pub func sessionsPerDayCap(): Int {
+  return CloudAgents.Handoff.maxSessionsPerDayFrom(Std.Environment.getVarOrDefault("CLOUDAGENTS_HANDOFF_MAX_SESSIONS_PER_TOKEN_PER_DAY", ""))
 }
 
 // ── JSON ─────────────────────────────────────────────────────────────────────
@@ -228,7 +235,9 @@ pub func notAllowedMessage(): String {
 ///
 /// The freeze check here is an earlier refusal, not a replacement: the run start path still asks
 /// `Freezes.gate` and `Freezes.startRefusal` itself.
-pub func requestRefusal(method: in String, path: in String, tokenId: in String, tenantId: in String): Option[Web.ApiError] {
+pub func requestRefusal(
+  method: in String, path: in String, tokenId: in String, tenantId: in String, createdBy: in String
+): Option[Web.ApiError] {
   val userId = CloudAgents.Handoff.userIdFor(tokenId)
   val matched = CloudAgents.Handoff.classifyRoute(method, path)
   if not CloudAgents.Handoff.isAllowedRoute(matched.route) {
@@ -244,6 +253,39 @@ pub func requestRefusal(method: in String, path: in String, tokenId: in String, 
         CloudAgents.Audit.MechHandoffToken, CloudAgents.Audit.RsFrozen, userId, tenantId, path
       )
       return Some(value = Web.forbidden(g.message))
+    }
+    // A freeze on the person who minted the token stops the token's new work too (#1436): the
+    // token is that person's delegated access. The same choke point, asked for the minter. A
+    // token the operator minted has no minter to ask about.
+    val minter = CloudAgents.Handoff.minterUserId(createdBy)
+    if minter.length > 0 {
+      val mg = CloudAgents.PgStore.Freezes.gate(tenantId, minter)
+      if not mg.allowed {
+        CloudAgents.SecurityEvents.recordAuthFailure(
+          CloudAgents.Audit.MechHandoffToken, CloudAgents.Audit.RsFrozen, userId, tenantId, path
+        )
+        return Some(value = Web.forbidden(mg.message))
+      }
+    }
+    if CloudAgents.Handoff.isCreateRoute(matched.route) {
+      val sc = CloudAgents.Auth.requestScope()
+      val cap = sessionsPerDayCap()
+      match CloudAgents.PgStore.Sessions.countCreatedWithinHours(userId, sc, 24) {
+        case Ok(n) -> {
+          if CloudAgents.Handoff.sessionCapReached(n, cap) {
+            CloudAgents.SecurityEvents.recordAuthFailure(
+              CloudAgents.Audit.MechHandoffToken, CloudAgents.Audit.RsThrottled, userId, tenantId, path
+            )
+            return Some(
+              value = Web.tooManyRequests(
+                "this hand-off token has created " + toString(n) + " sessions in the last 24 hours (the limit is " + toString(cap) +
+                  "); wait, or ask an owner or admin to raise it"
+              )
+            )
+          }
+        }
+        case Err(e) -> return Some(value = dbError(e))
+      }
     }
   }
   if matched.sessionId.length > 0 {
