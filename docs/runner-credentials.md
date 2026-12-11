@@ -218,9 +218,12 @@ sourced and the per-run `CLOUD_AGENTS_CALLBACK_TOKEN`; `repo_source` says where
 `repo_credential_source` (`app_token`/`vault`/`none`, or `request_secret` for the row recording
 a credential released through `request_secret`), `app_fallback` (why a configured App did not
 give the run its token: `not_configured`, `no_installation`, `repos_not_covered`, else empty), `app_repos` (`owner/repo` list),
-`app_permissions` (the requested set), `app_token_expires_at`, `installation_id`, and
+`app_permissions` (the requested set), `app_token_expires_at`, `installation_id`,
+`model_source` (migration `0026`: empty for every row so far; `org_proxy` for a run whose container receives only a
+per-run model proxy token, in which case `credential_names` is the token's **scope**, not names delivered to the container,
+and no value or token is in any row; `docs/org-model-credentials.md` 2.5; nothing writes it yet), and
 `grant_digest`: the SHA-256 of a canonical JSON form of the fields above (without `id` and
-`occurred_at`), so a later governed-run attestation can bind to it without trusting the
+`occurred_at`; `model_source` joins the form only when non-empty, so every earlier row's digest is unchanged), so a later governed-run attestation can bind to it without trusting the
 table's ordering. **No value, token, key or JWT is ever in the row.**
 
 It is written **before the container is created**, after the credentials were resolved

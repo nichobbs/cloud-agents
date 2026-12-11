@@ -838,7 +838,7 @@ func putGrant(sessionId: in String, userId: in String, mode: in String, names: i
   val g = CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sessionId, runSeq = 1, tenantId = CloudAgents.Scope.personalTenantId(userId), userId = userId, harness = "claude",
     mode = mode, credentialNames = names, repoSource = source, appRepos = none, appPermissions = "", appTokenExpiresAt = "",
-    installationId = "", appFallback = ""
+    installationId = "", appFallback = "", modelSource = ""
   )
   match CloudAgents.PgStore.CredentialGrants.record(g) {
     case Ok(_) -> ()

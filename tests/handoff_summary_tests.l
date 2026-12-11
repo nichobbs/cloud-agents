@@ -63,7 +63,7 @@ func noGrants(): slice[GrantView] {
 
 func grant(run: in Int, source: in String, names: in slice[String]): GrantView {
   return GrantView(
-    runSeq = run, source = source, mode = "default", harness = "claude", names = names, repos = ["acme/web"], expiresAt = "2026-01-02T04:00:00Z"
+    runSeq = run, source = source, mode = "default", harness = "claude", names = names, repos = ["acme/web"], expiresAt = "2026-01-02T04:00:00Z", modelSource = ""
   )
 }
 
@@ -363,7 +363,7 @@ test "a response that would pass the size bound drops the grants and says so" {
   var grants: slice[GrantView] = []
   var k = 0
   while k < maxGrantRows {
-    grants = grants.append(GrantView(runSeq = k, source = "app_token", mode = "default", harness = "claude", names = wideNames, repos = wideNames, expiresAt = "t"))
+    grants = grants.append(GrantView(runSeq = k, source = "app_token", mode = "default", harness = "claude", names = wideNames, repos = wideNames, expiresAt = "t", modelSource = ""))
     k = k + 1
   }
   val body = renderSummary(baseInput(noPush(), grants))
@@ -390,4 +390,16 @@ test "the response is valid JSON for every combination of outcome" {
     val body = renderSummary(baseInput(pushed(status, "code", "9", 1), noGrants()))
     assertTrue(parses(body), "valid JSON for " + status + ": " + body)
   }
+}
+
+test "a grant that came through the model proxy says so and a grant that did not shows no new key" {
+  val plain = renderSummary(baseInput(noPush(), [grant(3, "none", ["ANTHROPIC_API_KEY"])]))
+  assertFalse(plain.contains("modelSource"), "an ordinary grant is rendered exactly as before: " + plain)
+  val proxied = GrantView(
+    runSeq = 4, source = "none", mode = "default", harness = "claude", names = ["ANTHROPIC_API_KEY"], repos = [],
+    expiresAt = "", modelSource = "org_proxy"
+  )
+  val body = renderSummary(baseInput(noPush(), [proxied]))
+  assertTrue(parses(body), "valid JSON")
+  assertTrue(body.contains("\"credentialNames\":[\"ANTHROPIC_API_KEY\"],\"repos\":[],\"expiresAt\":\"\",\"modelSource\":\"org_proxy\"}"), "the source: " + body)
 }

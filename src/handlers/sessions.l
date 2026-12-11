@@ -17,6 +17,8 @@ import CloudAgents.Interactions
 import CloudAgents.NetworkPolicy
 import CloudAgents.Proxy
 import CloudAgents.PgStore.Freezes
+import CloudAgents.PgStore.RunModelTokens
+import CloudAgents.RunModelTokens
 import CloudAgents.Repository
 import CloudAgents.Ledger.Service
 import CloudAgents.SessionStore
@@ -1588,6 +1590,8 @@ func finishCancelledRun(id: in String, sc: in CloudAgents.Pg.TenantScope): Resul
   // The callback token dies with the cancel: a run that is being stopped gets no
   // more API access in the meantime (best-effort; the run's end clears it too).
   val _ = CloudAgents.SessionStore.invalidateCallbackToken(id, sc)
+  // So does the run's model proxy token, if it had one (docs/org-model-credentials.md 2.11.4).
+  val _ = CloudAgents.PgStore.RunModelTokens.revokeForSession(sc.tenantId, id, CloudAgents.RunModelTokens.reasonCancel)
   // Capture the active run's id BEFORE finishSessionRuns marks it
   // 'cancelled', so the completion webhook can carry the real run id rather
   // than an empty one (#258). Best-effort: on a lookup miss/error we skip

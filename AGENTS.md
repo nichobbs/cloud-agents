@@ -373,6 +373,15 @@ plan, contract and decision queue (`/api/spaces`, `CloudAgents.PgStore.Spaces`,
 `plan_change` proposal) makes it `active`; read the doc before changing the gate,
 the proposal flow or the agent callbacks.
 
+**Organisation model credentials** (`docs/org-model-credentials.md`, build plan in section 4): an organisation key is
+stored (`CloudAgents.PgStore.TenantModelCredentials`, PR 1) and a run will reach the model through a proxy holding only a per-run
+`mrt_` token instead of the key. PR 3 is in: `run_credential_grants.model_source` (migration `0026`, `''` or `org_proxy`, in
+the digest only when set), the global `run_model_tokens` table (migration `0027`, SHA-256 only, 35 minutes, column-level
+`UPDATE` plus a guard trigger, self-checked), the pure `CloudAgents.RunModelTokens` and `CloudAgents.ModelProxy` rules, the
+store `CloudAgents.PgStore.RunModelTokens`, and revocation at run end, takeover, cancel, the freeze sweep and hand-off token
+revoke. Nothing mints a token or reads the proxy rules yet (PRs 5 and 6), so no run changes. A new place that clears the
+callback token must also call `RunModelTokens.revokeForSession`.
+
 Source files use `.l` extension. Entry point is `func main(): Unit` in the appropriate package.
 
 ## Before writing any Lyric code

@@ -20,6 +20,8 @@ import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
+import CloudAgents.PgStore.RunModelTokens
+import CloudAgents.RunModelTokens
 import CloudAgents.Db
 import CloudAgents.Crypto
 import CloudAgents.Handoff
@@ -172,6 +174,12 @@ pub func revokeHandoffToken(tenantId: in String, id: in String): Result[Bool, Cl
   }
   val n = CloudAgents.PgStore.ex(u, "UPDATE handoff_tokens SET revoked_at = COALESCE(revoked_at, now()) " + "WHERE tenant_id = @p0 AND id = @p1", [tenantId, id])?
   CloudAgents.PgStore.commit(u)?
+  if n > 0 {
+    // Every live run of the token loses model access with it (docs/org-model-credentials.md 2.11.4): its
+    // sessions belong to the synthetic user `handoff:<id>`. Revoking again repeats this, so a failure
+    // here is retried by the caller revoking once more.
+    CloudAgents.PgStore.RunModelTokens.revokeForUser(tenantId, CloudAgents.Handoff.userIdFor(id), CloudAgents.RunModelTokens.reasonHandoffRevoked)?
+  }
   return Ok(value = n > 0)
 }
 

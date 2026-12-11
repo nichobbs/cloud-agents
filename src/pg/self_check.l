@@ -152,6 +152,28 @@ pub func check(conn: in DbConnection): Result[Unit, String] {
         provisionHint()
     )
   }
+  // The per-run model proxy tokens (migration 0027) are used and revoked, never rewritten or removed: the
+  // service role may update only the use and revocation columns, and never delete or truncate. A grant of
+  // UPDATE on the table as a whole, or on any column that says whose token it is, what it may reach or
+  // when it expires, would let a compromised service role widen a token (docs/org-model-credentials.md 2.11.4).
+  var tokenIdentity = ""
+  for column in ["token_hash", "session_id", "run_seq", "tenant_id", "user_id", "harness", "provider", "scope", "created_at", "expires_at"] {
+    tokenIdentity = tokenIdentity + " OR has_column_privilege(current_user, to_regclass('public.run_model_tokens'), '" + column + "', 'UPDATE')"
+  }
+  val tokenBad = match one(conn, "SELECT COALESCE(has_table_privilege(current_user, to_regclass('public.run_model_tokens'), 'UPDATE') OR " + "has_table_privilege(current_user, to_regclass('public.run_model_tokens'), 'DELETE') OR " + "has_table_privilege(current_user, to_regclass('public.run_model_tokens'), 'TRUNCATE')" + tokenIdentity + ", false)::text AS bad")? {
+    case Some(r) -> flag(r, "bad")
+    case None -> false
+  }
+  if tokenBad {
+    return Err(
+      error = "service role '" + name + "' can DELETE, TRUNCATE or UPDATE the identity columns of public.run_model_tokens; " +
+        "it may update only first_used_at, last_used_at, request_count, revoked_at and revoked_reason " +
+        "(REVOKE UPDATE, DELETE, TRUNCATE ON public.run_model_tokens FROM " +
+        name +
+        ", then GRANT UPDATE on those columns only)" +
+        provisionHint()
+    )
+  }
   val want = CloudAgents.Pg.Schema.latestVersion()
   val have = match one(conn, "SELECT coalesce(max(version), '') AS v FROM public.schema_migrations") {
     case Ok(Some(r)) -> Db.dbGetString(r, "v")

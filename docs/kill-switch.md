@@ -25,6 +25,8 @@ Freezing a scope does four things, in this order:
 2. **Invalidates the callback tokens** of every session in scope, so an agent that
    is still running loses its access to the API (permission requests, secrets,
    progress, the ledger, scheduling) at once.
+   The same step revokes every live per-run model proxy token (`run_model_tokens`, reason `freeze`) in the
+   scope, so a run loses its use of an organisation's model key too (`docs/org-model-credentials.md` 2.11.4).
 3. **Marks every running session in scope cancelled** (the cancel marker, below) and
    its run history `cancelled`.
 4. **Stops and removes each running container** in scope (the same

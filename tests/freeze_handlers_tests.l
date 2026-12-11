@@ -25,6 +25,7 @@ import CloudAgents.Jobs
 import CloudAgents.Pg
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore.Freezes
+import CloudAgents.PgStore.RunModelTokens
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.SecurityEvents
 import CloudAgents.PgStore.Tenancy
@@ -941,4 +942,31 @@ test "cancelling a run before its container exists marks it, clears its token an
   assertFalse(tokenLive(id, t), "the callback token is dead")
   assertEqual(runStatus(sc, id), "cancelled", "the run history says cancelled")
   assertTrue(CloudAgents.PgStore.Freezes.startRefusal(id, sc).contains("cancelled"), "and the start path refuses to start it")
+}
+
+test "cancelling a run also revokes its model proxy token" {
+  if not live() {
+    return
+  }
+  val owner = newUser("cm")
+  val sc = CloudAgents.Pg.personalScope(owner)
+  val id = "cm-" + uid()
+  runWith(sc, id, "")
+  record(sc, id)
+  val minted = match CloudAgents.PgStore.RunModelTokens.mint(sc.tenantId, id, 1, owner, "claude", "anthropic", ["ANTHROPIC_API_KEY"]) {
+    case Ok(m) -> m
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(minted.refusal, "", "minted")
+  actAs(owner, sc.tenantId, "github_oauth")
+  match CloudAgents.Handlers.cancelRun(id) {
+    case Ok(_) -> ()
+    case Err(e) -> assertTrue(false, "cancel refused: " + e.message)
+  }
+  val info = match CloudAgents.PgStore.RunModelTokens.lookup(minted.token) {
+    case Ok(Some(i)) -> i
+    case _ -> panic("the token exists")
+  }
+  assertEqual(info.state, "revoked", "the model token is dead")
+  assertEqual(info.revokedReason, "cancel", "with the cancel reason")
 }

@@ -224,7 +224,7 @@ func baseGrant(sid: in String, sc: in CloudAgents.Scope.TenantScope, source: in 
   return CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sid, runSeq = 1, tenantId = sc.tenantId, userId = sc.userId, harness = "claude", mode = "default",
     credentialNames = ["ANTHROPIC_API_KEY"], repoSource = source, appRepos = ["acme/web"], appPermissions = "{\"contents\":\"read\"}",
-    appTokenExpiresAt = "2030-01-02T03:04:05Z", installationId = "4242", appFallback = ""
+    appTokenExpiresAt = "2030-01-02T03:04:05Z", installationId = "4242", appFallback = "", modelSource = ""
   )
 }
 
@@ -250,7 +250,7 @@ test "migration 0023 creates the outcome table with forced row-level security an
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0025_tenant_model_credentials", "0025 is the latest")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0027_run_model_tokens", "0027 is the latest")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0023_handoff_push_outcomes'", []), "1", "recorded once")
   assertEqual(
     ownerScalar("SELECT (relrowsecurity AND relforcerowsecurity)::text AS v FROM pg_class WHERE oid = 'public.handoff_push_outcomes'::regclass", []),
@@ -620,7 +620,7 @@ test "another user's grant row on the same session is not listed" {
   val foreign = CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sid, runSeq = 2, tenantId = sc.tenantId, userId = "someone-else", harness = "claude", mode = "default",
     credentialNames = ["OTHER_KEY"], repoSource = "none", appRepos = [], appPermissions = "", appTokenExpiresAt = "", installationId = "",
-    appFallback = ""
+    appFallback = "", modelSource = ""
   )
   match CloudAgents.PgStore.CredentialGrants.record(foreign) {
     case Ok(_) -> ()

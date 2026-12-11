@@ -718,7 +718,15 @@ pub record GrantRecord {
   /// Why a configured or required App did not give this run its token and the vault token
   /// was used instead: `not_configured`, `no_installation` or `repos_not_covered`; "" otherwise.
   pub appFallback: String
+  /// Where the run's MODEL access came from: "" for the ordinary credential delivery (every existing row), or
+  /// `org_proxy` when the container received only a per-run model proxy token, so `credentialNames` is the
+  /// SCOPE of organisation keys that token may use and NOT names delivered to the container
+  /// (docs/org-model-credentials.md 2.5). The token's value is in no row.
+  pub modelSource: String
 }
+
+/// The `modelSource` of a run whose model key reaches it through the model proxy.
+pub val modelSourceOrgProxy: String = "org_proxy"
 
 /// `names` sorted bytewise (insertion sort; the lists are short).
 pub func sortedNames(names: in slice[String]): slice[String] {
@@ -781,6 +789,8 @@ pub func canonicalGrantJson(g: in GrantRecord): String {
     q(g.installationId) +
     ",\"appFallback\":" +
     q(g.appFallback) +
+    // Only when set, so every row written before `model_source` existed digests to the same value.
+    (if g.modelSource.length.toInt() > 0 { ",\"modelSource\":" + q(g.modelSource) } else { "" }) +
     "}"
 }
 

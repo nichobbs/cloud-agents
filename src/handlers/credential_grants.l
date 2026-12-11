@@ -63,6 +63,8 @@ func grantJson(g: in CloudAgents.PgStore.CredentialGrants.StoredGrant): String {
     str(g.installationId) +
     ",\"appFallback\":" +
     str(g.appFallback) +
+    ",\"modelSource\":" +
+    str(g.modelSource) +
     ",\"digest\":" +
     str(g.grantDigest) +
     "}"

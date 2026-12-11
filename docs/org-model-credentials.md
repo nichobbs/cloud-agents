@@ -1,6 +1,6 @@
 # Organisation model credentials (design)
 
-Status: design, second review (the author's answers to the first review are recorded below). Build plan PR 1 (storage) is built, see "Build status" in section 4; the rest is not. It
+Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage) and 3 (grant record and run tokens) are built, see "Build status" in section 4; PR 2 is open and the rest is not. It
 closes the main residual in `docs/handoff-token.md` ("No vault model credentials") so that a run started with an
 `rf_` hand-off token (`docs/rangefinder-handoff.md`) works end to end, **without the agent ever holding the
 organisation's key**: the key stays in the database and a new model proxy injects it per request (section 2.11).
@@ -901,6 +901,33 @@ new migrations are `0025` or later); take the next free number if another lands 
   transaction as the write; the actor label may not be `operator` or `operator:...`. `optIn` is not in this PR: it
   reads the `org_model_credentials` column of `handoff_tokens`, which arrives with the opt-in flag in PR 6, so it is
   built there. The `docs/secret-rotation.md` inventory row (2.9) waits for PR 2, the PR that exposes the route.
+
+- **PR 3 (grant record and run tokens): built.** Migration `0026_grant_model_source` (the `model_source` column, `NOT NULL
+  DEFAULT ''`, `CHECK IN ('', 'org_proxy')`; privileges unchanged: `INSERT` and `SELECT`) and `0027_run_model_tokens`
+  (a **global** table, as 2.11.4 says: the proxy resolves a token by its hash before it knows a tenant, so there is no row-level
+  security and every store function names its tenant, session or user in its own `WHERE`; `SELECT`, `INSERT`, and a column-level
+  `UPDATE` on `first_used_at`, `last_used_at`, `request_count`, `revoked_at`, `revoked_reason` only; no `DELETE`, no `TRUNCATE`;
+  the startup self-check enforces it). Pure: `CloudAgents.RunModelTokens` (`src/run_model_tokens/core.l`: the `mrt_` shape, the
+  stored hash `sha256Hex("model_run:" + token)`, the 35-minute lifetime, providers and the one-provider scope, the closed list of
+  revocation reasons, the lifecycle decision `decide`) and `CloudAgents.ModelProxy` (`src/model_proxy/core.l`: request-target
+  hygiene, the route table of 2.11.6 per provider, the header policy, reading the token from the provider's header, the refusal
+  table and each provider's error body). Store: `CloudAgents.PgStore.RunModelTokens` (`mint`, `lookup`/`lookupByHash`, and the
+  revocations `revokeToken`, `revokeForRun`, `revokeForSession`, `revokeForUser`, `revokeForTenant`, `revokeInScope`).
+  **Revocation is wired at the five places of 2.11.4:** `Sessions.endRun` (reason `run_end`), `Sessions.releaseStrandedRun`
+  (`takeover`), `finishCancelledRun` (`cancel`), `Freezes.invalidateTokensInScope` (`freeze`, the same scope as the callback
+  tokens) and `HandoffTokens.revokeHandoffToken` (`handoff_revoked`, every live token of the user `handoff:<id>`). **Nothing
+  mints a token and nothing calls `lookup`:** the start-path wiring is PR 6 and the proxy is PR 5, so no run changes. A
+  trigger (`run_model_tokens_guard`) makes a revocation final (the first time and reason stand; the time is the database
+  clock, whatever the caller writes), lets `request_count` go up by one at a time and `first_used_at` be set once, and refuses
+  any change to a minted token's identity, scope or expiry, even by the owner role. `GrantRecord` and `StoredGrant` carry
+  `modelSource`; `canonicalGrantJson` appends it only when non-empty (a test recomputes an old record byte for byte);
+  `recordRunGrantFrom` is `recordRunGrant` plus a source (the security event target gains `;model:org_proxy` only then),
+  and nothing passes a source yet. `GET /api/sessions/{id}/credential-grants` always shows `modelSource`; the hand-off summary
+  shows it only on a row that has one, so an existing summary is byte for byte what it was. Differences from the text above:
+  `reasonUnknown` (an unrecognised revocation reason is recorded as `unknown` rather than skipped) and `tenant` (the reason of
+  `revokeForTenant`) join the list of reasons; the revocation reaches a run by session (`revokeForSession`), not by run number,
+  because the three run-end places know the session and a session has one running run at a time; the self-check and
+  `tests/credential_grants_tests.l`'s migration count (now five migrations touch `run_credential_grants`) were updated.
 
 Ordering rules, and why:
 
