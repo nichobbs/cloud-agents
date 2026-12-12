@@ -292,6 +292,16 @@ lease row (`run_renewal_leases`, migration `0019`, `CredentialGrants.acquireRene
 consumed in the same transaction as the grant row, no connection is held across the mint): a concurrent
 request waits up to 5 s, then gets `429 renewal_in_progress`.
 
+**Org model credentials, selection** (`docs/org-model-credentials.md` "Build status", PR 6): a hand-off token minted with
+`useOrgModelCredentials` (column `handoff_tokens.use_org_model_credentials`, migration `0029`, immutable: column-level
+`UPDATE` grants plus a trigger, checked by the startup self-check) makes its runs take model access from the organisation's
+stored key through the model proxy. `RunnerCredentials.selectCredentials` has a `source` (`org_proxy` returns names only);
+`CloudAgents.OrgModelSelection` (pure) and `CloudAgents.OrgProxyStart` (store glue) decide, `createRunnerContainer` mints the
+`mrt_` token after the freeze gate and caps and records the `model_source = org_proxy` grant BEFORE the container starts
+(a failed grant revokes the token); a send with no stored key is refused 409 at admission with a `code`. `claude`, `gemini`
+and `antigravity` only, and `antigravity` stays refused until `CLOUD_AGENTS_ORG_PROXY_ANTIGRAVITY=1` (`docs/runner-credentials.md`).
+A token without the flag is unchanged. Nothing in these paths may decrypt a key (`modelCredentialValue` stays the proxy's).
+
 **Per-tenant GitHub Apps** (`docs/tenant-github-apps.md`): an organisation owner or admin can store the
 organisation's own App (`/api/orgs/{id}/github-app`, or a user's `/api/me/github-app` for their personal
 tenant; `tenant_github_apps`, migrations `0016`/`0020`; the key is encrypted and is a `Reencrypt.targets`

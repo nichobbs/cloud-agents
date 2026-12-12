@@ -18,6 +18,8 @@ import CloudAgents.HandoffPush
 import CloudAgents.HandoffPushDrain
 import CloudAgents.HandoffPushFlow
 import CloudAgents.RunnerBroker
+import CloudAgents.OrgProxyStart
+import CloudAgents.OrgModelSelection
 import CloudAgents.RunnerCredentials
 import CloudAgents.PgStore.WebSessions
 import CloudAgents.WebSessionHandlers
@@ -208,6 +210,26 @@ pub async func createRunnerContainer(
       }
     }
     case _ -> ()
+  }
+
+  // Does this run use its organisation's model key through the model proxy (docs/org-model-credentials.md section 4,
+  // PR 6)? Only the run of a hand-off token minted with the opt-in does, and only when the organisation stored a key for
+  // the harness; every other run (an ordinary user, a token without the flag, an observer) is `notApplicable` and
+  // proceeds exactly as before. The freeze gate above has already run. A refusal (no stored key, no proxy, an
+  // unsupported or gated harness, a run cap, a state that cannot be read) ends the run here: it never falls back to
+  // a vault or a direct key. The caps are checked inside `plan`, before any token is minted.
+  var orgPlan = CloudAgents.OrgProxyStart.notApplicable()
+  if not isObserver {
+    match CloudAgents.OrgProxyStart.plan(routeScope.tenantId, userId, harness) {
+      case Ok(p) -> {
+        orgPlan = p
+      }
+      case Err(e) -> return Err(error = "Failed to resolve the run's model credential source, so it was not started: " + CloudAgents.Db.dbErrorMessage(e))
+    }
+  }
+  if orgPlan.applies and orgPlan.code.length > 0 {
+    CloudAgents.OrgProxyStart.recordStartRefusal(routeScope.tenantId, userId, sessionId, orgPlan.code)
+    return Err(error = orgPlan.message)
   }
 
   // Chat attachments (docs/chat-attachments.md): the host directory a user's
@@ -405,8 +427,14 @@ pub async func createRunnerContainer(
   val fetched = if isObserver or credMode != "default" {
     CloudAgents.Repository.decryptedCredentialsForProfile(credScope, profileId)
   } else {
+    // An org-proxy run asks the vault for no model key at all (its model access is the proxy token alone).
     CloudAgents.Repository.decryptedCredentialsByName(
-      CloudAgents.Scope.userScope(userId), CloudAgents.RunnerCredentials.defaultCredentialNames(harness, vaultRepoCredential)
+      CloudAgents.Scope.userScope(userId),
+      if orgPlan.applies {
+        CloudAgents.OrgModelSelection.vaultNamesWithoutModel(vaultRepoCredential)
+      } else {
+        CloudAgents.RunnerCredentials.defaultCredentialNames(harness, vaultRepoCredential)
+      }
     )
   }
   var deliveredNames: slice[String] = []
@@ -423,7 +451,7 @@ pub async func createRunnerContainer(
       // An observer receives only its harness's model credentials
       // (docs/session-ledger.md §10): never a repository or cloud token.
       val chosen = CloudAgents.RunnerCredentials.selectCredentials(
-        isObserver, credMode, harness, allNames, allValues, appTokenInUse, requireApp, profileInfo.grants
+        isObserver, credMode, harness, allNames, allValues, appTokenInUse, requireApp, profileInfo.grants, ""
       )
       envs = CloudAgents.RunnerEnv.withCredentialEnvs(envs, chosen.names, chosen.values)
       deliveredNames = chosen.names
@@ -602,11 +630,25 @@ pub async func createRunnerContainer(
     case Ok(None) -> -1
     case Err(e) -> return Err(error = "could not determine the run's number, so its credential grant was not recorded and the run was not started: " + CloudAgents.Db.dbErrorMessage(e))
   }
-  match CloudAgents.RunnerBroker.recordRunGrant(
-    sessionId, grantRunSeq, routeScope.tenantId, userId, harness, credMode, deliveredNames, repoCredential
-  ) {
-    case Ok(_) -> ()
-    case Err(msg) -> return Err(error = msg)
+  if orgPlan.applies {
+    // Mint the per-run proxy token, then record the grant (model_source = org_proxy), in that order; a grant that cannot
+    // be recorded revokes the token again and the run is not started. The token reaches the container only here, and
+    // `withModelProxy` removes every model key variable before it adds the proxy's (docs/org-model-credentials.md 2.11.4).
+    match CloudAgents.OrgProxyStart.mintAndRecord(
+      orgPlan, routeScope.tenantId, sessionId, grantRunSeq, userId, harness, credMode, deliveredNames, repoCredential
+    ) {
+      case Ok(runToken) -> {
+        envs = CloudAgents.OrgModelSelection.withModelProxy(envs, harness, orgPlan.baseUrl, runToken)
+      }
+      case Err(msg) -> return Err(error = msg)
+    }
+  } else {
+    match CloudAgents.RunnerBroker.recordRunGrant(
+      sessionId, grantRunSeq, routeScope.tenantId, userId, harness, credMode, deliveredNames, repoCredential
+    ) {
+      case Ok(_) -> ()
+      case Err(msg) -> return Err(error = msg)
+    }
   }
   val createRes = await createContainerWithNetworkAndDns(client, image, envs, binds, networkMode, dnsServers)
   match createRes {
@@ -629,6 +671,10 @@ pub async func createRunnerContainer(
       // or reproduce from the frontend to find out.
       val fullError = CloudAgents.DockerPolicy.formatDockerError(e.message, e.details)
       println("WARNING: container creation failed for session " + sessionId + " (image " + image + "): " + fullError)
+      // A proxy token minted for a run whose container never existed is ended at once (reason start_failed).
+      if orgPlan.applies {
+        CloudAgents.OrgProxyStart.revokeRun(routeScope.tenantId, sessionId, grantRunSeq)
+      }
       return Err(error = "Docker API error creating container from image '" + image + "': " + fullError)
     }
   }

@@ -7,8 +7,8 @@
 //! Both tables are GLOBAL (no row-level security), so every statement names its tenant (and user) in its own
 //! WHERE clause. The window is the database's clock (`now()`), as the grant's `occurred_at` is.
 //!
-//! NOT WIRED YET. Nothing in the start path or the proxy calls these functions: PR 6 (start path) and PR 5
-//! (the proxy) do. How they are meant to be called:
+//! WIRED: the start path and admission call `checkRunCapsWith` through `CloudAgents.OrgProxyStart.planWith` (PR 6),
+//! and the proxy calls `claimFirstUse`, `checkRunCaps` and `takeRequestSlot` (PR 5). How they are called:
 //!
 //!  - START PATH (PR 6), after the freeze gate and BEFORE the run's grant row is written:
 //!    `checkRunCaps(tenantId, userId, false)`. `Err` refuses the run (fail closed). A verdict of `token` or

@@ -97,6 +97,23 @@ path, so it must be minted after `Freezes.gate`, go through `RunnerCredentials.s
 the session's repositories, and be recorded as its own `run_credential_grants` row before it is used. It also needs a
 section in `docs/runner-credentials.md` (#1429, #1433).
 
+**Minting a token whose runs have a model key.** A run started by an `rf_` token has no vault, so for the agent to call its
+model, an organisation owner or admin stores the organisation's key (`PUT /api/orgs/{id}/model-credentials/{name}`,
+docs/org-model-credentials.md) and mints the token with the opt-in flag, which is fixed at mint:
+
+```sh
+curl -sS -X POST "$API/api/orgs/$ORG/handoff-tokens" -H "Authorization: Bearer $CALLER" \
+  -H 'Content-Type: application/json' -d '{"label":"rangefinder","ttlDays":30,"useOrgModelCredentials":true}'
+```
+
+The agent then holds only a short-lived per-run token for the model proxy, never the key. Rangefinder should treat these
+refusals of a send as final until the organisation is fixed, and match the body's `code`, not the wording: 409
+`no_model_credential` (nothing stored for the session's harness), `model_proxy_not_configured`, `model_harness_unsupported`
+(only `claude`, `gemini` and `antigravity` are routed), `model_harness_gated` (`antigravity` is off by default); 429
+`throttled` (a daily run cap; retry later). The same `code` field is on the hand-off 401s (`handoff_token_expired`,
+`handoff_token_revoked`, `handoff_minter_inactive`), the 403s (`handoff_route_not_allowed`, `frozen`) and the 429
+`session_cap`.
+
 ## Not in scope
 
 Rangefinder opening or approving a pull request, moving a ticket, merging, and any change to how Rangefinder reads

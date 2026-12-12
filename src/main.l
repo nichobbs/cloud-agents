@@ -121,12 +121,34 @@ impl Web.Middleware for AuthMiddleware {
 /// The response for a refused request. A 429 from the per-source throttle carries
 /// `Retry-After` (seconds, stamped on the request thread by the throttle).
 pub func refusalResponse(e: in Web.ApiError): Web.Response {
-  val resp = Web.errorResponse(e)
+  val resp = responseWithCode(e, CloudAgents.Auth.currentErrorCode())
   val wait = retryAfterValue(e.status, CloudAgents.Auth.currentRetryAfterText())
   if wait.length > 0 {
     return Web.withResponseHeader(resp, "Retry-After", wait)
   }
   return resp
+}
+
+/// The response for `e`, with the machine-readable `code` (when there is one) added to the body beside `message` and
+/// `detail` (`{"message":...,"detail":[...],"code":"..."}`). An integrator matches `code`, not the wording of the message.
+/// With no code the response is exactly `Web.errorResponse(e)`, so every existing refusal is byte for byte what it was.
+pub func responseWithCode(e: in Web.ApiError, code: in String): Web.Response {
+  if code.length == 0 {
+    return Web.errorResponse(e)
+  }
+  return jsonResp(e.status, errorBodyWithCode(e, code))
+}
+
+/// The JSON body of a refusal that carries a machine-readable `code`: `{"message":...,"detail":[...],"code":"..."}`.
+/// Pure, so a test can read the exact text (a `Web.Response` exposes no body).
+pub func errorBodyWithCode(e: in Web.ApiError, code: in String): String {
+  var details = ""
+  for d in e.detail {
+    val item = "\"" + CloudAgents.Streaming.jsonEscape(d) + "\""
+    details = if details.length == 0 { item } else { details + "," + item }
+  }
+  return "{\"message\":\"" + CloudAgents.Streaming.jsonEscape(e.message) + "\",\"detail\":[" + details + "],\"code\":\"" +
+    CloudAgents.Streaming.jsonEscape(code) + "\"}"
 }
 
 /// The `Retry-After` value for a refusal with `status` when the throttle stamped
@@ -161,6 +183,7 @@ func failedAuthRefusal(
   guess: in Bool
 ): Option[Web.ApiError] {
   if guess and CloudAgents.SourceThrottle.onAuthFailure() > 0 {
+    CloudAgents.Auth.setErrorCode("auth_throttled")
     CloudAgents.SecurityEvents.recordAuthThrottled(mechanism, path)
     return Some(value = Web.tooManyRequests(CloudAgents.Auth.authErrorMessage(CloudAgents.Auth.Throttled)))
   }
@@ -366,6 +389,7 @@ pub func admitRequestFull(
       case Ok(HandoffExpired(tokenId)) -> {
         // A genuine credential whose lifetime ended: refused and recorded, but not a guess, so the
         // source is not charged.
+        CloudAgents.Auth.setErrorCode("handoff_token_expired")
         return failedAuthRefusal(
           CloudAgents.Audit.MechHandoffToken,
           CloudAgents.Audit.RsNotAllowed,
@@ -376,6 +400,7 @@ pub func admitRequestFull(
         )
       }
       case Ok(HandoffRevoked(tokenId)) -> {
+        CloudAgents.Auth.setErrorCode("handoff_token_revoked")
         return failedAuthRefusal(
           CloudAgents.Audit.MechHandoffToken,
           CloudAgents.Audit.RsNotAllowed,
@@ -388,6 +413,7 @@ pub func admitRequestFull(
       case Ok(HandoffMinterInactive(tokenId)) -> {
         // A genuine, live token whose minter is no longer an active owner or admin of its
         // organisation: refused with its own audit reason, and not charged as a guess.
+        CloudAgents.Auth.setErrorCode("handoff_minter_inactive")
         return failedAuthRefusal(
           CloudAgents.Audit.MechHandoffToken,
           CloudAgents.Audit.RsMinterInactive,
@@ -1367,7 +1393,7 @@ record RouteCreateHandoffToken {
 
 impl Web.Handler for RouteCreateHandoffToken {
   func handle(req: in Web.Request): Web.Response {
-    val decoded = match CloudAgents.HandoffHandlers.CreateHandoffTokenRequest.fromJson(CloudAgents.HandoffHandlers.patchMissingTtlDays(req.body)) {
+    val decoded = match CloudAgents.HandoffHandlers.CreateHandoffTokenRequest.fromJson(CloudAgents.HandoffHandlers.patchMissingUseOrgModelCredentials(CloudAgents.HandoffHandlers.patchMissingTtlDays(req.body))) {
       case Ok(d) -> d
       case Err(_) -> return badBody()
     }

@@ -20,6 +20,7 @@ import CloudAgents.Streaming
 import CloudAgents.Db
 import CloudAgents.Handoff
 import CloudAgents.Orgs
+import CloudAgents.OrgProxyStart
 import CloudAgents.PgStore.Orgs
 import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.HandoffTokens
@@ -31,6 +32,10 @@ pub record CreateHandoffTokenRequest {
   pub label: String
   /// Lifetime in days, 1 to 90; 0 (or absent) is 30.
   pub ttlDays: Int
+  /// Whether the runs of this token's sessions may use the organisation's stored model key, through the model proxy
+  /// (docs/org-model-credentials.md 2.4). Absent is false. Fixed at mint: there is no route that changes it. To change
+  /// it, mint a new token and revoke the old one.
+  pub useOrgModelCredentials: Bool
 }
 
 // ── Config ───────────────────────────────────────────────────────────────────
@@ -84,6 +89,8 @@ pub func tokenJson(t: in HandoffTokenInfo): String {
     str(t.expiresAt) +
     ",\"expired\":" +
     boolJson(t.expired) +
+    ",\"useOrgModelCredentials\":" +
+    boolJson(t.useOrgModelCredentials) +
     "}"
 }
 
@@ -121,6 +128,30 @@ pub func patchMissingTtlDays(body: in String): String {
   val before = body.substring(0, closeIdx).trim()
   val sep = if before.endsWith("{") then "" else ","
   return body.substring(0, closeIdx) + sep + "\"ttlDays\":0" + body.substring(closeIdx, body.length - closeIdx)
+}
+
+/// The same for `useOrgModelCredentials`: a mint request that leaves it out means false, so this adds
+/// `"useOrgModelCredentials":false` to an object body that lacks it and returns anything else unchanged.
+pub func patchMissingUseOrgModelCredentials(body: in String): String {
+  val doc = match Std.Json.tryParseJson(body) { case Ok(d) -> d; case Err(_) -> return body }
+  defer {
+    Std.Json.disposeJson(doc)
+  }
+  val root = Std.Json.rootElement(doc)
+  if Std.Json.valueKind(root) != 1 {
+    return body
+  }
+  match Std.Json.tryGetProperty(root, "useOrgModelCredentials") {
+    case Some(_) -> return body
+    case None -> ()
+  }
+  val closeIdx = lastIndexOfChar(body, "}")
+  if closeIdx < 0 {
+    return body
+  }
+  val before = body.substring(0, closeIdx).trim()
+  val sep = if before.endsWith("{") then "" else ","
+  return body.substring(0, closeIdx) + sep + "\"useOrgModelCredentials\":false" + body.substring(closeIdx, body.length - closeIdx)
 }
 
 // ── Owner and admin routes ───────────────────────────────────────────────────
@@ -176,14 +207,17 @@ pub func createHandoffTokenHandler(orgId: in String, req: in CreateHandoffTokenR
     case Err(m) -> return Err(error = Web.badRequest(m))
   }
   val actor = CloudAgents.SecurityEvents.actorLabel(CloudAgents.Auth.currentUserId())
-  val made = match createHandoffToken(orgId, actor, label, ttl, maxLiveTokens()) {
+  val made = match createHandoffTokenWith(orgId, actor, label, ttl, maxLiveTokens(), req.useOrgModelCredentials) {
     case Ok(v) -> v
     case Err(e) -> return Err(error = dbError(e))
   }
   return match made {
     case HandoffCreated(c) -> {
       // The token's id and label are recorded; its secret never is.
-      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActHandoffTokenCreate, "token:" + c.info.id + " label:" + label)
+      // A token minted with the opt-in is marked in the trail, so who allowed a token to use the organisation's model key
+      // is on record (the flag is fixed at mint, so this row is the whole history of the decision).
+      val modelNote = if c.info.useOrgModelCredentials { " model:org_proxy" } else { "" }
+      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActHandoffTokenCreate, "token:" + c.info.id + " label:" + label + modelNote)
       Ok(value = "{\"token\":" + tokenJson(c.info) + ",\"secret\":" + str(c.token) + "}")
     }
     case HandoffCapReached(live) -> {
@@ -221,6 +255,35 @@ pub func notAllowedMessage(): String {
   return "a hand-off token can only call the session routes it is for (docs/handoff-token.md)"
 }
 
+/// The admission check of a send for a hand-off token's session: `None` lets it through (the token has not opted in, or
+/// the run can use the proxy), `Some(refusal)` stops it, carrying the machine-readable code
+/// (`CloudAgents.Auth.setErrorCode`, which `refusalResponse` puts in the body). 409 for a missing key, an unconfigured
+/// proxy and an unsupported or gated harness; 429 `throttled` for a run cap or a cap that could not be checked. Each
+/// refusal is recorded as an `auth_failure` for the hand-off token (reason `no_model_credential`, `throttled` or
+/// `not_allowed`), never with a value. A session that does not exist falls through to the 404 below.
+func modelAdmission(tenantId: in String, userId: in String, sessionId: in String, path: in String): Option[Web.ApiError] {
+  val harness = match CloudAgents.SessionStore.getSession(sessionId, CloudAgents.Auth.requestScope()) {
+    case Ok(Some(s)) -> s.harness
+    case Ok(None) -> return None
+    case Err(e) -> return Some(value = dbError(e))
+  }
+  val plan = match CloudAgents.OrgProxyStart.plan(tenantId, userId, harness) {
+    case Ok(p) -> p
+    case Err(e) -> return Some(value = dbError(e))
+  }
+  if plan.code.length == 0 {
+    return None
+  }
+  CloudAgents.SecurityEvents.recordAuthFailure(
+    CloudAgents.Audit.MechHandoffToken, CloudAgents.OrgProxyStart.reasonOf(plan.code), userId, tenantId, path
+  )
+  CloudAgents.Auth.setErrorCode(plan.code)
+  if plan.status == 429 {
+    return Some(value = Web.tooManyRequests(plan.message))
+  }
+  return Some(value = Web.conflict(plan.message))
+}
+
 /// What the auth middleware applies to a request already authenticated by the hand-off token
 /// `tokenId` for organisation `tenantId`, with its identity stamped on the thread. `None` lets the
 /// request through to its handler; `Some(refusal)` stops it:
@@ -244,6 +307,7 @@ pub func requestRefusal(
     CloudAgents.SecurityEvents.recordAuthFailure(
       CloudAgents.Audit.MechHandoffToken, CloudAgents.Audit.RsNotAllowed, userId, tenantId, path
     )
+    CloudAgents.Auth.setErrorCode("handoff_route_not_allowed")
     return Some(value = Web.forbidden(notAllowedMessage()))
   }
   if CloudAgents.Handoff.startsWork(matched.route) {
@@ -252,6 +316,7 @@ pub func requestRefusal(
       CloudAgents.SecurityEvents.recordAuthFailure(
         CloudAgents.Audit.MechHandoffToken, CloudAgents.Audit.RsFrozen, userId, tenantId, path
       )
+      CloudAgents.Auth.setErrorCode("frozen")
       return Some(value = Web.forbidden(g.message))
     }
     // A freeze on the person who minted the token stops the token's new work too (#1436): the
@@ -264,7 +329,18 @@ pub func requestRefusal(
         CloudAgents.SecurityEvents.recordAuthFailure(
           CloudAgents.Audit.MechHandoffToken, CloudAgents.Audit.RsFrozen, userId, tenantId, path
         )
+        CloudAgents.Auth.setErrorCode("frozen")
         return Some(value = Web.forbidden(mg.message))
+      }
+    }
+    // A send for a token that may use the organisation's model key is refused HERE, with a machine-readable code,
+    // when the run could not start (no stored key for the harness, no proxy, an unsupported or gated harness, a run
+    // cap), not queued to fail inside a run (docs/org-model-credentials.md 2.10, decision Q4). A token without the
+    // opt-in is not asked anything of the model-key stores beyond reading its own flag.
+    if CloudAgents.Handoff.isSendRoute(matched.route) and matched.sessionId.length > 0 {
+      match modelAdmission(tenantId, userId, matched.sessionId, path) {
+        case Some(e) -> return Some(value = e)
+        case None -> ()
       }
     }
     if CloudAgents.Handoff.isCreateRoute(matched.route) {
@@ -276,6 +352,7 @@ pub func requestRefusal(
             CloudAgents.SecurityEvents.recordAuthFailure(
               CloudAgents.Audit.MechHandoffToken, CloudAgents.Audit.RsThrottled, userId, tenantId, path
             )
+            CloudAgents.Auth.setErrorCode("session_cap")
             return Some(
               value = Web.tooManyRequests(
                 "this hand-off token has created " + toString(n) + " sessions in the last 24 hours (the limit is " + toString(cap) +

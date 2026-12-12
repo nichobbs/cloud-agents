@@ -580,6 +580,28 @@ per run, the harness is pointed at a local endpoint where it supports one). **No
 this item is implemented in this change** beyond the documentation; no part of it is
 clearly sound enough to ship without per-harness work we cannot test here.
 
+### Runs that use the organisation's model key (`org_proxy`)
+
+A run owned by a hand-off token minted with `useOrgModelCredentials` (docs/org-model-credentials.md) takes its model
+access from the organisation's stored key through the model proxy, never from the vault.
+`RunnerCredentials.selectCredentials` has a `source` parameter for it: `""` is the vault path, exactly as before;
+`org_proxy` returns the NAMES of the harness's model credential only, never a value, in every mode (default, profile,
+`all`, legacy), and drops GitHub names, reserved names and other harnesses' keys. `createRunnerContainer` then mints the
+run's `mrt_` token (35 minutes, bound to the session and run) after the freeze gate and the daily-cap check
+(`checkRunCaps(tenant, user, false)`, 429 `throttled`, fail closed), and records the base grant with `model_source =
+org_proxy` BEFORE the container starts; a grant that cannot be recorded revokes the token (`start_failed`) and the run is
+not started. The container gets the proxy's base URL and the token (`claude`: `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`,
+`CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`; `gemini` and `antigravity`: `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY`) and no
+model key variable. A run without the flag is untouched: same names, same values, a grant row with no `model_source`.
+
+**Turning the Antigravity route on.** The genuine Antigravity CLI is refused for an opted-in token (409
+`model_harness_gated`) until `CLOUD_AGENTS_ORG_PROXY_ANTIGRAVITY=1` is set on the API (exactly `1`; any other value leaves it
+off). Set it only after the live check: from a real `antigravity` runner image on the runner network, run the CLI with
+`GOOGLE_GEMINI_BASE_URL` set to the Google proxy listener and a seeded run token as `GEMINI_API_KEY`; it must complete one
+prompt, the proxy's access log must show the request, and the model-auth log must show the token accepted. Then set the
+variable, restart the API, and mint a flagged token to confirm an `antigravity` session starts. Unset it to close the
+route again at once.
+
 ## Configuration
 
 | Variable | Meaning |

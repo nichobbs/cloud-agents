@@ -307,11 +307,36 @@ test "patchMissingTtlDays adds ttlDays to an object that lacks it and leaves eve
   assertEqual(patchMissingTtlDays("not json"), "not json", "not JSON")
   assertEqual(patchMissingTtlDays("[1]"), "[1]", "an array")
   assertEqual(patchMissingTtlDays("null"), "null", "null")
-  match CreateHandoffTokenRequest.fromJson(patchMissingTtlDays("{\"label\":\"rangefinder\"}")) {
+  match CreateHandoffTokenRequest.fromJson(patchMissingUseOrgModelCredentials(patchMissingTtlDays("{\"label\":\"rangefinder\"}"))) {
     case Ok(r) -> {
       assertEqual(r.label, "rangefinder", "label decoded")
       assertEqualInt(r.ttlDays, 0, "the default lifetime")
+      assertTrue(not r.useOrgModelCredentials, "the opt-in defaults to false")
     }
     case Err(_) -> assertTrue(false, "the patched body must decode")
+  }
+}
+
+test "patchMissingUseOrgModelCredentials adds the flag as false to an object that lacks it and leaves everything else alone" {
+  assertEqual(patchMissingUseOrgModelCredentials("{\"label\":\"x\"}"), "{\"label\":\"x\",\"useOrgModelCredentials\":false}", "added")
+  assertEqual(
+    patchMissingUseOrgModelCredentials("{\"label\":\"x\",\"useOrgModelCredentials\":true}"),
+    "{\"label\":\"x\",\"useOrgModelCredentials\":true}", "present: unchanged"
+  )
+  assertEqual(patchMissingUseOrgModelCredentials("{}"), "{\"useOrgModelCredentials\":false}", "an empty object")
+  assertEqual(patchMissingUseOrgModelCredentials("not json"), "not json", "not JSON")
+  assertEqual(patchMissingUseOrgModelCredentials("[1]"), "[1]", "an array")
+  match CreateHandoffTokenRequest.fromJson(
+    patchMissingUseOrgModelCredentials(patchMissingTtlDays("{\"label\":\"rf\",\"useOrgModelCredentials\":true}"))
+  ) {
+    case Ok(r) -> assertTrue(r.useOrgModelCredentials, "an explicit opt-in decodes as true")
+    case Err(_) -> assertTrue(false, "the body must decode")
+  }
+  // A flag that is not a boolean does not decode: a 400 at the route, never a silent false.
+  match CreateHandoffTokenRequest.fromJson(
+    patchMissingUseOrgModelCredentials(patchMissingTtlDays("{\"label\":\"rf\",\"useOrgModelCredentials\":\"yes\"}"))
+  ) {
+    case Ok(_) -> assertTrue(false, "a non-boolean flag must not decode")
+    case Err(_) -> assertTrue(true, "refused")
   }
 }

@@ -131,7 +131,7 @@ pub func pushDecision(
   }
   val offered: slice[String] = [CloudAgents.RunnerCredentials.repoCredentialName]
   val blank: slice[String] = [""]
-  val kept = CloudAgents.RunnerCredentials.selectCredentials(false, mode, harness, offered, blank, false, false, grantedNames)
+  val kept = CloudAgents.RunnerCredentials.selectCredentials(false, mode, harness, offered, blank, false, false, grantedNames, "")
   if kept.names.length == 0 or not hasName(grantedNames, CloudAgents.RunnerCredentials.repoCredentialName) {
     return refused("not_permitted", "this run's credential policy does not grant it a GitHub token, so its branch is not pushed")
   }
