@@ -181,11 +181,11 @@ func firstUseClaim(token: in String): Bool {
 }
 
 // ─── The migration ───────────────────────────────────────────────────────────
-test "migration 0028 is recorded once and is the latest; its two partial indexes exist" {
+test "migration 0028 is recorded once, 0029 has since become the latest; its two partial indexes exist" {
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0028_model_caps", "0028 is the latest migration")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0029_handoff_token_org_model", "0029 is the latest migration")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0028_model_caps'"), "1", "0028 once")
   for name in ["run_credential_grants_org_proxy_user", "run_credential_grants_org_proxy_tenant"] {
     assertEqual(

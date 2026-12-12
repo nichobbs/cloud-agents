@@ -352,6 +352,7 @@ pub func setRequestMeta(source: in String, userAgent: in String): Unit {
   threadSetData(getNamedDataSlot("cloud-agents-request-mechanism"), "")
   threadSetData(getNamedDataSlot("cloud-agents-web-session"), "")
   threadSetData(getNamedDataSlot("cloud-agents-retry-after"), "")
+  threadSetData(getNamedDataSlot("cloud-agents-error-code"), "")
   threadSetData(getNamedDataSlot("cloud-agents-throttle-charged"), "")
 }
 
@@ -373,6 +374,18 @@ pub func setRetryAfterSeconds(seconds: in Int): Unit {
 /// The seconds stamped by `setRetryAfterSeconds` for this request, "" when none.
 pub func currentRetryAfterText(): String {
   return slotText("cloud-agents-retry-after")
+}
+
+/// Stamp the machine-readable `code` of the refusal the auth middleware is about to answer (for example
+/// `handoff_token_expired`, `no_model_credential`). `refusalResponse` adds it to the error body as `code`, beside the
+/// existing `message`, so an integrator need not match message wording. Cleared at the start of every request.
+pub func setErrorCode(code: in String): Unit {
+  threadSetData(getNamedDataSlot("cloud-agents-error-code"), code)
+}
+
+/// The code stamped by `setErrorCode` for this request, "" when none.
+pub func currentErrorCode(): String {
+  return slotText("cloud-agents-error-code")
 }
 
 func slotText(name: in String): String {

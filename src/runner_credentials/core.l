@@ -371,14 +371,27 @@ pub func needsRepoCredential(mode: in String, profileGrants: in slice[String]): 
 /// being delivered as `GITHUB_TOKEN` (so no GitHub token from the vault may be).
 /// `requireApp`: the user's own GitHub token never reaches a runner. `profileGrants`: the
 /// profile's named grants (used in `profile` mode).
+///
+/// `source` is where the run's MODEL access comes from: "" for the vault (every existing caller), or `org_proxy`
+/// (`modelSourceOrgProxy`) for a run that reaches its organisation's key only through the model proxy
+/// (docs/org-model-credentials.md 2.4). The `org_proxy` rule comes FIRST and holds in every mode, `legacy` and
+/// `all` included: only a name an organisation may store (`CloudAgents.OrgModelCredentials.storableNames`) that is
+/// also one of the harness's own model credentials, and never a GitHub name, whatever the mode would allow.
 pub func credentialAllowed(
   mode: in String,
   harness: in String,
   name: in String,
   appTokenInUse: in Bool,
   requireApp: in Bool,
-  profileGrants: in slice[String]
+  profileGrants: in slice[String],
+  source: in String
 ): Bool {
+  if source == modelSourceOrgProxy {
+    if isGitHubCredentialName(name) or isReservedCredentialName(name) {
+      return false
+    }
+    return contains(orgProxyStorableNames(), name) and contains(modelCredentialNames(harness), name)
+  }
   if isGitHubCredentialName(name) and (appTokenInUse or requireApp) {
     return false
   }
@@ -391,6 +404,12 @@ pub func credentialAllowed(
     return contains(profileGrants, name)
   }
   return true
+}
+
+/// The names an organisation may store for the model proxy: a copy of `CloudAgents.OrgModelCredentials.storableNames`,
+/// which cannot be imported here (it imports this package). A test pins the two lists equal.
+pub func orgProxyStorableNames(): slice[String] {
+  return ["ANTHROPIC_API_KEY", "GEMINI_API_KEY"]
 }
 
 /// The credentials a run is handed, from what the vault returned: `names` and `values`
@@ -423,6 +442,13 @@ pub record CredSelection {
   pub values: slice[String]
 }
 
+/// Choose the credentials a run is handed (see the notes on `isReservedCredentialName` above for the reserved names).
+///
+/// `source` is "" for the ordinary vault delivery (a name and a value per credential, as always) or `org_proxy` for
+/// a run that uses its organisation's key through the model proxy (docs/org-model-credentials.md 2.4). With
+/// `org_proxy` the function returns NAMES ONLY: `names` are the names the organisation has stored, no value is read
+/// (`values` is ignored, and the result's `values` is empty), and the kept names are the run's SCOPE, the key names
+/// its proxy token may use. Nothing it keeps is put in a container's environment.
 pub func selectCredentials(
   observer: in Bool,
   mode: in String,
@@ -431,24 +457,28 @@ pub func selectCredentials(
   values: in slice[String],
   appTokenInUse: in Bool,
   requireApp: in Bool,
-  profileGrants: in slice[String]
+  profileGrants: in slice[String],
+  source: in String
 ): CredSelection
-  requires: names.length == values.length
+  requires: source == modelSourceOrgProxy or names.length == values.length
 {
   var keptNames: slice[String] = []
   var keptValues: slice[String] = []
+  val namesOnly = source == modelSourceOrgProxy
   var i = 0
   while i < names.length {
     val allowed = if isReservedCredentialName(names[i]) {
       false
-    } else if observer {
+    } else if observer and not namesOnly {
       contains(modelCredentialNames(harness), names[i])
     } else {
-      credentialAllowed(mode, harness, names[i], appTokenInUse, requireApp, profileGrants)
+      credentialAllowed(mode, harness, names[i], appTokenInUse, requireApp, profileGrants, source)
     }
     if allowed {
       keptNames = keptNames.append(names[i])
-      keptValues = keptValues.append(values[i])
+      if not namesOnly {
+        keptValues = keptValues.append(values[i])
+      }
     }
     i = i + 1
   }
@@ -606,7 +636,7 @@ pub func renewalDecision(
   }
   val offered: slice[String] = [repoCredentialName]
   val blank: slice[String] = [""]
-  val kept = selectCredentials(false, mode, harness, offered, blank, false, false, grantedNames)
+  val kept = selectCredentials(false, mode, harness, offered, blank, false, false, grantedNames, "")
   if kept.names.length == 0 or not contains(grantedNames, repoCredentialName) {
     return renewalRefused(403, "not_permitted", "this run's credential policy does not grant it a GitHub token", 0)
   }

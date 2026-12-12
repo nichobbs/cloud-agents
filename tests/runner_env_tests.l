@@ -119,7 +119,7 @@ func handedEnv(
   val base = baseRunnerEnvs("p", "https://github.com/o/r", "main", harness, "m", "", "s")
   val withToken = withRepoToken(base, appToken)
   val chosen = CloudAgents.RunnerCredentials.selectCredentials(
-    observer, mode, harness, vaultNames, vaultValues, appToken.length > 0, requireApp, grants
+    observer, mode, harness, vaultNames, vaultValues, appToken.length > 0, requireApp, grants, ""
   )
   return withCredentialEnvs(withToken, chosen.names, chosen.values)
 }

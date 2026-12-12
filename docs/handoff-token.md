@@ -204,7 +204,12 @@ first 12 characters appear in no stored row.
 # Mint (owner or admin of the organisation, or the operator token). The secret is in the response once.
 curl -sS -X POST "$API/api/orgs/$ORG/handoff-tokens" -H "Authorization: Bearer $CALLER" \
   -H 'Content-Type: application/json' -d '{"label":"rangefinder prod","ttlDays":30}'
-# {"token":{"id":"...","label":"...","expiresAt":"..."},"secret":"rf_..."}
+# {"token":{"id":"...","label":"...","expiresAt":"...","useOrgModelCredentials":false},"secret":"rf_..."}
+
+# Mint a token whose runs use the organisation's stored model key through the model proxy (docs/org-model-credentials.md).
+# The flag is fixed at mint: to change it, mint a new token and revoke this one.
+curl -sS -X POST "$API/api/orgs/$ORG/handoff-tokens" -H "Authorization: Bearer $CALLER" \
+  -H 'Content-Type: application/json' -d '{"label":"rangefinder prod","ttlDays":30,"useOrgModelCredentials":true}'
 
 # List (no values) and revoke
 curl -sS "$API/api/orgs/$ORG/handoff-tokens" -H "Authorization: Bearer $CALLER"
@@ -217,14 +222,16 @@ new token cannot read the old token's sessions; overlap the two for as long as r
 
 ## Residuals
 
-- **No vault model credentials.** Vault credentials are per user and a token is no user, so a run it starts receives
+- **No vault model credentials (a token without the opt-in).** Vault credentials are per user and a token is no user, so a run it starts receives
   no vault model API key (the repository credential can still come from the organisation's GitHub App). Until
   organisation-level model credentials exist, such a run needs another source for its harness credentials. This is
-  the main follow-up before the token is useful end to end. The design is `docs/org-model-credentials.md` (not built):
+  the main follow-up before the token is useful end to end. The answer is `docs/org-model-credentials.md` (built; mint the token with `"useOrgModelCredentials": true`):
   an organisation owner or admin stores the key, a token is minted with an immutable opt-in flag, and a **model proxy**
   injects the key per request so the agent never holds it (decided: the first harnesses are `claude` and
-  `antigravity`). Once built, revoking a token will also stop the model access of a run already in flight, at its next
-  model request; today a revoked token does not affect a run already running.
+  `antigravity`). Revoking such a token also stops the model access of a run already in flight, at its next
+  model request. A send for such a token with no stored key for the session's harness is refused at once, 409 with
+  `"code":"no_model_credential"` (also `model_proxy_not_configured`, `model_harness_unsupported`, `model_harness_gated`), and a send
+  over the daily run caps is 429 `"code":"throttled"`; a token without the flag behaves as it always did.
 - A token cannot set a session profile, so a run gets the default egress policy and no profile grants.
 - Organisation owners do not see a token's sessions in the UI; they are readable only through the token.
 - The per-token cap counts session creations only. There is no cap on messages sent (each starts a run, behind the

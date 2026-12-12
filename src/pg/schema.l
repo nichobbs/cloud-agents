@@ -78,12 +78,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0025_tenant_model_credentials", statements = tenantModelCredentialStatements()),
     PgMigration(version = "0026_grant_model_source", statements = grantModelSourceStatements()),
     PgMigration(version = "0027_run_model_tokens", statements = runModelTokenStatements()),
-    PgMigration(version = "0028_model_caps", statements = modelCapStatements())
+    PgMigration(version = "0028_model_caps", statements = modelCapStatements()),
+    PgMigration(version = "0029_handoff_token_org_model", statements = handoffTokenOrgModelStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0028_model_caps"
+  return "0029_handoff_token_org_model"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1714,5 +1715,34 @@ func modelCapStatements(): slice[String] {
     "CREATE INDEX run_credential_grants_org_proxy_tenant ON public.run_credential_grants (tenant_id, occurred_at) " +
       "WHERE model_source = 'org_proxy'",
     runModelTokenGuardFn("CREATE OR REPLACE", true)
+  ]
+}
+
+/// Migration 0029: the opt-in flag of a hand-off token (docs/org-model-credentials.md sections 2.4 and 4, PR 6).
+/// `use_org_model_credentials` says that the runs of this token's sessions may use the organisation's stored
+/// model key THROUGH THE MODEL PROXY (never delivered to the run). It is set only when the token is minted and is
+/// IMMUTABLE after: to change it, mint a new token and revoke the old one. Every existing token reads false, which
+/// is today's behaviour (no model credential).
+///
+/// The immutability is enforced twice. By privilege: the service role's UPDATE on `handoff_tokens` (the whole table
+/// since 0021) is replaced by a column-level UPDATE on the two columns the code ever updates, `last_used_at` and
+/// `revoked_at`, so a bug or an injected statement cannot flip the flag, move a token to another organisation or
+/// extend its life. And by a trigger, which also refuses a change to the flag from the owner role, so a
+/// maintenance statement cannot do it either (a token is not rewritten into another kind of token). The trigger
+/// guards the flag only: the owner may still correct the other columns by hand, as the tests and operators do.
+/// The startup self-check enforces the narrowed privilege.
+func handoffTokenOrgModelStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.handoff_tokens ADD COLUMN use_org_model_credentials boolean NOT NULL DEFAULT false",
+    "REVOKE UPDATE ON public.handoff_tokens FROM cloudagents_app",
+    "GRANT UPDATE (last_used_at, revoked_at) ON public.handoff_tokens TO cloudagents_app",
+    "CREATE FUNCTION public.handoff_tokens_guard() RETURNS trigger LANGUAGE plpgsql " +
+      "SET search_path = pg_catalog, public AS $fn$ BEGIN " +
+      "IF NEW.use_org_model_credentials IS DISTINCT FROM OLD.use_org_model_credentials THEN " +
+      "RAISE EXCEPTION 'handoff_tokens: use_org_model_credentials is fixed when the token is minted' " +
+      "USING ERRCODE = 'check_violation'; END IF; " +
+      "RETURN NEW; END $fn$",
+    "CREATE TRIGGER handoff_tokens_guard BEFORE UPDATE ON public.handoff_tokens FOR EACH ROW " +
+      "EXECUTE FUNCTION public.handoff_tokens_guard()"
   ]
 }

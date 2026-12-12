@@ -186,7 +186,7 @@ test "migrations 0026 and 0027 are recorded once, and 0028 has since become the 
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0028_model_caps", "0028 is the latest migration")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0029_handoff_token_org_model", "0029 is the latest migration")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0026_grant_model_source'"), "1", "0026 once")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0027_run_model_tokens'"), "1", "0027 once")
 }

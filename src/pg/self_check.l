@@ -174,6 +174,29 @@ pub func check(conn: in DbConnection): Result[Unit, String] {
         provisionHint()
     )
   }
+  // Hand-off tokens (migration 0021, narrowed by 0029): the service role may update only `last_used_at` and
+  // `revoked_at`, and never delete or truncate. A grant of UPDATE on the table as a whole, or on any other
+  // column, would let a compromised service role flip a token's opt-in to the organisation's model key
+  // (`use_org_model_credentials`, fixed at mint), move it to another organisation or extend its life
+  // (docs/org-model-credentials.md 2.4).
+  var handoffIdentity = ""
+  for column in ["id", "tenant_id", "created_by", "token_hash", "label", "created_at", "expires_at", "use_org_model_credentials"] {
+    handoffIdentity = handoffIdentity + " OR has_column_privilege(current_user, to_regclass('public.handoff_tokens'), '" + column + "', 'UPDATE')"
+  }
+  val handoffBad = match one(conn, "SELECT COALESCE(has_table_privilege(current_user, to_regclass('public.handoff_tokens'), 'UPDATE') OR " + "has_table_privilege(current_user, to_regclass('public.handoff_tokens'), 'DELETE') OR " + "has_table_privilege(current_user, to_regclass('public.handoff_tokens'), 'TRUNCATE')" + handoffIdentity + ", false)::text AS bad")? {
+    case Some(r) -> flag(r, "bad")
+    case None -> false
+  }
+  if handoffBad {
+    return Err(
+      error = "service role '" + name + "' can DELETE, TRUNCATE or UPDATE the identity columns of public.handoff_tokens; " +
+        "it may update only last_used_at and revoked_at " +
+        "(REVOKE UPDATE, DELETE, TRUNCATE ON public.handoff_tokens FROM " +
+        name +
+        ", then GRANT UPDATE (last_used_at, revoked_at) ON public.handoff_tokens)" +
+        provisionHint()
+    )
+  }
   val want = CloudAgents.Pg.Schema.latestVersion()
   val have = match one(conn, "SELECT coalesce(max(version), '') AS v FROM public.schema_migrations") {
     case Ok(Some(r)) -> Db.dbGetString(r, "v")

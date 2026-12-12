@@ -1,6 +1,6 @@
 # Organisation model credentials (design)
 
-Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage), 2 (routes and audit), 3 (grant record and run tokens), 4 (caps) and 5 (the proxy) are built, see "Build status" in section 4. The runner image and entrypoint changes of section 2.11.3 (recommendations 1 to 4, and the Gemini trust and auth pins) are built; see "Implemented" under 2.11.3. The proxy is built (PR 5, see "Build status") but inert until the start path (PR 6) mints tokens. It
+Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage), 2 (routes and audit), 3 (grant record and run tokens), 4 (caps), 5 (the proxy) and 6 (selection and the opt-in flag) are built, see "Build status" in section 4. The runner image and entrypoint changes of section 2.11.3 (recommendations 1 to 4, and the Gemini trust and auth pins) are built; see "Implemented" under 2.11.3. The proxy is built (PR 5) and the start path that mints its tokens is built (PR 6, migration 0029; see "Build status"), so an opted-in hand-off token now runs end to end, pending the live checks listed under PR 6. It
 closes the main residual in `docs/handoff-token.md` ("No vault model credentials") so that a run started with an
 `rf_` hand-off token (`docs/rangefinder-handoff.md`) works end to end, **without the agent ever holding the
 organisation's key**: the key stays in the database and a new model proxy injects it per request (section 2.11).
@@ -1064,6 +1064,59 @@ new migrations are `0025` or later); take the next free number if another lands 
   - **Not run in the build environment:** a real provider, a real harness image (`claude`, `gemini`, `antigravity`) sending
     its first request through the proxy, and the API image build of `model-auth` (the Dockerfile downloads the compiler
     at build time). They are the manual end-to-end step before PR 6 turns the path on.
+
+- **PR 6 (selection and the opt-in flag): built.** Migration `0029_handoff_token_org_model`: `handoff_tokens.use_org_model_credentials
+  boolean NOT NULL DEFAULT false`. **Naming:** the design above calls the column `org_model_credentials`; the build uses
+  `use_org_model_credentials` (column and `HandoffTokenInfo.useOrgModelCredentials`) and `useOrgModelCredentials` in the mint request and in the
+  token JSON, so the name says what it does. **Immutable at mint (decision Q3), enforced twice:** the service role's table-level
+  `UPDATE` on `handoff_tokens` is replaced by a column-level `UPDATE (last_used_at, revoked_at)` (the only two columns the store
+  ever updates), and the trigger `handoff_tokens_guard` refuses any change of the flag even by the owner role. The startup
+  self-check fails if the service role holds table `UPDATE`, `DELETE` or `TRUNCATE` on the table again, or column `UPDATE` on `id`,
+  `tenant_id`, `created_by`, `token_hash`, `label`, `created_at`, `expires_at` or the flag. The trigger guards the flag only (not the
+  other columns) because tests and operators legitimately move `expires_at` as the owner. **Mint:** `POST /api/orgs/{id}/handoff-tokens`
+  accepts `"useOrgModelCredentials": true` (owner, admin or the operator, exactly as a token without it); a missing or `false` flag mints
+  the token it always did, and a non-boolean value is refused as a malformed body. The list and the mint response show the flag, and
+  the `handoff_token_create` audit target gains ` model:org_proxy` only when it is set.
+  **Selection (pure `CloudAgents.OrgModelSelection`, store glue `CloudAgents.OrgProxyStart`):** a run is an org-proxy run when
+  its owner is a hand-off token's synthetic user, the token row (read by tenant) carries the flag and is live. Then, in order:
+  an unsupported harness is `model_harness_unsupported` (only `claude`, `gemini` and `antigravity` are routed, Q6); `antigravity`
+  is `model_harness_gated` unless `CLOUD_AGENTS_ORG_PROXY_ANTIGRAVITY=1`; an unset or unusable proxy base URL
+  (`CLOUD_AGENTS_MODEL_PROXY_ANTHROPIC_URL` for `claude`, `..._GOOGLE_URL` for the Google harnesses) is
+  `model_proxy_not_configured`; no stored key for the harness (a key stored for another harness is no key) is
+  `no_model_credential`. All four are 409 and none falls back to a vault key. Then the two daily run caps
+  (`checkRunCaps(tenant, user, false)`): a verdict, or a count that cannot be read (fail closed), is 429 `throttled`. Only key
+  NAMES are read (`listNames`); nothing in this path decrypts a key. **`RunnerCredentials.selectCredentials` gained a `source`:**
+  `org_proxy` returns names only (never a value) in every mode, drops GitHub, reserved and other harnesses' names, and the
+  vault source (`""`) is unchanged. **Start (`createRunnerContainer`):** freeze gate, then the plan (and its caps), then the vault
+  fetch WITHOUT any model key, then (after the repository credential is resolved) `OrgProxyStart.mintAndRecord`: the `mrt_` token
+  is minted (35 minutes, bound to the session, run, harness and provider) and the grant row is recorded with `model_source =
+  org_proxy` on the BASE row only (names: what was delivered plus the token's scope); if the grant cannot be recorded the token
+  is revoked (`start_failed`) and the run does not start, and if the container cannot be created the run's token is revoked
+  the same way. The environment then has every model variable removed and the proxy's added (`claude`: `ANTHROPIC_BASE_URL`,
+  `ANTHROPIC_AUTH_TOKEN=<token>`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, never `ANTHROPIC_API_KEY`; `gemini` and
+  `antigravity`: `GOOGLE_GEMINI_BASE_URL`, `GEMINI_API_KEY=<token>`), and the proxy's host is appended to an existing `NO_PROXY`.
+  A refusal at start is recorded as a `runner_credentials` failure with the reason of the code, never a value.
+  **Early refusal at send time (Q4):** `HandoffHandlers.requestRefusal`, after its freeze checks and before the 404 for a
+  missing session, asks the same plan for a send to a session of a flagged token and answers 409 (`no_model_credential`,
+  `model_proxy_not_configured`, `model_harness_unsupported`, `model_harness_gated`) or 429 (`throttled`), recorded as an
+  `auth_failure` (mechanism `handoff_token`; reason `no_model_credential`, `throttled` or `not_allowed`). A token without the flag
+  is asked nothing beyond reading its own flag. **Error `code`:** a refusal body may now carry `"code"` beside `message` and
+  `detail`: the hand-off 401s (`handoff_token_expired`, `handoff_token_revoked`, `handoff_minter_inactive`), 403s
+  (`handoff_route_not_allowed`, `frozen`), 429s (`session_cap`, `throttled`, `auth_throttled`) and the four 409 codes above.
+  It is added only when a code is stamped, so every other refusal is byte for byte what it was; other 401, 403 and 429
+  responses do not carry a code yet. **The Antigravity switch** is the single named setting
+  `CLOUD_AGENTS_ORG_PROXY_ANTIGRAVITY` (exactly `1` turns it on; off by default, so an opted-in `antigravity` run is
+  refused). Turn it on only after the live check passes: the genuine Antigravity CLI, run from a real `antigravity` runner
+  image with `GOOGLE_GEMINI_BASE_URL` pointing at the Google proxy listener and a run token as `GEMINI_API_KEY`, completes a
+  prompt, and the proxy's log shows the request arriving with the token (and the key injected upstream). `docs/runner-credentials.md`
+  ("Turning the Antigravity route on") has the steps. **Not verified here:** a real Docker host, a real provider and a real
+  harness image sending its first request through the proxy; whether the Claude CLI accepts a plain `http://` base URL
+  (the Caddy listener is plain http on the internal network); `docker/delegate-task.sh` passing the proxy variables on to a
+  delegated Claude run (`pass_env` for `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`,
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`; `docker/` was out of this PR's scope). Pinned by `tests/org_model_selection_tests.l`
+  (pure) and `tests/org_proxy_start_tests.l` (live Postgres: the flag, its immutability, the plan matrix, mint then record, a
+  failing grant revoking the token, the caps, the early 409 and 429 through the real `admitRequest`, the freeze refusal coming first,
+  and a token without the flag unchanged); the `docker_manager` glue itself needs a Docker host.
 
 Ordering rules, and why:
 

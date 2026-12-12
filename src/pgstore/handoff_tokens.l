@@ -25,6 +25,7 @@ import CloudAgents.RunModelTokens
 import CloudAgents.Db
 import CloudAgents.Crypto
 import CloudAgents.Handoff
+import CloudAgents.OrgModelSelection
 
 /// A hand-off token as listed. Times are epoch-millisecond text ("" for none); the value is never
 /// part of it.
@@ -38,6 +39,10 @@ pub record HandoffTokenInfo {
   /// Epoch-millisecond text, on the database's clock.
   pub expiresAt: String
   pub expired: Bool
+  /// Whether the runs of this token's sessions may use the organisation's stored model key through the model proxy
+  /// (docs/org-model-credentials.md 2.4). Fixed when the token is minted and never changed: the service role cannot
+  /// update the column and a trigger refuses it (migration 0029).
+  pub useOrgModelCredentials: Bool
 }
 
 /// A newly created token. The raw token exists only here.
@@ -93,7 +98,8 @@ func tokenCols(): String {
     "COALESCE(" + CloudAgents.Pg.msOut("last_used_at") + ", '') AS last_used_at, " +
     "CASE WHEN revoked_at IS NULL THEN '0' ELSE '1' END AS revoked, " +
     CloudAgents.Pg.msOut("expires_at") + " AS expires_at, " +
-    "CASE WHEN expires_at <= now() THEN '1' ELSE '0' END AS expired"
+    "CASE WHEN expires_at <= now() THEN '1' ELSE '0' END AS expired, " +
+    "CASE WHEN use_org_model_credentials THEN '1' ELSE '0' END AS use_org_model"
 }
 
 func toInfo(r: in DbRow): HandoffTokenInfo {
@@ -105,7 +111,8 @@ func toInfo(r: in DbRow): HandoffTokenInfo {
     lastUsedAt = col(r, "last_used_at"),
     revoked = col(r, "revoked") == "1",
     expiresAt = col(r, "expires_at"),
-    expired = col(r, "expired") == "1"
+    expired = col(r, "expired") == "1",
+    useOrgModelCredentials = col(r, "use_org_model") == "1"
   )
 }
 
@@ -121,6 +128,16 @@ func liveWhere(): String {
 /// organisation already holds `maxLive` live tokens (not revoked, not expired).
 pub func createHandoffToken(
   tenantId: in String, createdBy: in String, label: in String, ttlDays: in Int, maxLive: in Int
+): Result[HandoffCreate, CloudAgents.Db.DbError] {
+  return createHandoffTokenWith(tenantId, createdBy, label, ttlDays, maxLive, false)
+}
+
+/// `createHandoffToken` with the opt-in flag: when `useOrgModelCredentials` is true the token's runs may use the
+/// organisation's stored model key through the model proxy (docs/org-model-credentials.md 2.4). The flag is written
+/// by this INSERT and by nothing else: it is immutable afterwards. The caller has authorised the mint (an owner or
+/// admin of the organisation, or the operator), exactly as for a token without the flag.
+pub func createHandoffTokenWith(
+  tenantId: in String, createdBy: in String, label: in String, ttlDays: in Int, maxLive: in Int, useOrgModelCredentials: in Bool
 ): Result[HandoffCreate, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
@@ -140,8 +157,8 @@ pub func createHandoffToken(
   }
   val raw = CloudAgents.Handoff.tokenPrefix + newId().replace("-", "") + newId().replace("-", "")
   val id = newId()
-  val params: slice[String] = [id, tenantId, createdBy, hashHandoffToken(raw), label, toString(ttlDays)]
-  CloudAgents.PgStore.ex(u, "INSERT INTO handoff_tokens (id, tenant_id, created_by, token_hash, label, expires_at) " + "VALUES (@p0, @p1, @p2, @p3, @p4, now() + @p5::integer * interval '1 day')", params)?
+  val params: slice[String] = [id, tenantId, createdBy, hashHandoffToken(raw), label, toString(ttlDays), if useOrgModelCredentials { "true" } else { "false" }]
+  CloudAgents.PgStore.ex(u, "INSERT INTO handoff_tokens (id, tenant_id, created_by, token_hash, label, expires_at, use_org_model_credentials) " + "VALUES (@p0, @p1, @p2, @p3, @p4, now() + @p5::integer * interval '1 day', @p6::boolean)", params)?
   val rows = CloudAgents.PgStore.q(u, "SELECT " + tokenCols() + " FROM handoff_tokens WHERE id = @p0", [id])?
   CloudAgents.PgStore.commit(u)?
   return Ok(
@@ -261,4 +278,34 @@ pub func stateById(tenantId: in String, tokenId: in String): Result[String, Clou
     return Ok(value = "unknown")
   }
   return Ok(value = col(rows[0], "state"))
+}
+
+/// What the start path and admission need to decide whether a hand-off token's run uses the organisation's model key
+/// (`CloudAgents.OrgModelSelection.optIn`): whether the token `tokenId` of `tenantId` exists, its immutable opt-in flag,
+/// and its state (`live`, `revoked`, `expired` or `minter_inactive`, the same rules and clock as `stateById`). One
+/// plain SELECT in the token's own tenant: it writes nothing and returns no secret.
+pub func optInRow(tenantId: in String, tokenId: in String): Result[CloudAgents.OrgModelSelection.TokenOptInRow, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(
+    u,
+    "SELECT CASE WHEN t.use_org_model_credentials THEN '1' ELSE '0' END AS flag, " +
+      "CASE WHEN t.revoked_at IS NOT NULL THEN 'revoked' " +
+      "WHEN t.expires_at <= now() THEN 'expired' " +
+      "WHEN t.created_by <> @p1 AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.tenant_id = t.tenant_id " +
+      "AND m.user_id = t.created_by AND NOT m.suspended AND m.role IN ('owner', 'admin')) THEN 'minter_inactive' " +
+      "ELSE 'live' END AS state FROM handoff_tokens t WHERE t.id = @p0 AND t.tenant_id = @p2",
+    [tokenId, CloudAgents.Handoff.operatorMinter, tenantId]
+  )?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length.toInt() == 0 {
+    return Ok(value = CloudAgents.OrgModelSelection.noTokenRow())
+  }
+  return Ok(
+    value = CloudAgents.OrgModelSelection.TokenOptInRow(
+      found = true, flag = col(rows[0], "flag") == "1", state = col(rows[0], "state")
+    )
+  )
 }

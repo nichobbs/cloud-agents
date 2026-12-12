@@ -163,6 +163,14 @@ pub func isHandoffUserId(userId: in String): Bool {
   return userId.startsWith("handoff:") and userId.length > 8
 }
 
+/// The hand-off token id inside a synthetic owner `handoff:<id>`, or "" for any other user id.
+pub func tokenIdOfUserId(userId: in String): String {
+  if not isHandoffUserId(userId) {
+    return ""
+  }
+  return userId.substring(8, userId.length.toInt() - 8)
+}
+
 // ─── The branch ──────────────────────────────────────────────────────────────
 func isDigit(c: in Int): Bool {
   return c >= 48 and c <= 57
@@ -363,6 +371,14 @@ pub func isAllowedRoute(r: in HandoffRoute): Bool {
 pub func isCreateRoute(r: in HandoffRoute): Bool {
   return match r {
     case HtCreateSession -> true
+    case _ -> false
+  }
+}
+
+/// Whether the route sends a message to a session (the one that starts a run).
+pub func isSendRoute(r: in HandoffRoute): Bool {
+  return match r {
+    case HtSendMessage -> true
     case _ -> false
   }
 }

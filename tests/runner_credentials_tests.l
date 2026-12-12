@@ -143,7 +143,7 @@ val vaultNames: slice[String] = [
 func delivered(mode: in String, harness: in String, appToken: in Bool, requireApp: in Bool, grants: in slice[String]): slice[String] {
   var acc: slice[String] = []
   for n in vaultNames {
-    if credentialAllowed(mode, harness, n, appToken, requireApp, grants) {
+    if credentialAllowed(mode, harness, n, appToken, requireApp, grants, "") {
       acc = acc.append(n)
     }
   }
@@ -443,7 +443,7 @@ test "selectCredentials never injects a reserved name, even one the vault still 
     false, "legacy", "claude",
     ["ANTHROPIC_API_KEY", "BASH_ENV", "LD_PRELOAD", "GITHUB_TOKEN"],
     ["a", "b", "c", "d"],
-    false, false, []
+    false, false, [], ""
   )
   assertEqualInt(sel.names.length.toInt(), 2, "the two reserved names are dropped")
   assertEqual(sel.names[0], "ANTHROPIC_API_KEY", "first kept")
@@ -541,9 +541,9 @@ test "a tenant's requireTokens withholds the vault GITHUB_TOKEN while other cred
   val names: slice[String] = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]
   val values: slice[String] = ["a", "g"]
   // The caller ORs the deployment switch with the tenant flag; no App token is in use here.
-  val withFlag = selectCredentials(false, "legacy", "claude", names, values, false, true, [])
+  val withFlag = selectCredentials(false, "legacy", "claude", names, values, false, true, [], "")
   assertEqualInt(withFlag.names.length.toInt(), 1, "only the model key remains")
   assertEqual(withFlag.names[0], "ANTHROPIC_API_KEY", "the vault GITHUB_TOKEN is withheld")
-  val without = selectCredentials(false, "legacy", "claude", names, values, false, false, [])
+  val without = selectCredentials(false, "legacy", "claude", names, values, false, false, [], "")
   assertEqualInt(without.names.length.toInt(), 2, "without the flag both pass")
 }
