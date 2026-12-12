@@ -1,6 +1,6 @@
 # Organisation model credentials (design)
 
-Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage), 2 (routes and audit) and 3 (grant record and run tokens) are built, see "Build status" in section 4. The runner image and entrypoint changes of section 2.11.3 (recommendations 1 to 4, and the Gemini trust and auth pins) are built; see "Implemented" under 2.11.3. The proxy is not built. It
+Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage), 2 (routes and audit), 3 (grant record and run tokens), 4 (caps) and 5 (the proxy) are built, see "Build status" in section 4. The runner image and entrypoint changes of section 2.11.3 (recommendations 1 to 4, and the Gemini trust and auth pins) are built; see "Implemented" under 2.11.3. The proxy is built (PR 5, see "Build status") but inert until the start path (PR 6) mints tokens. It
 closes the main residual in `docs/handoff-token.md` ("No vault model credentials") so that a run started with an
 `rf_` hand-off token (`docs/rangefinder-handoff.md`) works end to end, **without the agent ever holding the
 organisation's key**: the key stays in the database and a new model proxy injects it per request (section 2.11).
@@ -1019,6 +1019,51 @@ new migrations are `0025` or later); take the next free number if another lands 
   `model_proxy_*` names stay with PR 5. Settings: `CLOUDAGENTS_HANDOFF_MAX_RUNS_PER_TOKEN_PER_DAY`,
   `CLOUDAGENTS_ORG_MODEL_MAX_RUNS_PER_ORG_PER_DAY`, `CLOUDAGENTS_MODEL_PROXY_MAX_REQUESTS_PER_RUN`. Review suggestion #1463 is
   done (`finishCancelledRun` logs a failed model-token revoke, never the token or its hash); #1465 is not (see the PR).
+- **PR 5 (the model proxy): built, and inert until PR 6.** `deploy/model-proxy/Caddyfile` (a stock `caddy:2`: `forward_auth`
+  to `model-auth` on every request, `flush_interval -1`, the upstream pinned, a 32 MiB body cap, an access log that holds no
+  header and no query, a local 404 for `HEAD /api/hello`); `CloudAgents.ModelAuth` (`src/handlers/model_auth.l`), run as
+  `dotnet CloudAgents.dll --model-auth` (the API image, port 8090, `GET /authorize` and `GET /healthz`, a thin adapter in
+  `src/main.l`); the services `model-proxy` and `model-auth` and the internal `model_control` network in both compose files
+  (`model-proxy` on `agent_egress`, `runner_full`, `egress_out` and `model_control`; `model-auth` on `default` and
+  `model_control`, no published port, no runner network); `CloudAgents.ModelProxy` additions (`frontSecretOk`,
+  `probeHeaderNames`, `scopeAllows`, `isGuessCode`, the codes `source_throttled`, `minter_inactive`, `unavailable`);
+  `HandoffTokens.stateById`; the audit actions `model_proxy_first_use` and `model_proxy_refused`, the reasons `expired`,
+  `revoked`, `no_model_credential` and `model_credential_unreadable`, and the mechanism `model_proxy_token`. `model-auth` is the
+  one reader of `modelCredentialValue` besides the store (`tests/model_auth_pin_tests.l` and the updated
+  `tests/org_model_credential_pin_tests.l` pin that, and that no print, record or body mentions the key variable); it
+  decrypts per request with no cache and returns the key in one response header, `X-Model-Upstream-Key`, with
+  `Cache-Control: no-store`, which Caddy renames onto the upstream request (`x-api-key` or `x-goog-api-key`) while the
+  runner's own credential is stripped. Checked by `scripts/check-model-proxy.sh` (CI job `model-proxy`: the repo's
+  Caddyfile against a stub `model-auth` and a stub upstream that records what reaches it: the key arrives and the token does
+  not, refusals are provider-shaped and stop at the proxy, a mid-run revoke ends the run, SSE is unbuffered, the body cap,
+  the path and header allowlists, an agent-supplied Host, a redirect not followed, the log holds no header, the agent
+  network cannot reach `model-auth`) and by `tests/model_auth_live_tests.l` (the real decision against Postgres: valid, wrong
+  provider or scope, unknown, revoked, expired, over the per-run cap, the first-use re-check with daily caps, a missing,
+  deleted or undecryptable key, the kill switch, a revoked hand-off token, the audit rows, parallel callers). Differences from
+  the text above:
+  - **The key is resolved before the caps (step 5 before step 6).** A request that cannot be given a key never claims the
+    token's first use or takes a slot, so `model_proxy_first_use` is exactly the first accepted request and a run stuck
+    on a missing key does not burn its request cap.
+  - **401 or 403 for a token that is no good.** An unknown or malformed token is 401 and charged to the source (the
+    per-source throttle, `docs/auth-throttle.md`); a genuine token whose run is over (revoked, expired, wrong run) is 403
+    and is not charged. The table in 2.11.8 and the prose of step 4 disagreed; this is the reading that keeps a run that
+    ended from throttling its own container's address.
+  - **Header probing.** Caddy cannot list header names and the web library hands over a header by name, so `model-auth`
+    probes a fixed list (`probeHeaderNames`: the credential headers, `cookie`, `upgrade`, the method override and the
+    `x-amz-*` names Bedrock clients send). An unlisted header is not refused by `model-auth`; it is not a credential
+    either, since the upstream request carries only the injected key and Caddy deletes `Authorization`, `Cookie`,
+    `Proxy-Authorization` and the forwarding headers. A repeated header collapses to one value in the web library, which
+    is harmless for the same reason.
+  - **The front secret is not given to the API.** The API gets only the two base URLs, set (with `${VAR:+...}`) when the
+    secret is set. `model-auth` and `model-proxy` get the secret and the API's `ENCRYPTION_KEY` goes to `model-auth` only.
+  - **Checked by hand, not in CI:** the real `--model-auth` server (a host process on a scratch Postgres 16) behind the real Caddyfile
+    with a stub upstream: a seeded run token got the stored key injected as `x-api-key` and the stub saw no `Authorization`,
+    the SSE stream arrived unbuffered, an unknown token, a wrong path, an agent `x-api-key`, a cookie and `HEAD /api/hello`
+    were answered as designed with one `Content-Type` header, and the key appeared in no log line. This is what found that
+    `jsonResp` adds a second `Content-Type` header (a refusal now uses `Web.json`).
+  - **Not run in the build environment:** a real provider, a real harness image (`claude`, `gemini`, `antigravity`) sending
+    its first request through the proxy, and the API image build of `model-auth` (the Dockerfile downloads the compiler
+    at build time). They are the manual end-to-end step before PR 6 turns the path on.
 
 Ordering rules, and why:
 

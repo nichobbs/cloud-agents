@@ -129,8 +129,8 @@ import json, sys
 label, cfg = sys.argv[1], json.loads(sys.argv[2])
 svcs = cfg["services"]
 members = sorted(n for n, sv in svcs.items() if "agent_egress" in (sv.get("networks") or {}))
-if members != ["callback-gateway", "egress-proxy"]:
-    print(f"BAD ({label}): agent_egress members are {members}, want [callback-gateway, egress-proxy]", file=sys.stderr); sys.exit(1)
+if members != ["callback-gateway", "egress-proxy", "model-proxy"]:
+    print(f"BAD ({label}): agent_egress members are {members}, want [callback-gateway, egress-proxy, model-proxy]", file=sys.stderr); sys.exit(1)
 print(f"ok ({label}): agent_egress members {members}; proxy image {svcs['egress-proxy']['image']}")
 PYEOF
   then FAIL=1; fi
@@ -174,7 +174,7 @@ done
 # networks, and the shared `default` bridge must be on neither side: the API names the restricted
 # (internal) and the full-policy (non-internal) networks, the proxy allows exactly those plus `none`
 # (and parses the very value the compose file passes, so a value the proxy would refuse at start fails
-# here), and the full network has no member but the callback-only gateway: no API, postgres, proxy.
+# here), and the full network has no member but the callback-only gateway and the model proxy: no API, postgres, Docker proxy.
 echo "== runner networks =="
 for entry in "docker-compose.yml:$json_std" "docker-compose.coolify.yml:$json_coolify"; do
   label="${entry%%:*}"; json="${entry#*:}"
@@ -211,8 +211,8 @@ rf = nets.get("runner_full") or bad("no runner_full network")
 if rf.get("name") != full or rf.get("internal"):
     bad("runner_full name=%r internal=%r vs api CLOUD_AGENTS_FULL_NETWORK=%r (must be non-internal)" % (rf.get("name"), rf.get("internal"), full))
 members = sorted(n for n, sv in cfg["services"].items() if "runner_full" in (sv.get("networks") or {}))
-if members != ["callback-gateway"]:
-    bad("runner_full members are %s, want [callback-gateway] only" % members)
+if members != ["callback-gateway", "model-proxy"]:
+    bad("runner_full members are %s, want [callback-gateway, model-proxy] only" % members)
 print("ok (%s): runners join %r (restricted, internal) or %r (full, only the gateway on it); proxy allows %s, never default" % (label, restricted, full, sorted(allowed)))
 PYEOF
   then FAIL=1; fi
@@ -252,6 +252,74 @@ for forbidden in ("ports",):
     if proxy.get(forbidden):
         bad("docker-proxy must not publish ports")
 print("ok (%s): socket only on docker-proxy, api non-root, docker_control = %s" % (label, members))
+PYEOF
+  then FAIL=1; fi
+done
+
+# Model proxy topology (docs/org-model-credentials.md section 2.11, docs/runner-isolation.md "Model proxy"):
+# `model-proxy` (stock caddy:2) is the only service a runner reaches that can ask for a key, and it asks
+# `model-auth` (the API image, `--model-auth`) over an internal network nothing else is on. `model-auth`
+# decrypts organisation keys, so it must be on no runner network and publish no port; `model-proxy` has no
+# database, no Docker socket and no capabilities; the two share the front secret and nothing else.
+echo "== model proxy topology =="
+for entry in "docker-compose.yml:$json_std" "docker-compose.coolify.yml:$json_coolify"; do
+  label="${entry%%:*}"; json="${entry#*:}"
+  if ! python3 - "$label" "$json" <<'PYEOF'
+import json, sys
+label, cfg = sys.argv[1], json.loads(sys.argv[2])
+svcs, nets = cfg["services"], cfg["networks"]
+def bad(msg):
+    print("BAD (%s): %s" % (label, msg), file=sys.stderr); sys.exit(1)
+def envdict(svc):
+    env = svcs[svc].get("environment") or {}
+    if isinstance(env, list):
+        env = dict(e.split("=", 1) for e in env if "=" in e)
+    return env
+for name in ("model-proxy", "model-auth"):
+    if name not in svcs:
+        bad("no %s service" % name)
+mp, ma = svcs["model-proxy"], svcs["model-auth"]
+if sorted(mp.get("networks") or {}) != ["agent_egress", "egress_out", "model_control", "runner_full"]:
+    bad("model-proxy networks are %s, want agent_egress, egress_out, model_control, runner_full" % sorted(mp.get("networks") or {}))
+if sorted(ma.get("networks") or {}) != ["default", "model_control"]:
+    bad("model-auth networks are %s, want default and model_control only (never a runner network)" % sorted(ma.get("networks") or {}))
+control = sorted(n for n, sv in svcs.items() if "model_control" in (sv.get("networks") or {}))
+if control != ["model-auth", "model-proxy"]:
+    bad("model_control members are %s, want [model-auth, model-proxy]" % control)
+if not nets["model_control"].get("internal"):
+    bad("model_control must be internal")
+for name, sv in (("model-proxy", mp), ("model-auth", ma)):
+    if sv.get("ports"):
+        bad("%s must not publish ports" % name)
+    if "ALL" not in (sv.get("cap_drop") or []) or "no-new-privileges:true" not in (sv.get("security_opt") or []):
+        bad("%s must drop all capabilities and set no-new-privileges" % name)
+if mp.get("image") != "caddy:2":
+    bad("model-proxy must be the stock caddy:2 image, got %r" % mp.get("image"))
+if any("docker.sock" in str(v) for v in (mp.get("volumes") or []) + (ma.get("volumes") or [])):
+    bad("the model proxy services must not mount the Docker socket")
+if str(ma.get("user", "")).split(":")[0] in ("", "0", "root"):
+    bad("model-auth must run as a non-root user, got %r" % ma.get("user"))
+if list(ma.get("command") or []) != ["--model-auth"]:
+    bad("model-auth must run the API image with --model-auth, got %r" % ma.get("command"))
+mpe, mae, ape = envdict("model-proxy"), envdict("model-auth"), envdict("api")
+if "CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET" not in mpe or "CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET" not in mae:
+    bad("model-proxy and model-auth must both be given the front secret")
+if "CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET" in ape:
+    bad("the API does not need the front secret and must not get it")
+for forbidden in ("ENCRYPTION_KEY", "CLOUD_AGENTS_API_TOKEN", "CLOUD_AGENTS_MAINTENANCE_TOKEN", "CLOUD_AGENTS_PG_OWNER_PASSWORD"):
+    if forbidden in mpe:
+        bad("model-proxy must not hold %s" % forbidden)
+for forbidden in ("CLOUD_AGENTS_API_TOKEN", "CLOUD_AGENTS_MAINTENANCE_TOKEN", "CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY"):
+    if forbidden in mae:
+        bad("model-auth must not hold %s" % forbidden)
+if "postgres://cloudagents_app:" not in str(mae.get("LYRIC_CONFIG_DB_CONNECTION_URL", "")):
+    bad("model-auth must use the service role, never the owner")
+if "cloudagents_owner" in str(mae):
+    bad("model-auth must not be given the owner role")
+for var in ("CLOUD_AGENTS_MODEL_PROXY_ANTHROPIC_URL", "CLOUD_AGENTS_MODEL_PROXY_GOOGLE_URL"):
+    if var not in ape:
+        bad("api must carry %s" % var)
+print("ok (%s): model-proxy on %s, model-auth on %s, model_control internal with %s" % (label, sorted(mp["networks"]), sorted(ma["networks"]), control))
 PYEOF
   then FAIL=1; fi
 done

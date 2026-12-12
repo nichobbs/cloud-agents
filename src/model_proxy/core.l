@@ -17,13 +17,15 @@
 //!
 //! The list of passing headers and Google paths is a starting point to be confirmed against captured
 //! traffic when the proxy service lands (section 2.11.6); extending it is a change to the tables here.
-//! Nothing calls this package from a route or a run yet (docs/org-model-credentials.md section 4, PR 3).
+//! `CloudAgents.ModelAuth` (the model proxy's authorisation service, PR 5) is the caller: it applies these
+//! tables to each request Caddy's `forward_auth` hands it. Nothing sends a run to the proxy yet (PR 6).
 @runtime_checked
 package CloudAgents.ModelProxy
 
 import Std.Core
 import CloudAgents.RunModelTokens
 import CloudAgents.Streaming
+import CloudAgents.Text
 
 /// The longest request target accepted, in bytes (the Docker proxy's bound).
 pub func maxTargetBytes(): Int {
@@ -354,6 +356,15 @@ pub func refusal(code: in String): Refusal {
   if code == "throttled" {
     return refusalOf(429, "this run has used its share of the organisation's model access", false, 3600)
   }
+  if code == "source_throttled" {
+    return refusalOf(429, "too many requests with an unknown model proxy token from this source", true, 60)
+  }
+  if code == "minter_inactive" {
+    return refusalOf(403, "the person who minted the hand-off token for this run is no longer an owner or admin", false, 3600)
+  }
+  if code == "unavailable" {
+    return refusalOf(503, "the model proxy could not check this request, try again shortly", true, 5)
+  }
   if code == "no_model_credential" {
     return refusalOf(503, "no model key is stored for this organisation", true, 30)
   }
@@ -367,6 +378,51 @@ pub func refusal(code: in String): Refusal {
     return refusalOf(403, "this query is not available through the model proxy", false, 0)
   }
   return refusalOf(403, "this request is not allowed through the model proxy", false, 0)
+}
+
+// ─── The authorisation service's own rules ───────────────────────────────────
+/// The response header `model-auth` returns the organisation's key in; Caddy renames it onto the upstream request
+/// (`copy_headers X-Model-Upstream-Key>x-api-key`) and nothing else ever carries it.
+pub func upstreamKeyHeader(): String {
+  return "X-Model-Upstream-Key"
+}
+
+/// The shortest front secret `model-auth` accepts (docs/org-model-credentials.md 2.11.2).
+pub func frontSecretMinLength(): Int {
+  return 32
+}
+
+/// Whether the secret Caddy presented is the configured one: the configured secret must be at least
+/// `frontSecretMinLength` characters (an unset or short one authorises nothing), and the comparison is constant time.
+pub func frontSecretOk(configured: in String, presented: in String): Bool {
+  if configured.length.toInt() < frontSecretMinLength() {
+    return false
+  }
+  return CloudAgents.Text.constantTimeEquals(presented, configured)
+}
+
+/// The header names `model-auth` looks for on the request Caddy forwards (the web server hands over a header by
+/// name, not the list of names): the credential headers and the headers `forbiddenHeaders` and the policy refuse.
+/// `x-forwarded-*` is not probed because Caddy sets those itself on the subrequest; Caddy replaces the agent's
+/// own, so the agent's value never reaches `model-auth` or the upstream.
+pub func probeHeaderNames(): slice[String] {
+  return [
+    "authorization", "x-api-key", "x-goog-api-key", "api-key", "proxy-authorization", "cookie", "x-goog-user-project",
+    "forwarded", "x-real-ip", "x-http-method-override", "te", "expect", "upgrade", "x-amz-security-token",
+    "x-amz-date", "x-amz-content-sha256", "x-amz-target"
+  ]
+}
+
+/// Whether the key names in a token's stored scope (the JSON array text of `scopeJson`) include `name`.
+pub func scopeAllows(scopeText: in String, name: in String): Bool {
+  return name.length.toInt() > 0 and scopeText.contains("\"" + name + "\"")
+}
+
+/// Whether a refusal code is a failed guess at a credential, the kind charged to the request's source
+/// (an unknown token, or a value that is not shaped like one). A genuine token whose run is over, a missing
+/// header or a refused route is not.
+pub func isGuessCode(code: in String): Bool {
+  return code == "unauthenticated" or code == "bad_credential"
 }
 
 func googleStatusWord(status: in Int): String {

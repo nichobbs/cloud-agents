@@ -201,6 +201,19 @@ database; the check above, or a first session, is how to catch it.
 Containers created before the proxy existed lack its label and are refused: remove them once with
 the host's Docker (`docker ps -aq --filter name=session- | xargs -r docker rm -f`).
 
+## Model proxy (inert until the start path lands)
+
+Two more services, `model-proxy` (a stock `caddy:2`) and `model-auth` (the API image run as `--model-auth`), are the model
+proxy of `docs/org-model-credentials.md` section 2.11: the first asks the second about every model request and injects the
+organisation's key, so a run holds only a per-run token. Set `CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET` (at least 32 characters,
+`openssl rand -hex 32`) in the environment variables tab to switch it on; unset, `model-auth` refuses every request. It is
+inert until the start path mints run tokens, so adding it changes no run. `model-auth` uses the same `ENCRYPTION_KEY`,
+`ENCRYPTION_KEY_PREVIOUS` and `CLOUD_AGENTS_PG_APP_PASSWORD` as the API (it connects as the service role, never the owner) and sits on
+the `default` and internal `model_control` networks only, with no published port; `model-proxy` joins the two runner networks.
+Both are `exclude_from_hc` like the other helper services. To rotate the front secret, change it and redeploy: both services
+are recreated together (`docs/secret-rotation.md`). Check it after a deploy with `docker compose logs model-auth` (a banner
+says whether it will authorise anything) and `scripts/check-model-proxy.sh` on a Docker host.
+
 ## Runner base images
 
 `docker-compose.coolify.yml` can build these directly (`claude-code-base`,

@@ -1,6 +1,6 @@
 //! Offline pins for the organisation model key routes (docs/org-model-credentials.md sections 2.2,
-//! 2.3 and 2.8): no API code decrypts the table (the model proxy's authorisation service is the one
-//! reader), the three routes are registered exactly once with the right methods, the hand-off
+//! 2.3 and 2.8): no API code decrypts the table (the model proxy's authorisation service, src/handlers/model_auth.l,
+//! is the one reader), the three routes are registered exactly once with the right methods, the hand-off
 //! allowlist and the CSRF rule treat them as they must, the audit actions exist and are named, and
 //! the pure name and message rules never echo input. No database needed.
 @test_module
@@ -66,21 +66,24 @@ func occurrences(text: in String, needle: in String): Int {
 }
 
 // ─── Nothing in the API decrypts this table ──────────────────────────────────
-test "only the store itself mentions modelCredentialValue: no handler, route or run path decrypts an organisation key" {
+test "only the store and the model proxy's authorisation service mention modelCredentialValue: no handler, route or run path decrypts an organisation key" {
   val files = filesUnder("src", 0)
   assertTrue(files.length.toInt() > 50, "the source tree is listed")
   var offenders = ""
   var i = 0
   while i < files.length.toInt() {
     val path = files[i]
-    if not path.endsWith("pgstore/tenant_model_credentials.l") {
+    // The store is the definition; `handlers/model_auth.l` (CloudAgents.ModelAuth, the `--model-auth` mode) is the one
+    // deliberate reader. tests/model_auth_pin_tests.l pins that it never logs or returns the value anywhere else.
+    val allowed = path.endsWith("pgstore/tenant_model_credentials.l") or path.endsWith("handlers/model_auth.l")
+    if not allowed {
       if textOf(path).contains("modelCredentialValue") {
         offenders = offenders + " " + path
       }
     }
     i = i + 1
   }
-  assertEqual(offenders, "", "files calling modelCredentialValue (the model proxy's authorisation service is the only allowed reader, and it lands with the proxy)")
+  assertEqual(offenders, "", "files calling modelCredentialValue (the store and src/handlers/model_auth.l are the only allowed ones)")
 }
 
 test "only the schema, the store and the re-encryption target mention the table or its ciphertext column" {
