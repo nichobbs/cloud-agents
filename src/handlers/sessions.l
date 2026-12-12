@@ -1591,7 +1591,14 @@ func finishCancelledRun(id: in String, sc: in CloudAgents.Pg.TenantScope): Resul
   // more API access in the meantime (best-effort; the run's end clears it too).
   val _ = CloudAgents.SessionStore.invalidateCallbackToken(id, sc)
   // So does the run's model proxy token, if it had one (docs/org-model-credentials.md 2.11.4).
-  val _ = CloudAgents.PgStore.RunModelTokens.revokeForSession(sc.tenantId, id, CloudAgents.RunModelTokens.reasonCancel)
+  // A failed revoke is logged (never the token or its hash) rather than dropped: the token then lives until the
+  // run's end revokes it or its 35-minute expiry, and the proxy refuses a run that is no longer RUNNING (#1463).
+  match CloudAgents.PgStore.RunModelTokens.revokeForSession(sc.tenantId, id, CloudAgents.RunModelTokens.reasonCancel) {
+    case Ok(_) -> ()
+    case Err(e) -> println(
+      "WARNING: could not revoke the model proxy token of cancelled session " + id + ": " + CloudAgents.Db.dbErrorMessage(e)
+    )
+  }
   // Capture the active run's id BEFORE finishSessionRuns marks it
   // 'cancelled', so the completion webhook can carry the real run id rather
   // than an empty one (#258). Best-effort: on a lookup miss/error we skip

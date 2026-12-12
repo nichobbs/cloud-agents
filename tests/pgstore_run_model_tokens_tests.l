@@ -182,11 +182,11 @@ func count(r: in Result[Int, CloudAgents.Db.DbError]): Int {
 }
 
 // ─── The tables ──────────────────────────────────────────────────────────────
-test "migrations 0026 and 0027 are recorded once, and 0027 is the latest" {
+test "migrations 0026 and 0027 are recorded once, and 0028 has since become the latest" {
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0027_run_model_tokens", "0027 is the latest migration")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0028_model_caps", "0028 is the latest migration")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0026_grant_model_source'"), "1", "0026 once")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0027_run_model_tokens'"), "1", "0027 once")
 }

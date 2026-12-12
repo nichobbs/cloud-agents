@@ -390,6 +390,12 @@ the digest only when set), the global `run_model_tokens` table (migration `0027`
 store `CloudAgents.PgStore.RunModelTokens`, and revocation at run end, takeover, cancel, the freeze sweep and hand-off token
 revoke. Nothing mints a token or reads the proxy rules yet (PRs 5 and 6), so no run changes. A new place that clears the
 callback token must also call `RunModelTokens.revokeForSession`.
+PR 4 (caps) is in, also not wired: migration `0028` (two partial indexes on `run_credential_grants`; the token guard
+trigger now makes `first_used_at`/`last_used_at` the database clock), the pure `CloudAgents.ModelCaps` (settings parsers,
+`capReached`/`capExceeded`, `runCapVerdict`) and `CloudAgents.PgStore.ModelCaps` (counts of base `org_proxy` grant rows over
+24 hours, `claimFirstUse`, the atomic `takeRequestSlot`). Soft caps 200 runs per hand-off token and 500 per organisation per
+day, 1000 requests per run (`CLOUDAGENTS_HANDOFF_MAX_RUNS_PER_TOKEN_PER_DAY`, `CLOUDAGENTS_ORG_MODEL_MAX_RUNS_PER_ORG_PER_DAY`,
+`CLOUDAGENTS_MODEL_PROXY_MAX_REQUESTS_PER_RUN`); the call order for PRs 5 and 6 is in the store's header.
 
 Source files use `.l` extension. Entry point is `func main(): Unit` in the appropriate package.
 

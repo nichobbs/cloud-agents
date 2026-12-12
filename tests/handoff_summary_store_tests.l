@@ -250,7 +250,7 @@ test "migration 0023 creates the outcome table with forced row-level security an
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0027_run_model_tokens", "0027 is the latest")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0028_model_caps", "0028 is the latest")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0023_handoff_push_outcomes'", []), "1", "recorded once")
   assertEqual(
     ownerScalar("SELECT (relrowsecurity AND relforcerowsecurity)::text AS v FROM pg_class WHERE oid = 'public.handoff_push_outcomes'::regclass", []),

@@ -881,7 +881,7 @@ new migrations are `0025` or later); take the next free number if another lands 
 | 1 | Pure core and storage | `0025_tenant_model_credentials` |
 | 2 | Management routes and audit | none |
 | 3 | Grant record and run tokens | `0026_grant_model_source`, `0027_run_model_tokens` |
-| 4 | Caps | `0028_grant_counts_index` |
+| 4 | Caps | `0028_model_caps` |
 | 5 | **The model proxy** (service, compose, checks) | none |
 | 6 | **Selection and the opt-in flag** (the start-path wiring) | `0029_handoff_token_org_model` |
 | 7 | Frontend and docs | none |
@@ -987,6 +987,38 @@ new migrations are `0025` or later); take the next free number if another lands 
   `revokeForTenant`) join the list of reasons; the revocation reaches a run by session (`revokeForSession`), not by run number,
   because the three run-end places know the session and a session has one running run at a time; the self-check and
   `tests/credential_grants_tests.l`'s migration count (now five migrations touch `run_credential_grants`) were updated.
+- **PR 4 (caps): built.** Migration `0028_model_caps`: two **partial** indexes on `run_credential_grants` over only the rows the
+  caps count (`WHERE model_source = 'org_proxy'`): `(tenant_id, user_id, occurred_at)` for the per-hand-off-token count and
+  `(tenant_id, occurred_at)` for the per-organisation count (the single index named in 2.7 cannot serve a range scan by
+  organisation, and a partial one adds nothing to the write path of ordinary runs); no new privilege, the table stays `INSERT` and
+  `SELECT` only. The same migration replaces the `run_model_tokens_guard` function so that `first_used_at` and `last_used_at`
+  are the **database clock** whenever they change, whatever the caller writes (as `revoked_at` already was; review suggestion
+  #1464). Pure: `CloudAgents.ModelCaps` (`src/model_caps/core.l`): the three settings parsers (`runsPerTokenPerDayFrom`
+  1 to 5000 else 200, `runsPerOrgPerDayFrom` 1 to 20000 else 500, `requestsPerRunFrom` 1 to 100000 else 1000; plain digits
+  only, so blank, signed, fractional, zero, over the ceiling or malformed all give the default), `capState` (`below`, `at`,
+  `over`), `capReached` (the start path's question: the count of runs already started has used the cap, so 199 allows the 200th
+  and 200 refuses the 201st), `capExceeded` (the proxy's question, where the count already includes the run's own grant row:
+  defined as `capReached(count - 1)` so the two cannot disagree), `requestCapReached`, `runCapVerdict` (`""`, `token` or `org`,
+  the token judged first, the per-token cap applying only to a hand-off token's synthetic user) and `refusalMessage`. A cap that
+  is not positive refuses everything. Store: `CloudAgents.PgStore.ModelCaps` (`src/pgstore/model_caps.l`): the three setting
+  readers (`runsPerTokenPerDayCap`, `runsPerOrgPerDayCap`, `requestsPerRunCap`), `countRunsForUser`/`countRunsForTenant` (and
+  `...Within(hours)`: base grant rows with `model_source = 'org_proxy'`, never a `request_secret`, `app_token_renewal` or
+  `handoff_push` row, in the last 24 hours by the database's `now()`, the tenant named in every WHERE), `checkRunCaps` /
+  `checkRunCapsWith` (both counts and the verdict, `Err` on a failed count so the caller fails closed), `claimFirstUse` (true
+  for exactly one caller, ever: one `UPDATE ... WHERE first_used_at IS NULL` on a live token) and `takeRequestSlot` (one
+  `UPDATE ... SET request_count = request_count + 1 WHERE live AND request_count < cap RETURNING`; row locking makes parallel
+  callers queue and re-test, so the counter never passes the cap and moves by one as the guard trigger requires; the outcome is
+  `taken`, `cap`, `revoked`, `expired` or `unknown`). **Not wired:** the start path and the proxy do not call any of it yet. **How
+  PR 6 and PR 5 call it** (also in the package's header): the start path (PR 6, and admission for the 429) calls `checkRunCaps(
+  tenantId, userId, false)` after the freeze gate and before the grant row is written, refusing on `Err` or a non-empty verdict
+  with `refusalMessage` (429, `auth_failure`, mechanism `handoff_token`, reason `throttled`); the proxy (PR 5) calls
+  `claimFirstUse(token)` and, only when it answers true, `checkRunCaps(tenantId, userId, true)` (refusing and revoking with
+  `run_cap` on `Err` or a verdict), then `takeRequestSlot(token, requestsPerRunCap())` on every request, refusing anything but
+  `taken` (`cap` is the 429 with `x-should-retry: false`). `claimFirstUse` must precede the first `takeRequestSlot`, which never
+  sets `first_used_at`. No audit `Action`, `Reason` or `Mechanism` was added: `throttled` and `handoff_token` exist, and the
+  `model_proxy_*` names stay with PR 5. Settings: `CLOUDAGENTS_HANDOFF_MAX_RUNS_PER_TOKEN_PER_DAY`,
+  `CLOUDAGENTS_ORG_MODEL_MAX_RUNS_PER_ORG_PER_DAY`, `CLOUDAGENTS_MODEL_PROXY_MAX_REQUESTS_PER_RUN`. Review suggestion #1463 is
+  done (`finishCancelledRun` logs a failed model-token revoke, never the token or its hash); #1465 is not (see the PR).
 
 Ordering rules, and why:
 
