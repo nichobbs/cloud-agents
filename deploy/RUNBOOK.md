@@ -25,6 +25,15 @@ containers managed by `docker-compose.yml`:
 - **postgres** — the Postgres database (`pg_data` volume); see "Postgres".
 - **maintenance** — calls the API's maintenance endpoints on a schedule
   (`deploy/maintenance.sh`); see "Maintenance poller".
+- **model-proxy** and **model-auth** — the model proxy (`docs/org-model-credentials.md` 2.11,
+  `docs/runner-isolation.md` "Model proxy"): a stock Caddy that asks `model-auth` (the API image run as
+  `--model-auth`) about every model request and injects the organisation's key, so a run never holds it. Set
+  `CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET` (shared by those two, not the API) to switch it on; **inert until the start path
+  mints run tokens**, so deploying it changes no run. `model-auth` is on `default` (Postgres) and the internal `model_control`
+  network only, and decrypts keys with `ENCRYPTION_KEY`. Check it with `docker compose ps model-proxy model-auth`,
+  `docker compose logs model-auth` (one `AUDIT model_proxy` line per decision, never a key or token) and
+  `scripts/check-model-proxy.sh`. If the proxy misbehaves, unset the front secret and recreate both: `model-auth` then refuses
+  every request and no run is affected while the start path is not wired.
 
 A one-shot **migrate** container applies the Postgres schema on every
 deploy and exits before the API starts.

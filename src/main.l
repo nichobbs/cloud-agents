@@ -28,6 +28,8 @@ import CloudAgents.PgStore.HandoffTokens
 import CloudAgents.Handoff
 import CloudAgents.HandoffHandlers
 import CloudAgents.OrgModelCredentialHandlers
+import CloudAgents.ModelAuth
+import CloudAgents.ModelProxy
 import CloudAgents.HandoffSummaryHandlers
 import CloudAgents.HandoffPushDocker
 import CloudAgents.PgStore.Reencrypt
@@ -3290,6 +3292,118 @@ impl Web.Handler for RouteOAuthRefresh {
   }
 }
 
+
+// ─── The model proxy's authorisation service (`--model-auth`) ────────────────
+// docs/org-model-credentials.md 2.11.1 and 2.11.5. A separate, two-route server in the API image: Caddy's
+// `forward_auth` calls `GET /authorize` for every model request and `model-proxy`'s healthcheck calls
+// `GET /healthz`. No AuthMiddleware (no user is signed in; the front secret is the credential), no other route.
+// The decision is `CloudAgents.ModelAuth.authorizeRequest`; this only reads the request and writes the response.
+
+/// The `forward_auth` subrequest as `CloudAgents.ModelAuth.AuthInput`.
+func modelAuthInputOf(req: in Web.Request): CloudAgents.ModelAuth.AuthInput {
+  val provider = headerOf(req, "X-Model-Provider")
+  var present: slice[String] = []
+  for name in CloudAgents.ModelProxy.probeHeaderNames() {
+    if headerOf(req, name).length.toInt() > 0 {
+      present = present.append(name)
+    }
+  }
+  val credentialName = CloudAgents.ModelProxy.credentialHeader(provider)
+  return CloudAgents.ModelAuth.AuthInput(
+    frontSecret = headerOf(req, "X-Front-Secret"),
+    provider = provider,
+    method = headerOf(req, "X-Forwarded-Method"),
+    uri = headerOf(req, "X-Forwarded-Uri"),
+    credential = headerOf(req, credentialName),
+    presentHeaders = present
+  )
+}
+
+/// The response for an outcome: 200 with the key in one header and `Cache-Control: no-store`, or the refusal in the
+/// provider's error shape with `x-should-retry` and (when positive) an integer `retry-after`.
+pub func modelAuthResponse(o: in CloudAgents.ModelAuth.ModelAuthOutcome): Web.Response {
+  if o.allowed {
+    val ok = Web.withResponseHeader(Web.text(200, ""), CloudAgents.ModelProxy.upstreamKeyHeader(), o.upstreamKey)
+    return Web.withResponseHeader(ok, "Cache-Control", "no-store")
+  }
+  // `Web.json`, not the API's own JSON helper: that one adds a second Content-Type header, and an SDK parsing a provider error reads it.
+  var resp = Web.json(o.status, o.body)
+  resp = Web.withResponseHeader(resp, "X-Content-Type-Options", "nosniff")
+  resp = Web.withResponseHeader(resp, "Cache-Control", "no-store")
+  resp = Web.withResponseHeader(resp, "x-should-retry", if o.shouldRetry { "true" } else { "false" })
+  if o.retryAfterSeconds > 0 {
+    resp = Web.withResponseHeader(resp, "retry-after", toString(o.retryAfterSeconds))
+  }
+  return resp
+}
+
+record RouteModelAuthorize {
+}
+
+impl Web.Handler for RouteModelAuthorize {
+  func handle(req: in Web.Request): Web.Response {
+    // The source the throttle and the audit rows use: the address Caddy replaced X-Forwarded-For with.
+    CloudAgents.Auth.setRequestMeta(headerOf(req, "X-Forwarded-For"), headerOf(req, "User-Agent"))
+    return modelAuthResponse(CloudAgents.ModelAuth.authorizeRequest(modelAuthInputOf(req)))
+  }
+}
+
+record RouteModelAuthHealth {
+}
+
+impl Web.Handler for RouteModelAuthHealth {
+  func handle(req: in Web.Request): Web.Response {
+    val problem = CloudAgents.ModelAuth.healthProblem()
+    if problem.length.toInt() > 0 {
+      println("WARNING: model-auth unhealthy: " + problem)
+      return jsonResp(503, "{\"status\":\"unhealthy\"}")
+    }
+    return jsonResp(200, "{\"status\":\"ok\"}")
+  }
+}
+
+/// Serve `--model-auth`: the authorisation service for the model proxy, on `--port` or
+/// LYRIC_CONFIG_WEB_SERVER_PORT (default 8090). Refuses to start without Postgres, as the API does.
+func runModelAuth(args: in StringArray): Unit {
+  match CloudAgents.Pg.Startup.checkServiceRole() {
+    case Ok(_) -> ()
+    case Err(m) -> {
+      println("FATAL: Postgres self-check failed: " + m)
+      Env.Exit(1)
+      return
+    }
+  }
+  println(CloudAgents.SourceThrottle.banner())
+  for line in CloudAgents.Crypto.keyBannerLines(envText("ENCRYPTION_KEY"), envText("ENCRYPTION_KEY_PREVIOUS")) {
+    println(line)
+  }
+  println(CloudAgents.ModelAuth.startupBanner(envText(CloudAgents.ModelAuth.frontSecretVar)))
+  var router = Web.create()
+  router = Web.addGet(router, "/authorize", RouteModelAuthorize())
+  router = Web.addGet(router, "/healthz", RouteModelAuthHealth())
+  var portStr = ""
+  var idx = 1
+  while idx < getStringArrayLength(args) {
+    if getStringArrayValue(args, idx) == "--port" and idx + 1 < getStringArrayLength(args) {
+      portStr = getStringArrayValue(args, idx + 1)
+    }
+    idx = idx + 1
+  }
+  if DotNetString.IsNullOrEmpty(portStr) {
+    portStr = envText("LYRIC_CONFIG_WEB_SERVER_PORT")
+  }
+  if DotNetString.IsNullOrEmpty(portStr) {
+    portStr = "8090"
+  }
+  if not isValidPort(portStr) {
+    println("WARNING: '" + portStr + "' is not a valid TCP port (1-65535); using 8090")
+    portStr = "8090"
+  }
+  Env.SetEnvironmentVariable("LYRIC_CONFIG_WEB_SERVER_PORT", portStr)
+  println("Starting the model proxy authorisation service on port " + portStr + "...")
+  Web.start(router)
+}
+
 // pub: dist/CloudAgents.Native/Program.cs (a separate assembly) calls into
 // this entry point directly (global::CloudAgents.Program.main()). Without
 // pub this is package-private per Lyric's documented visibility rules
@@ -3314,6 +3428,12 @@ pub func main(): Unit {
       return
     }
     Env.Exit(CloudAgents.PgStore.Reencrypt.runCommand(hasFlag(cmdArgs, "--dry-run"), limitArg))
+    return
+  }
+  // `--model-auth` serves the model proxy's authorisation service instead of the API
+  // (docs/org-model-credentials.md 2.11.1).
+  if hasFlag(cmdArgs, "--model-auth") {
+    runModelAuth(cmdArgs)
     return
   }
   // Refuse to serve without Postgres, or under a role that could bypass

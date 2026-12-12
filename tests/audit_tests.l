@@ -26,7 +26,7 @@ func hostileEvent(): SecurityEvent {
 // ─── The action set ──────────────────────────────────────────────────────────
 test "the action set is closed, named uniquely and round-trips through parseAction" {
   val all = allActions()
-  assertEqualInt(all.length.toInt(), 35, "every action is listed (update this count with the set)")
+  assertEqualInt(all.length.toInt(), 37, "every action is listed (update this count with the set)")
   var i = 0
   while i < all.length.toInt() {
     val name = actionName(all[i])
@@ -75,6 +75,14 @@ test "outcomes, reasons and mechanisms have fixed names" {
   assertEqual(reasonName(RsThrottled), "throttled", "throttled")
   assertEqual(reasonName(RsFrozen), "frozen", "frozen")
   assertEqual(reasonName(RsMinterInactive), "minter_inactive", "a hand-off token whose minter left")
+  assertEqual(reasonName(RsExpired), "expired", "a run model token past its expiry")
+  assertEqual(reasonName(RsRevoked), "revoked", "a revoked run model token")
+  assertEqual(reasonName(RsNoModelCredential), "no_model_credential", "no stored organisation key")
+  assertEqual(reasonName(RsModelCredentialUnreadable), "model_credential_unreadable", "a stored key that cannot be decrypted")
+  assertEqual(actionName(ActModelProxyFirstUse), "model_proxy_first_use", "model_proxy_first_use")
+  assertEqual(actionName(ActModelProxyRefused), "model_proxy_refused", "model_proxy_refused")
+  assertEqual(mechanismName(MechModelProxyToken), "model_proxy_token", "the run model token mechanism")
+  assertEqual(mechanismName(parseMechanism("model_proxy_token")), "model_proxy_token", "model_proxy_token parses back")
   assertEqual(actionName(ActAuthThrottled), "auth_throttled", "auth_throttled")
   assertEqual(reasonName(RsNone), "", "no reason")
   assertEqual(mechanismName(parseMechanism("operator_token")), "operator_token", "operator_token")

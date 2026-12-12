@@ -329,6 +329,22 @@ network mode and DNS: everything else comes from the proxy. A cloned repository'
 trusted unless the session says so (`CLOUD_AGENTS_REPO_MCP_TRUST`, a profile opt-in,
 `docker/repo-mcp-trust.sh`).
 
+**Model proxy** (`docs/org-model-credentials.md` section 2.11, build plan PR 5; **inert until the start path, PR 6,
+mints run tokens**): `model-proxy` (stock `caddy:2`, `deploy/model-proxy/Caddyfile`, :8081 Anthropic and :8082 Google) asks
+`model-auth` (`dotnet bin/CloudAgents.dll --model-auth`, `src/handlers/model_auth.l`, `CloudAgents.ModelAuth`, port 8090,
+on `default` and the internal `model_control` network, no runner network, no published port) about EVERY request with
+`forward_auth`. `model-auth` runs the pure policy (`CloudAgents.ModelProxy`), the token lifecycle, the PR 4 caps and
+`modelCredentialValue`, then answers with the key in one `X-Model-Upstream-Key` header, which Caddy renames to `x-api-key` /
+`x-goog-api-key` while the runner's own credential is stripped. **`model-auth` is the only caller of `modelCredentialValue`
+besides the store** (`tests/org_model_credential_pin_tests.l`, `tests/model_auth_pin_tests.l`): it decrypts per request with no
+cache, and the key never reaches a print, a record, an error or a body. The key is resolved BEFORE the caps (so
+`model_proxy_first_use` is the first accepted request); an unknown or malformed token is a 401 charged to the source, a genuine
+token whose run is over is a 403 and is not. `CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET` (at least 32 characters, shared by the two
+services, never given to the API) unset means `model-auth` refuses everything. Audit: `model_proxy_first_use` and
+`model_proxy_refused` (`docs/security-events.md`). `scripts/check-model-proxy.sh` (CI job `model-proxy`) runs the Caddyfile against
+stubs; `tests/model_auth_live_tests.l` runs the decision against Postgres; a real provider and a real harness image have not
+been run through it.
+
 **Secret rotation** (`docs/secret-rotation.md` is the inventory of every static secret and the runbooks):
 the operator and maintenance tokens each accept a current and a `_PREVIOUS` value (constant-time against
 both, the audit actor says `operator:previous` / `maintenance:previous`, the previous value is never wider

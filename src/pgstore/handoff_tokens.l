@@ -233,9 +233,32 @@ pub func resolveHandoffTokenState(raw: in String): Result[HandoffResolution, Clo
 /// The statement behind `resolveHandoffTokenState`: `@p0` the token hash, `@p1` the `created_by`
 /// label of a token the operator minted. `state` is `revoked`, `expired`, `minter_inactive` or `live`.
 func resolveSql(): String {
+  return stateSelect() + "WHERE t.token_hash = @p0"
+}
+
+/// The select shared by `resolveSql` and `stateById`: the row's id, tenant, minter and its state. Ends with a
+/// space so a WHERE clause can follow.
+func stateSelect(): String {
   return "SELECT t.id AS id, t.tenant_id AS tenant_id, t.created_by AS created_by, " + "CASE WHEN t.revoked_at IS NOT NULL THEN 'revoked' " +
     "WHEN t.expires_at <= now() THEN 'expired' " +
     "WHEN t.created_by <> @p1 AND NOT EXISTS (SELECT 1 FROM memberships m WHERE m.tenant_id = t.tenant_id " +
     "AND m.user_id = t.created_by AND NOT m.suspended AND m.role IN ('owner', 'admin')) THEN 'minter_inactive' " +
-    "ELSE 'live' END AS state FROM handoff_tokens t WHERE t.token_hash = @p0"
+    "ELSE 'live' END AS state FROM handoff_tokens t "
+}
+
+/// The state of the hand-off token `tokenId` of `tenantId` by its id (not its secret), for the model proxy's
+/// per-request check that the token a run belongs to still stands (docs/org-model-credentials.md 2.11.5 step 5):
+/// `live`, `revoked`, `expired`, `minter_inactive` (the same rules, on the same clock, as `resolveHandoffTokenState`)
+/// or `unknown` for no such token in that tenant. A plain SELECT: it writes nothing, not even `last_used_at`.
+pub func stateById(tenantId: in String, tokenId: in String): Result[String, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, stateSelect() + "WHERE t.id = @p0 AND t.tenant_id = @p2", [tokenId, CloudAgents.Handoff.operatorMinter, tenantId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length.toInt() == 0 {
+    return Ok(value = "unknown")
+  }
+  return Ok(value = col(rows[0], "state"))
 }

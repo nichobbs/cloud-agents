@@ -59,6 +59,12 @@ add:
   `/api/maintenance/*` (which the public Caddyfiles hide), postgres or any other
   service. Needs Caddy 2.6 or later for the gateway; `deploy/Caddyfile.coolify` uses
   `trusted_proxies` and `{client_ip}` and so needs Caddy 2.7 or later;
+- `model-proxy`, a stock `caddy:2` (`deploy/model-proxy/Caddyfile`, `docs/org-model-credentials.md` 2.11), is the third member
+  of the restricted network and, like the callback gateway, is on the full runner network too. It is the only agent-network
+  service that reaches a model provider with an organisation's key, and it reaches the providers itself (it is on `egress_out`):
+  a restricted run never needs the squid allowlist for a model host when it uses the proxy. It is **inert until the start path
+  mints run tokens**, so today it changes no run's egress. It asks `model-auth` (on the internal `model_control` network, not on
+  any agent network) about every request;
 - API environment defaults: `CLOUD_AGENTS_RESTRICTED_NETWORK`,
   `CLOUD_AGENTS_EGRESS_PROXY=http://egress-proxy:3128`,
   `CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=restricted`, `CLOUD_AGENTS_EGRESS_NO_PROXY`.

@@ -1,0 +1,124 @@
+# The model proxy's front (docs/org-model-credentials.md section 2.11, docs/runner-isolation.md "Model proxy").
+#
+# A stock caddy:2 on the agent networks. A run's harness is pointed at it (PR 6, not wired yet) and holds only a
+# per-run `mrt_` token; this proxy asks `model-auth` (the API image run as `--model-auth`, on no agent network)
+# about EVERY request with `forward_auth`, and on a 2xx answer puts the organisation's key, which `model-auth` returns
+# in the `X-Model-Upstream-Key` header, on the upstream request in the provider's own header. The runner's token never
+# goes upstream and the key is never given to the runner. Anything but a 2xx is the runner's answer: Caddy returns
+# `model-auth`'s response (status, `retry-after`, `x-should-retry`, the provider-shaped JSON body) as it is.
+#
+# This file holds no secret. The front secret (`CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET`) and the upstreams come from
+# the environment (`{$VAR}` is read when Caddy loads the file); `model-auth` refuses every request whose front secret
+# does not match.
+#
+#  - `:8081` is Anthropic (token in `Authorization: Bearer`, key injected as `x-api-key`);
+#    `:8082` is Google (token in `x-goog-api-key`, key injected in the same header). Two listeners, so the base URL a
+#    harness is given is a bare origin.
+#  - Which paths, methods, queries and headers are allowed is decided by `model-auth` (the pure
+#    `CloudAgents.ModelProxy` tables), which also records the refusal. Caddy adds the parts only it can do: the
+#    request size cap, the pinned upstream host, the local answer to `HEAD /api/hello`, unbuffered streaming, and a log
+#    that never holds a header.
+#  - The upstream is fixed here. `Host` is set to the upstream's host, so an agent-supplied `Host` or
+#    `X-Forwarded-Host` cannot redirect or confuse anything; redirects are not followed; the connection is
+#    HTTP/1.1 or HTTP/2 to a TLS upstream, with no `CONNECT`, `Upgrade` or WebSocket support (`model-auth` refuses an
+#    `Upgrade` header).
+#  - `X-Forwarded-For` on the subrequest is the connecting address, never what the runner sent, so `model-auth`'s
+#    per-source throttle and audit rows see the real container address.
+#  - Streaming: `flush_interval -1` writes every upstream chunk to the runner at once (server-sent events must not be
+#    buffered), and nothing buffers the request.
+#  - Request cap: `MODEL_PROXY_MAX_REQUEST_BYTES` (default 32 MiB), a 413 before any authorisation.
+#  - Timeouts: 10 s to connect upstream and 5 minutes for the provider's response headers (a non-streaming call over
+#    a large context); there is no total response timeout (a run's token expires after 35 minutes, and the per-run
+#    request cap bounds the rest).
+#  - The access log is one JSON line per request on stdout with the method, the path, the status, the size, the duration
+#    and the client address, and NO headers (Caddy does not redact `x-api-key` itself) and no query.
+#
+# `scripts/check-model-proxy.sh` runs this file against a stub `model-auth` and a stub upstream.
+{
+	admin off
+	auto_https off
+	servers {
+		timeouts {
+			read_header 10s
+			idle 5m
+		}
+	}
+}
+
+# Snippets: `import provider_log` and `import provider_proxy <name> <injected header> <upstream>`.
+(provider_log) {
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				request>headers delete
+				resp_headers delete
+				request>tls delete
+				request>uri regexp `\?.*` ""
+			}
+		}
+	}
+}
+
+# The authorise-then-forward pipeline for one provider. {args[0]} is the provider name `model-auth` is told,
+# {args[1]} the header the organisation's key is put in, {args[2]} the upstream.
+(provider_proxy) {
+	import provider_log
+	route {
+		# A connection warm-up Claude Code makes; answered here, never forwarded.
+		@hello {
+			method HEAD
+			path /api/hello
+		}
+		respond @hello 404
+
+		request_body {
+			max_size {$MODEL_PROXY_MAX_REQUEST_BYTES:33554432}
+		}
+
+		forward_auth model-auth:8090 {
+			uri /authorize
+			header_up X-Front-Secret {$CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET}
+			header_up X-Model-Provider {args[0]}
+			header_up X-Forwarded-For {http.request.remote.host}
+			# The key comes back in X-Model-Upstream-Key and is put on the request in the provider's header,
+			# replacing any value; nothing is copied when `model-auth` refuses.
+			copy_headers X-Model-Upstream-Key>{args[1]}
+		}
+
+		reverse_proxy {args[2]} {
+			flush_interval -1
+			# The upstream's own host, not the runner's, and not an alias for it.
+			header_up Host {upstream_hostport}
+			header_up -X-Forwarded-Host
+			header_up -X-Forwarded-Proto
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+			header_up -Forwarded
+			header_up -X-Model-Upstream-Key
+			# The runner's own token, and anything else that carries a credential, never goes upstream.
+			header_up -Authorization
+			header_up -Proxy-Authorization
+			header_up -Cookie
+			transport http {
+				dial_timeout 10s
+				response_header_timeout 5m
+				max_conns_per_host 64
+			}
+		}
+	}
+}
+
+:8081 {
+	import provider_proxy anthropic x-api-key {$MODEL_PROXY_ANTHROPIC_UPSTREAM:https://api.anthropic.com}
+}
+
+:8082 {
+	import provider_proxy google x-goog-api-key {$MODEL_PROXY_GOOGLE_UPSTREAM:https://generativelanguage.googleapis.com}
+}
+
+# Liveness for the compose healthcheck: loopback only, answers nothing about any request.
+http://127.0.0.1:8089 {
+	respond /healthz "ok" 200
+}

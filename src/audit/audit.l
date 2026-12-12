@@ -54,6 +54,11 @@ pub enum Action {
   // An organisation's stored model key set or revoked (docs/org-model-credentials.md section 2.8).
   case ActOrgModelCredentialSet
   case ActOrgModelCredentialRevoke
+  // The model proxy's authorisation service (docs/org-model-credentials.md sections 2.8 and 2.11.5): the
+  // first accepted request of a run's proxy token (one row per run, the proof the organisation's key was
+  // used), and a refused request (failure rows only).
+  case ActModelProxyFirstUse
+  case ActModelProxyRefused
   case ActFreeze
   case ActUnfreeze
   case ActWebSessionCreate
@@ -93,6 +98,8 @@ pub func actionName(a: in Action): String {
     case ActGithubAppClear -> "github_app_clear"
     case ActOrgModelCredentialSet -> "org_model_credential_set"
     case ActOrgModelCredentialRevoke -> "org_model_credential_revoke"
+    case ActModelProxyFirstUse -> "model_proxy_first_use"
+    case ActModelProxyRefused -> "model_proxy_refused"
     case ActFreeze -> "freeze"
     case ActUnfreeze -> "unfreeze"
     case ActWebSessionCreate -> "web_session_create"
@@ -133,6 +140,8 @@ pub func allActions(): slice[Action] {
     ActGithubAppClear,
     ActOrgModelCredentialSet,
     ActOrgModelCredentialRevoke,
+    ActModelProxyFirstUse,
+    ActModelProxyRefused,
     ActFreeze,
     ActUnfreeze,
     ActWebSessionCreate,
@@ -199,6 +208,13 @@ pub enum Reason {
   // A hand-off token refused because the person who minted it is no longer an active owner or
   // admin of its organisation (docs/handoff-token.md "When the minter leaves").
   case RsMinterInactive
+  // The model proxy (docs/org-model-credentials.md 2.8): a run's proxy token that has expired or been
+  // revoked, a run whose organisation has no stored key for the provider, and one whose stored key cannot
+  // be decrypted.
+  case RsExpired
+  case RsRevoked
+  case RsNoModelCredential
+  case RsModelCredentialUnreadable
 }
 
 pub func reasonName(r: in Reason): String {
@@ -211,6 +227,10 @@ pub func reasonName(r: in Reason): String {
     case RsThrottled -> "throttled"
     case RsFrozen -> "frozen"
     case RsMinterInactive -> "minter_inactive"
+    case RsExpired -> "expired"
+    case RsRevoked -> "revoked"
+    case RsNoModelCredential -> "no_model_credential"
+    case RsModelCredentialUnreadable -> "model_credential_unreadable"
   }
 }
 
@@ -228,6 +248,8 @@ pub enum Mechanism {
   case MechOpenMode
   // The browser session cookie (docs/browser-sessions.md).
   case MechWebSession
+  // A run's per-run model proxy token, `mrt_` (docs/org-model-credentials.md 2.11.4), presented to the model proxy.
+  case MechModelProxyToken
 }
 
 pub func mechanismName(m: in Mechanism): String {
@@ -241,6 +263,7 @@ pub func mechanismName(m: in Mechanism): String {
     case MechCallbackToken -> "callback_token"
     case MechOpenMode -> "open_mode"
     case MechWebSession -> "web_session"
+    case MechModelProxyToken -> "model_proxy_token"
   }
 }
 
@@ -270,6 +293,9 @@ pub func parseMechanism(name: in String): Mechanism {
   }
   if name == "web_session" {
     return MechWebSession
+  }
+  if name == "model_proxy_token" {
+    return MechModelProxyToken
   }
   return MechNone
 }

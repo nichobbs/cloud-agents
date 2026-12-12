@@ -74,6 +74,10 @@ on:
       - 'deploy/Caddyfile.coolify'
       - 'scripts/check-caddy-guard.sh'
       - 'scripts/check-egress.sh'
+      - 'deploy/model-proxy/**'
+      - 'scripts/check-model-proxy.sh'
+      - 'scripts/fake-model-auth.py'
+      - 'scripts/fake-model-upstream.py'
       - 'deploy/docker-proxy/**'
       - 'scripts/check-docker-proxy.sh'
       - 'deploy/docker-compose.yml'
@@ -323,6 +327,29 @@ jobs:
 
       - name: Check the restricted network blocks everything except the allowlist
         run: ./scripts/check-egress.sh
+
+  # The model proxy's front (docs/org-model-credentials.md section 2.11, deploy/model-proxy/Caddyfile): the repo's
+  # Caddyfile, unchanged, in front of a stub model-auth and a stub upstream that records what reaches it, with a
+  # client on an internal network. Asserts the upstream sees the injected key and never the run's token, refusals
+  # come back in the provider's shape and stop at the proxy, a mid-run revoke ends the run cleanly, server-sent
+  # events are not buffered, an oversized body is a 413, paths and headers outside the allowlist and an agent-supplied
+  # Host cannot reach or redirect the upstream, and the proxy's log holds no header, token or key. The Lyric decision
+  # code is checked against Postgres by tests/model_auth_live_tests.l in the main CI run.
+  model-proxy:
+    name: Model proxy (front live check)
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Validate the Caddyfile
+        run: |
+          docker run --rm -e CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET=ci-check \
+            -v "$PWD/deploy/model-proxy/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2 \
+            caddy validate --config /etc/caddy/Caddyfile
+
+      - name: Check the proxy injects the key and refuses everything else
+        run: ./scripts/check-model-proxy.sh
 
   # The public Caddy listener never serves /api/maintenance* (#1351): validates both
   # Caddyfiles and asserts, against a live Caddy in front of stub upstreams, that mixed-case,

@@ -254,6 +254,31 @@ accepts `<n>[k|m|g]`; CPUs a positive decimal up to 64; PIDs an integer 16 to 65
 - **Credentials.** Unchanged; the proxy sees `Env` (it contains the credentials) only in memory,
   never logs it, and its access log records method, path and status only.
 
+## Model proxy
+
+The model proxy (`docs/org-model-credentials.md` section 2.11) is how a run uses an organisation's model key without
+holding it. **It is inert until the start path (PR 6) mints run tokens and points a harness at it**: today no run holds a
+token, so every request it sees is refused as an unknown token, and nothing in the runner topology or the Docker proxy
+policy changed to add it.
+
+- `model-proxy` is a stock `caddy:2` (`deploy/model-proxy/Caddyfile`) on `agent_egress` (internal), `runner_full`,
+  `egress_out` and `model_control`: a restricted runner reaches a model only through it, a full runner reaches it as one
+  more host. It listens on :8081 (Anthropic) and :8082 (Google), holds no database access, no Docker socket and no
+  capability, and the only secret it has is the front secret.
+- `model-auth` is the API image run as `--model-auth`, on `default` (Postgres) and `model_control` (internal, shared with
+  `model-proxy` only), publishing no port. It is the one process besides the store that decrypts an organisation key, once per
+  request with no cache. **A runner cannot reach it**: it is on no runner network, and `scripts/check-model-proxy.sh`
+  asserts the agent network resolves neither it nor the upstream.
+- `DOCKER_PROXY_ALLOWED_NETWORKS` and the Docker proxy policy are unchanged: the runner networks are the same two. No
+  new bind or network is a runner's.
+- The runner's token never goes upstream (Caddy deletes `Authorization` and the forwarding headers and sets the upstream's own
+  `Host`); the key is returned to Caddy in one response header, `X-Model-Upstream-Key` with `Cache-Control: no-store`, and put
+  on the upstream request as `x-api-key` or `x-goog-api-key`. The Caddy access log holds no header and no query.
+- `scripts/check-compose-paths.sh` asserts the topology (member lists of `agent_egress`, `runner_full` and `model_control`,
+  `model-auth` on no runner network, no published port, no capabilities, no Docker socket, the front secret on the two services
+  and not on the API, `model-auth` on the service role, never the owner). `scripts/check-model-proxy.sh` (CI job `model-proxy`)
+  runs the Caddyfile against a stub `model-auth` and a stub upstream.
+
 ## `.mcp.json` and the repository-controlled configuration
 
 ### The decision
