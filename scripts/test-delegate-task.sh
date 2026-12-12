@@ -310,6 +310,35 @@ check "creds: codex gets no Gemini key"         bash -c "! grep -q '^GEMINI_API_
 check "creds: codex gets no GITHUB_TOKEN"       bash -c "! grep -q '^GITHUB_TOKEN=' '$STUB_DIR/codex.env'"
 check "creds: codex CODEX_HOME in its home"     grep -qx "CODEX_HOME=$WORK/home/codex/.codex" "$STUB_DIR/codex.env"
 
+# 10b. Organisation model proxy: the per-run proxy token reaches only a worker of
+# the same family, replaces any login and the vendor key, and is not logged.
+repo="$(new_repo proxy)"
+claude_proxy=(ANTHROPIC_BASE_URL=http://model-proxy:8081 ANTHROPIC_AUTH_TOKEN=tok-run-1 ANTHROPIC_API_KEY=sk-ant \
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 NO_PROXY=model-proxy,localhost)
+rc=0; out="$(cd "$repo" && hb "${claude_proxy[@]}" "$SCRIPT" -m claude:x "x")" || rc=$?
+check "proxy: claude worker ok"                 [ "$(field .status)" = ok ]
+check "proxy: claude auth reported as proxy"    [ "$(field '.attempts[0].auth')" = proxy ]
+check "proxy: claude gets the base URL"         grep -qx "ANTHROPIC_BASE_URL=http://model-proxy:8081" "$STUB_DIR/claude.env"
+check "proxy: claude gets the proxy token"      grep -qx "ANTHROPIC_AUTH_TOKEN=tok-run-1" "$STUB_DIR/claude.env"
+check "proxy: claude non-essential traffic off" grep -qx "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" "$STUB_DIR/claude.env"
+check "proxy: claude gets no ANTHROPIC_API_KEY" bash -c "! grep -q '^ANTHROPIC_API_KEY=' '$STUB_DIR/claude.env'"
+check "proxy: NO_PROXY reaches the worker"      grep -qx "NO_PROXY=model-proxy,localhost" "$STUB_DIR/claude.env"
+check "proxy: token not in the JSON result"     bash -c "! grep -q tok-run-1 <<< '$out'"
+rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb OPENAI_API_KEY=sk-oai ANTHROPIC_BASE_URL=http://model-proxy:8081 ANTHROPIC_AUTH_TOKEN=tok-run-1 \
+  "$SCRIPT" -m codex:x "x")" || rc=$?
+check "proxy: codex worker gets no proxy token"  bash -c "! grep -q 'tok-run-1' '$STUB_DIR/codex.env'"
+rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082 GEMINI_API_KEY=tok-run-2 \
+  GEMINI_OAUTH_CREDS_JSON='{"access_token":"a","refresh_token":"r","expiry_date":1792000000001}' "$SCRIPT" -m gemini:x "x")" || rc=$?
+check "proxy: gemini auth reported as proxy"    [ "$(field '.attempts[0].auth')" = proxy ]
+check "proxy: gemini gets the proxy token"      grep -qx "GEMINI_API_KEY=tok-run-2" "$STUB_DIR/gemini.env"
+check "proxy: gemini gets the proxy base URL"   grep -qx "GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082" "$STUB_DIR/gemini.env"
+check "proxy: gemini login not used over proxy" bash -c "! grep -q '^GOOGLE_GENAI_USE_GCA=' '$STUB_DIR/gemini.env'"
+rm -f "$STUB_DIR/gemini.env"
+rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082 GEMINI_API_KEY=tok-run-2 \
+  STUB_ENV_DUMP="$WORK/oc-proxy.env" STUB_PROMPT_DUMP="$WORK/oc-proxy.prompt" DELEGATE_PASS_ENV="STUB_DIR STUB_ENV_DUMP STUB_PROMPT_DUMP" \
+  PATH="$WORK/bin:$PATH" "$SCRIPT" -m stub/env "x")" || rc=$?
+check "proxy: opencode gets no gemini proxy token" bash -c "! grep -q 'tok-run-2' '$WORK/oc-proxy.env'"
+
 # 11. Subscription logins are preferred, installed newest-wins, and linked.
 repo="$(new_repo login)"
 auth_old='{"tokens":{"refresh_token":"old"},"last_refresh":"2026-10-01T00:00:00Z"}'

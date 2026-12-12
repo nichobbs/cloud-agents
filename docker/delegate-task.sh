@@ -58,6 +58,11 @@
 # chain stops with status "failed_dirty" instead of letting the next model
 # build on a half-finished edit; nothing is reset for you.
 #
+# Organisation model proxy: when the session holds a per-run proxy token
+# (ANTHROPIC_BASE_URL + ANTHROPIC_AUTH_TOKEN, or GOOGLE_GEMINI_BASE_URL on a
+# non-Google endpoint + GEMINI_API_KEY) it passes to a worker of the same
+# family only (auth reported as "proxy"), in place of any login, never next to
+# ANTHROPIC_API_KEY, and never to opencode.
 # Credentials: a worker gets only its own harness's credentials, preferring a
 # subscription login over an API key (the point is to spend subscriptions):
 #   claude    ~/.claude/.credentials.json (linked, not copied), else
@@ -431,6 +436,13 @@ write_login() {
   ( umask 077; printf '%s\n' "$json" > "$dest.tmp.$$" ) && mv -f "$dest.tmp.$$" "$dest"
 }
 
+# google_proxy_mode: true when the session's Google endpoint is not Google's
+# own, i.e. an organisation model proxy, so GEMINI_API_KEY / GOOGLE_API_KEY hold
+# a per-run proxy token rather than a vendor key.
+google_proxy_mode() {
+  [ -n "${GOOGLE_GEMINI_BASE_URL:-}" ] && [[ "$GOOGLE_GEMINI_BASE_URL" != *generativelanguage.googleapis.com* ]]
+}
+
 # prepare_harness H MODEL: sets env_for (the worker environment) and auth_mode
 # (subscription|api_key|free|none) for one attempt.
 prepare_harness() {
@@ -441,7 +453,14 @@ prepare_harness() {
   case "$h" in
     claude)
       local src="$HOME/.claude/.credentials.json" dest="$wh/.claude/.credentials.json"
-      if [ "$wh" != "$HOME" ] && [ -f "$src" ] && [ ! "$src" -ef "$dest" ]; then
+      if [ -n "${ANTHROPIC_BASE_URL:-}" ] && [ -n "${ANTHROPIC_AUTH_TOKEN:-}" ]; then
+        # Organisation model proxy: the session holds a per-run proxy token, not
+        # a key. It goes to this worker only (same family), in place of any
+        # login, and ANTHROPIC_API_KEY is deliberately not passed alongside it.
+        pass_env ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN
+        env_for+=("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-1}")
+        auth_mode="proxy"
+      elif [ "$wh" != "$HOME" ] && [ -f "$src" ] && [ ! "$src" -ef "$dest" ]; then
         # Linked so a token refresh by either process is seen by both.
         mkdir -p "$wh/.claude"; ln -sfn "$src" "$dest"; auth_mode="subscription"
         claude_linked_src="$src"
@@ -474,7 +493,11 @@ prepare_harness() {
       if [ -n "${GEMINI_OAUTH_CREDS_JSON:-}" ]; then
         write_login "$wh/.gemini/oauth_creds.json" "$GEMINI_OAUTH_CREDS_JSON" '.expiry_date' || true
       fi
-      if [ -s "$wh/.gemini/oauth_creds.json" ]; then
+      if google_proxy_mode && [ -n "${GEMINI_API_KEY:-}" ]; then
+        # Organisation model proxy: GEMINI_API_KEY is the per-run proxy token
+        # and the base URL is passed below; a stored Google login would bypass it.
+        pass_env GEMINI_API_KEY; auth_mode="proxy"
+      elif [ -s "$wh/.gemini/oauth_creds.json" ]; then
         # Headless gemini picks its auth type from the environment.
         env_for+=("GOOGLE_GENAI_USE_GCA=true"); auth_mode="subscription"
       elif [ -n "${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}" ]; then
@@ -484,7 +507,13 @@ prepare_harness() {
       ;;
     opencode)
       # shellcheck disable=SC2086
-      pass_env $OPENCODE_KEYS
+      if google_proxy_mode; then
+        # The Google keys here are a per-run proxy token for the gemini family
+        # only; opencode must not receive it.
+        pass_env OPENCODE_API_KEY OPENCODE_ZEN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY DEEPSEEK_API_KEY OPENROUTER_API_KEY
+      else
+        pass_env $OPENCODE_KEYS
+      fi
       if [[ "$model" == opencode/* ]] && [ -z "${OPENCODE_ZEN_API_KEY:-${OPENCODE_API_KEY:-}}" ]; then
         # The free models need some key value; the opencode harness's
         # entrypoint uses the same placeholder.
