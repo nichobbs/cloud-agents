@@ -89,7 +89,7 @@ func grant(sessionId: in String, runSeq: in Int, tenantId: in String, userId: in
   return CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sessionId, runSeq = runSeq, tenantId = tenantId, userId = userId, harness = "claude", mode = "default",
     credentialNames = names, repoSource = "app_token", appRepos = repos, appPermissions = permissionsJson(),
-    appTokenExpiresAt = "2026-12-03T10:00:00Z", installationId = "42", appFallback = ""
+    appTokenExpiresAt = "2026-12-03T10:00:00Z", installationId = "42", appFallback = "", modelSource = ""
   )
 }
 
@@ -378,7 +378,7 @@ test "the migrations that create and change run_credential_grants grant the serv
       assertFalse(upper.contains("ENABLE ROW LEVEL"), m.version + ": a global table, like security_events")
     }
   }
-  assertEqual(toString(seen), "4", "migrations 0010, 0011, 0016 and 0022")
+  assertEqual(toString(seen), "5", "migrations 0010, 0011, 0016, 0022 and 0026")
   var creates = ""
   for m in CloudAgents.Pg.Schema.migrations() {
     if m.version == "0010_run_credential_grants" {
@@ -418,7 +418,7 @@ func baseGrant(
   return CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sessionId, runSeq = runSeq, tenantId = tenantId, userId = userId, harness = "claude", mode = mode,
     credentialNames = names, repoSource = source, appRepos = none, appPermissions = "", appTokenExpiresAt = "",
-    installationId = "", appFallback = fallback
+    installationId = "", appFallback = fallback, modelSource = ""
   )
 }
 

@@ -268,7 +268,7 @@ func sample(): GrantRecord {
   return GrantRecord(
     sessionId = "s1", runSeq = 3, tenantId = "personal:gh-1", userId = "gh-1", harness = "claude", mode = "default",
     credentialNames = names, repoSource = "app_token", appRepos = repos, appPermissions = permissionsJson(),
-    appTokenExpiresAt = "2026-12-03T10:00:00Z", installationId = "42", appFallback = ""
+    appTokenExpiresAt = "2026-12-03T10:00:00Z", installationId = "42", appFallback = "", modelSource = ""
   )
 }
 
@@ -290,20 +290,20 @@ test "the digest is stable under name order and moves with every field" {
   val same = GrantRecord(
     sessionId = s.sessionId, runSeq = s.runSeq, tenantId = s.tenantId, userId = s.userId, harness = s.harness, mode = s.mode,
     credentialNames = reordered, repoSource = s.repoSource, appRepos = s.appRepos, appPermissions = s.appPermissions,
-    appTokenExpiresAt = s.appTokenExpiresAt, installationId = s.installationId, appFallback = s.appFallback
+    appTokenExpiresAt = s.appTokenExpiresAt, installationId = s.installationId, appFallback = s.appFallback, modelSource = ""
   )
   assertEqual(grantDigest(same), base, "name order does not matter")
   val extra: slice[String] = ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "NPM_TOKEN"]
   val widened = GrantRecord(
     sessionId = s.sessionId, runSeq = s.runSeq, tenantId = s.tenantId, userId = s.userId, harness = s.harness, mode = s.mode,
     credentialNames = extra, repoSource = s.repoSource, appRepos = s.appRepos, appPermissions = s.appPermissions,
-    appTokenExpiresAt = s.appTokenExpiresAt, installationId = s.installationId, appFallback = s.appFallback
+    appTokenExpiresAt = s.appTokenExpiresAt, installationId = s.installationId, appFallback = s.appFallback, modelSource = ""
   )
   assertFalse(grantDigest(widened) == base, "an extra credential changes the digest")
   val moved = GrantRecord(
     sessionId = s.sessionId, runSeq = 4, tenantId = s.tenantId, userId = s.userId, harness = s.harness, mode = s.mode,
     credentialNames = s.credentialNames, repoSource = s.repoSource, appRepos = s.appRepos, appPermissions = s.appPermissions,
-    appTokenExpiresAt = s.appTokenExpiresAt, installationId = s.installationId, appFallback = s.appFallback
+    appTokenExpiresAt = s.appTokenExpiresAt, installationId = s.installationId, appFallback = s.appFallback, modelSource = ""
   )
   assertFalse(grantDigest(moved) == base, "another run changes the digest")
 }
@@ -412,7 +412,7 @@ test "the canonical grant form carries the fallback reason and the digest moves 
   val fellBack = GrantRecord(
     sessionId = s.sessionId, runSeq = s.runSeq, tenantId = s.tenantId, userId = s.userId, harness = s.harness, mode = s.mode,
     credentialNames = s.credentialNames, repoSource = "vault", appRepos = s.appRepos, appPermissions = s.appPermissions,
-    appTokenExpiresAt = s.appTokenExpiresAt, installationId = s.installationId, appFallback = "no_installation"
+    appTokenExpiresAt = s.appTokenExpiresAt, installationId = s.installationId, appFallback = "no_installation", modelSource = ""
   )
   assertTrue(canonicalGrantJson(fellBack).contains("\"appFallback\":\"no_installation\""), "the reason is in the record")
   assertFalse(grantDigest(fellBack) == grantDigest(s), "and in the digest")

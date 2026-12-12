@@ -75,12 +75,14 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0022_handoff_push_grants", statements = handoffPushGrantStatements()),
     PgMigration(version = "0023_handoff_push_outcomes", statements = handoffPushOutcomeStatements()),
     PgMigration(version = "0024_handoff_push_queue", statements = handoffPushQueueStatements()),
-    PgMigration(version = "0025_tenant_model_credentials", statements = tenantModelCredentialStatements())
+    PgMigration(version = "0025_tenant_model_credentials", statements = tenantModelCredentialStatements()),
+    PgMigration(version = "0026_grant_model_source", statements = grantModelSourceStatements()),
+    PgMigration(version = "0027_run_model_tokens", statements = runModelTokenStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0025_tenant_model_credentials"
+  return "0027_run_model_tokens"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1602,4 +1604,89 @@ func tenantModelCredentialStatements(): slice[String] {
       "created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now(), " +
       "PRIMARY KEY (tenant_id, name)"
   )
+}
+
+/// Migration 0026: which source a run's model access came from (docs/org-model-credentials.md section
+/// 2.5). `''` (every existing row, and every run that gets its credentials the ordinary way) or
+/// `org_proxy` (the run's container received only a per-run proxy token, so `credential_names` is the
+/// SCOPE of organisation keys the token may use, not names delivered to the container). Privileges are
+/// unchanged: the service role still holds INSERT and SELECT on the table and nothing else, and the
+/// column is part of the row's digest only when it is non-empty (`canonicalGrantJson`).
+func grantModelSourceStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.run_credential_grants ADD COLUMN model_source text NOT NULL DEFAULT '' " +
+      "CHECK (model_source IN ('', 'org_proxy'))"
+  ]
+}
+
+/// Migration 0027: the per-run model proxy tokens (docs/org-model-credentials.md section 2.11.4). One row
+/// per `mrt_` token minted for a run that uses an organisation's model key through the proxy: only the
+/// SHA-256 of the token is stored (never the token), bound to the tenant, the session and the run, with
+/// the provider and the key names it may use (`scope`, a JSON list of names, never a value).
+///
+/// A GLOBAL table like `run_credential_grants` and `handoff_tokens`, with no row-level security: the
+/// proxy's authorisation service resolves a token by its hash before it knows any tenant (the token is
+/// what names the tenant), so each store function states its tenant or session in its own WHERE clause
+/// and the caller authorises it. The service role may SELECT and INSERT, UPDATE ONLY the five columns
+/// that record use and revocation, and never DELETE or TRUNCATE: the identity, scope and expiry of a
+/// minted token cannot change. A trigger enforces what those columns may do: a revocation is final
+/// (the first time and reason stand, and the time is the database clock, never the caller's), the
+/// request counter only goes up, by one, and `first_used_at` is set once. A revoked or expired token
+/// stays visible.
+func runModelTokenStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.run_model_tokens (" + "token_hash text PRIMARY KEY CHECK (length(token_hash) = 64), " +
+      "session_id text NOT NULL CHECK (session_id <> ''), " +
+      "run_seq integer NOT NULL CHECK (run_seq >= 0), " +
+      "tenant_id text NOT NULL CHECK (tenant_id <> ''), " +
+      "user_id text NOT NULL CHECK (user_id <> ''), " +
+      "harness text NOT NULL CHECK (harness <> ''), " +
+      "provider text NOT NULL CHECK (provider IN ('anthropic', 'google')), " +
+      "scope text NOT NULL CHECK (scope <> '' AND scope <> '[]' AND length(scope) <= 1000), " +
+      "created_at timestamptz NOT NULL DEFAULT now(), " +
+      "expires_at timestamptz NOT NULL CHECK (expires_at > created_at), " +
+      "first_used_at timestamptz, " +
+      "last_used_at timestamptz, " +
+      "request_count integer NOT NULL DEFAULT 0 CHECK (request_count >= 0), " +
+      "revoked_at timestamptz, " +
+      "revoked_reason text NOT NULL DEFAULT '' CHECK (revoked_reason ~ '^[a-z_]{0,40}$'), " +
+      "CHECK ((revoked_at IS NULL) = (revoked_reason = '')))",
+    "CREATE INDEX run_model_tokens_session ON public.run_model_tokens (tenant_id, session_id, run_seq)",
+    "CREATE INDEX run_model_tokens_live_user ON public.run_model_tokens (tenant_id, user_id) WHERE revoked_at IS NULL",
+    "REVOKE ALL ON public.run_model_tokens FROM PUBLIC",
+    "GRANT SELECT, INSERT ON public.run_model_tokens TO cloudagents_app",
+    "GRANT UPDATE (first_used_at, last_used_at, request_count, revoked_at, revoked_reason) " +
+      "ON public.run_model_tokens TO cloudagents_app",
+    runModelTokenGuardFn(),
+    "CREATE TRIGGER run_model_tokens_guard BEFORE UPDATE ON public.run_model_tokens FOR EACH ROW " +
+      "EXECUTE FUNCTION public.run_model_tokens_guard()"
+  ]
+}
+
+/// What an UPDATE of a `run_model_tokens` row may do, enforced where it cannot be bypassed. Every
+/// column the service role cannot update is also refused here, so the owner role's mistakes are caught
+/// too (the table is never rewritten, only used and revoked).
+func runModelTokenGuardFn(): String {
+  return "CREATE FUNCTION public.run_model_tokens_guard() RETURNS trigger LANGUAGE plpgsql " +
+    "SET search_path = pg_catalog, public AS $fn$ BEGIN " +
+    "IF NEW.token_hash IS DISTINCT FROM OLD.token_hash OR NEW.session_id IS DISTINCT FROM OLD.session_id OR " +
+    "NEW.run_seq IS DISTINCT FROM OLD.run_seq OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id OR " +
+    "NEW.user_id IS DISTINCT FROM OLD.user_id OR NEW.harness IS DISTINCT FROM OLD.harness OR " +
+    "NEW.provider IS DISTINCT FROM OLD.provider OR NEW.scope IS DISTINCT FROM OLD.scope OR " +
+    "NEW.created_at IS DISTINCT FROM OLD.created_at OR NEW.expires_at IS DISTINCT FROM OLD.expires_at THEN " +
+    "RAISE EXCEPTION 'run_model_tokens: a minted token does not change' USING ERRCODE = 'check_violation'; END IF; " +
+    "IF OLD.revoked_at IS NOT NULL THEN " +
+    "IF NEW.revoked_at IS DISTINCT FROM OLD.revoked_at OR NEW.revoked_reason IS DISTINCT FROM OLD.revoked_reason OR " +
+    "NEW.request_count IS DISTINCT FROM OLD.request_count OR NEW.first_used_at IS DISTINCT FROM OLD.first_used_at OR " +
+    "NEW.last_used_at IS DISTINCT FROM OLD.last_used_at THEN " +
+    "RAISE EXCEPTION 'run_model_tokens: a revoked token does not change' USING ERRCODE = 'check_violation'; END IF; " +
+    "RETURN NEW; END IF; " +
+    "IF NEW.request_count NOT IN (OLD.request_count, OLD.request_count + 1) THEN " +
+    "RAISE EXCEPTION 'run_model_tokens: request_count moves up by one at a time' USING ERRCODE = 'check_violation'; END IF; " +
+    "IF OLD.first_used_at IS NOT NULL AND NEW.first_used_at IS DISTINCT FROM OLD.first_used_at THEN " +
+    "RAISE EXCEPTION 'run_model_tokens: first_used_at is set once' USING ERRCODE = 'check_violation'; END IF; " +
+    "IF OLD.last_used_at IS NOT NULL AND NEW.last_used_at IS NULL THEN " +
+    "RAISE EXCEPTION 'run_model_tokens: last_used_at is not cleared' USING ERRCODE = 'check_violation'; END IF; " +
+    "IF NEW.revoked_at IS NOT NULL THEN NEW.revoked_at := pg_catalog.now(); END IF; " +
+    "RETURN NEW; END $fn$"
 }

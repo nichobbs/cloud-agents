@@ -217,6 +217,8 @@ pub record GrantView {
   pub names: slice[String]
   pub repos: slice[String]
   pub expiresAt: String
+  /// "" or `org_proxy`: for `org_proxy` the names are the proxy token's scope, not names delivered to the run.
+  pub modelSource: String
 }
 
 /// `names` capped at `maxGrantNames` entries of at most `maxNameLen` characters.
@@ -295,6 +297,8 @@ func grantJson(g: in GrantView): String {
     stringsJson(g.repos) +
     ",\"expiresAt\":" +
     str(g.expiresAt) +
+    // Only when set, so a summary of runs that did not use the proxy is byte for byte what it was.
+    (if g.modelSource.length.toInt() > 0 { ",\"modelSource\":" + str(g.modelSource) } else { "" }) +
     "}"
 }
 

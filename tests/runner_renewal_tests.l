@@ -208,7 +208,7 @@ func baseGrant(w: in World, runSeq: in Int, source: in String, expiresAt: in Str
     sessionId = w.sessionId, runSeq = runSeq, tenantId = w.sc.tenantId, userId = w.userId, harness = "claude", mode = "default",
     credentialNames = names, repoSource = source, appRepos = repos,
     appPermissions = if source == "app_token" { permissionsJson() } else { "" },
-    appTokenExpiresAt = expiresAt, installationId = if source == "app_token" { "4242" } else { "" }, appFallback = ""
+    appTokenExpiresAt = expiresAt, installationId = if source == "app_token" { "4242" } else { "" }, appFallback = "", modelSource = ""
   )
 }
 
@@ -372,7 +372,7 @@ test "a run is limited to maxRenewalsPerRun renewals" {
       CloudAgents.RunnerCredentials.GrantRecord(
         sessionId = g.sessionId, runSeq = 3, tenantId = g.tenantId, userId = g.userId, harness = g.harness, mode = g.mode,
         credentialNames = ["GITHUB_TOKEN"], repoSource = renewalGrantSource, appRepos = g.appRepos, appPermissions = g.appPermissions,
-        appTokenExpiresAt = startExpiry, installationId = "4242", appFallback = ""
+        appTokenExpiresAt = startExpiry, installationId = "4242", appFallback = "", modelSource = ""
       )
     )
     i = i + 1
@@ -404,7 +404,7 @@ test "grants are listed oldest first across a digit boundary of the id, so the r
       CloudAgents.RunnerCredentials.GrantRecord(
         sessionId = w.sessionId, runSeq = 3, tenantId = w.sc.tenantId, userId = w.userId, harness = "claude", mode = "default",
         credentialNames = ["GITHUB_TOKEN"], repoSource = renewalGrantSource, appRepos = ["acme/web", "acme/lib"],
-        appPermissions = "", appTokenExpiresAt = startExpiry, installationId = "4242", appFallback = ""
+        appPermissions = "", appTokenExpiresAt = startExpiry, installationId = "4242", appFallback = "", modelSource = ""
       )
     )
     i = i + 1
@@ -442,7 +442,7 @@ test "a renewal for another run number does not count against this run" {
     CloudAgents.RunnerCredentials.GrantRecord(
       sessionId = w.sessionId, runSeq = 2, tenantId = w.sc.tenantId, userId = w.userId, harness = "claude", mode = "default",
       credentialNames = ["GITHUB_TOKEN"], repoSource = renewalGrantSource, appRepos = ["acme/web"], appPermissions = "",
-      appTokenExpiresAt = "2023-11-14T20:00:00Z", installationId = "1", appFallback = ""
+      appTokenExpiresAt = "2023-11-14T20:00:00Z", installationId = "1", appFallback = "", modelSource = ""
     )
   )
   assertEqual(refusedCode(renew(w, nearExpiry)), "renewed", "an older run's row neither blocks nor times this run")
@@ -609,7 +609,7 @@ func seedRenewals(w: in World, count: in Int): Unit {
       CloudAgents.RunnerCredentials.GrantRecord(
         sessionId = w.sessionId, runSeq = 3, tenantId = w.sc.tenantId, userId = w.userId, harness = "claude", mode = "default",
         credentialNames = ["GITHUB_TOKEN"], repoSource = renewalGrantSource, appRepos = ["acme/web", "acme/lib"],
-        appPermissions = "", appTokenExpiresAt = startExpiry, installationId = "4242", appFallback = ""
+        appPermissions = "", appTokenExpiresAt = startExpiry, installationId = "4242", appFallback = "", modelSource = ""
       )
     )
     i = i + 1

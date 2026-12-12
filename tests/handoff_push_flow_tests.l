@@ -326,7 +326,7 @@ func baseGrant(w: in World, source: in String, mode: in String, granted: in slic
     sessionId = w.sessionId, runSeq = 3, tenantId = w.sc.tenantId, userId = w.owner, harness = "claude", mode = mode,
     credentialNames = granted, repoSource = source, appRepos = repos,
     appPermissions = if source == "app_token" { readOnlyPermissionsJson() } else { "" },
-    appTokenExpiresAt = "2023-11-14T22:13:20Z", installationId = if source == "app_token" { "4242" } else { "" }, appFallback = ""
+    appTokenExpiresAt = "2023-11-14T22:13:20Z", installationId = if source == "app_token" { "4242" } else { "" }, appFallback = "", modelSource = ""
   )
 }
 

@@ -22,7 +22,9 @@ import Db
 import CloudAgents.Db
 import CloudAgents.Freeze
 import CloudAgents.PgStore
+import CloudAgents.PgStore.RunModelTokens
 import CloudAgents.PgStore.Sessions
+import CloudAgents.RunModelTokens
 import CloudAgents.Pg
 
 /// The answer to "may this tenant and user start a run or take a credential?".
@@ -304,5 +306,8 @@ pub func invalidateTokensInScope(key: in CloudAgents.Freeze.FreezeKey): Result[I
     n = CloudAgents.PgStore.ex(u, "UPDATE session_routes SET callback_token_hash = '' WHERE callback_token_hash <> '' " + "AND user_id = @p0 AND (@p1 = '' OR tenant_id = @p1)", [key.userId, key.tenantId])?
   }
   CloudAgents.PgStore.commit(u)?
+  // A run's model proxy token is an access token too (docs/org-model-credentials.md 2.11.4): the same
+  // scope loses it. The count returned stays the sessions that had a live callback token.
+  CloudAgents.PgStore.RunModelTokens.revokeInScope(key, CloudAgents.RunModelTokens.reasonFreeze)?
   return Ok(value = n)
 }

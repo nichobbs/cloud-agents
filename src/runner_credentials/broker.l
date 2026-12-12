@@ -273,6 +273,24 @@ pub func recordRunGrant(
   names: in slice[String],
   repo: in RepoCredential
 ): Result[Unit, String] {
+  return recordRunGrantFrom(sessionId, runSeq, tenantId, userId, harness, mode, names, repo, "")
+}
+
+/// `recordRunGrant` for a run whose model access came from `modelSource` (`""`, or `org_proxy` when the
+/// container receives only a model proxy token and `names` is that token's scope; docs/org-model-credentials.md
+/// 2.5). With `""` it is exactly `recordRunGrant`. The security event's target gains `;model:<source>` only
+/// for a non-empty source. Nothing passes a source yet (the start-path wiring is a later change).
+pub func recordRunGrantFrom(
+  sessionId: in String,
+  runSeq: in Int,
+  tenantId: in String,
+  userId: in String,
+  harness: in String,
+  mode: in String,
+  names: in slice[String],
+  repo: in RepoCredential,
+  modelSource: in String
+): Result[Unit, String] {
   var repos: slice[String] = []
   var permissions = ""
   var expiresAt = ""
@@ -293,7 +311,7 @@ pub func recordRunGrant(
   val g = CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sessionId, runSeq = runSeq, tenantId = tenantId, userId = userId, harness = harness, mode = mode,
     credentialNames = names, repoSource = sourceName(repo), appRepos = repos, appPermissions = permissions,
-    appTokenExpiresAt = expiresAt, installationId = installationId, appFallback = fallback
+    appTokenExpiresAt = expiresAt, installationId = installationId, appFallback = fallback, modelSource = modelSource
   )
   match CloudAgents.PgStore.CredentialGrants.record(g) {
     case Ok(_) -> ()
@@ -309,6 +327,7 @@ pub func recordRunGrant(
   val target = "session:" + sessionId + ";run:" + toString(runSeq) + ";mode:" + mode + ";source:" + sourceName(repo) + ";digest:" +
     CloudAgents.RunnerCredentials.grantDigest(g).substring(0, 16) +
     (if fallback.length.toInt() > 0 { ";fallback:" + fallback } else { "" }) +
+    (if modelSource.length.toInt() > 0 { ";model:" + modelSource } else { "" }) +
     ";names:" +
     list
   val _ = CloudAgents.SecurityEvents.record(
@@ -592,7 +611,7 @@ pub func recordSecretGrant(sessionId: in String, tenantId: in String, userId: in
   val g = CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sessionId, runSeq = runSeq, tenantId = tenantId, userId = userId, harness = harness, mode = mode,
     credentialNames = names, repoSource = "request_secret", appRepos = none, appPermissions = "", appTokenExpiresAt = "",
-    installationId = "", appFallback = ""
+    installationId = "", appFallback = "", modelSource = ""
   )
   match CloudAgents.PgStore.CredentialGrants.record(g) {
     case Ok(_) -> return Ok(value = ())
@@ -780,7 +799,7 @@ func renewHeld(
         sessionId = sessionId, runSeq = runSeq, tenantId = sc.tenantId, userId = sc.userId, harness = grant.harness,
         mode = grant.mode, credentialNames = names, repoSource = CloudAgents.RunnerCredentials.renewalGrantSource,
         appRepos = refs, appPermissions = renewPermissions, appTokenExpiresAt = expiresAt,
-        installationId = installationId, appFallback = ""
+        installationId = installationId, appFallback = "", modelSource = ""
       )
       match CloudAgents.PgStore.CredentialGrants.recordRenewalUnderLease(g, sc, leaseToken) {
         case Ok(true) -> ()

@@ -167,7 +167,7 @@ pub func pushGrant(
   return CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = sessionId, runSeq = runSeq, tenantId = tenantId, userId = userId, harness = harness, mode = mode,
     credentialNames = names, repoSource = CloudAgents.RunnerCredentials.pushGrantSource, appRepos = repos,
-    appPermissions = pushPermissionsJson(), appTokenExpiresAt = expiresAt, installationId = installationId, appFallback = ""
+    appPermissions = pushPermissionsJson(), appTokenExpiresAt = expiresAt, installationId = installationId, appFallback = "", modelSource = ""
   )
 }
 

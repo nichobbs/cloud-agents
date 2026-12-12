@@ -78,7 +78,7 @@ func grantViews(
           runSeq = r.runSeq, source = r.repoSource, mode = r.mode, harness = r.harness,
           names = CloudAgents.HandoffSummary.capNames(CloudAgents.RunnerCredentials.namesFromJsonArray(r.credentialNames)),
           repos = CloudAgents.HandoffSummary.capNames(CloudAgents.RunnerCredentials.namesFromJsonArray(r.appRepos)),
-          expiresAt = r.appTokenExpiresAt
+          expiresAt = r.appTokenExpiresAt, modelSource = r.modelSource
         )
       )
     }

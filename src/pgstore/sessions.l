@@ -30,6 +30,8 @@ import CloudAgents.Auth
 import CloudAgents.Pg
 import CloudAgents.Scope.{TenantScope}
 import CloudAgents.PgStore
+import CloudAgents.PgStore.RunModelTokens
+import CloudAgents.RunModelTokens
 import CloudAgents.Repository
 import CloudAgents.SessionStore
 import CloudAgents.Db
@@ -415,6 +417,8 @@ pub func endRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result
   val n = updateOwnedWhen(sc, "status = 'IDLE', last_message_at = " + CloudAgents.Pg.msIn(2), " AND (status <> 'RUNNING' OR run_instance = @p3)", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
   if n > 0 {
     invalidateCallbackToken(sessionId, sc)?
+    // So does the run's model proxy token, if it had one (docs/org-model-credentials.md 2.11.4).
+    CloudAgents.PgStore.RunModelTokens.revokeForSession(sc.tenantId, sessionId, CloudAgents.RunModelTokens.reasonRunEnd)?
   }
   return Ok(value = ())
 }
@@ -567,6 +571,7 @@ pub func releaseStrandedRun(r: in CloudAgents.SessionStore.StrandedRun): Result[
   if n > 0 {
     // The run is over (its container is gone): so is its callback token.
     invalidateCallbackToken(r.sessionId, r.tenantScope)?
+    CloudAgents.PgStore.RunModelTokens.revokeForSession(r.tenantScope.tenantId, r.sessionId, CloudAgents.RunModelTokens.reasonTakeover)?
   }
   return Ok(value = n > 0)
 }
