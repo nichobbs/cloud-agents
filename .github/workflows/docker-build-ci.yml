@@ -79,6 +79,13 @@ on:
       - 'deploy/docker-compose.yml'
       - 'deploy/docker-compose.coolify.yml'
       - 'docker/repo-mcp-trust.sh'
+      - 'docker/repo-agy-trust.sh'
+      - 'docker/antigravity-cli.pin'
+      - 'docker/entrypoint-*.sh'
+      - 'scripts/test-agy-repo-config.sh'
+      - 'scripts/test-antigravity-entrypoint.sh'
+      - 'scripts/test-gemini-entrypoint.sh'
+      - 'scripts/fake-gemini-api.py'
 
 concurrency:
   group: docker-build-ci-${{ github.ref }}
@@ -210,6 +217,51 @@ jobs:
             type=gha,scope=${{ matrix.harness }}
             type=gha
           cache-to: type=gha,mode=max,scope=${{ matrix.harness }}
+
+  # The genuine Antigravity CLI (docker/antigravity-cli.pin, manifest install)
+  # is the model proxy's target, so the built image is exercised, not just
+  # built: the binary is copied out of it and run against a local stub by
+  # scripts/test-agy-repo-config.sh (what agy reads from a cloned repository
+  # and that docker/repo-agy-trust.sh neutralises it), and the entrypoint's
+  # launch flags are checked against that same binary.
+  docker-antigravity-live:
+    name: Antigravity image (real agy checks)
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build docker/Dockerfile.antigravity and load it
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.antigravity
+          push: false
+          load: true
+          tags: cloud-agents-antigravity-ci:test
+          cache-from: |
+            type=gha,scope=antigravity
+            type=gha
+          cache-to: type=gha,mode=max,scope=antigravity
+
+      - name: Copy agy out of the image
+        run: |
+          mkdir -p "$RUNNER_TEMP/agy"
+          id="$(docker create cloud-agents-antigravity-ci:test)"
+          docker cp "$id:/usr/local/bin/agy" "$RUNNER_TEMP/agy/agy"
+          docker rm "$id" > /dev/null
+
+      - name: Real agy checks
+        env:
+          AGY_CLI_DISABLE_AUTO_UPDATE: 'true'
+        run: |
+          export AGY_BIN="$RUNNER_TEMP/agy/agy"
+          ./docker/check-harness-cli.sh --bin "$AGY_BIN" antigravity
+          ./scripts/test-antigravity-entrypoint.sh
+          ./scripts/test-agy-repo-config.sh
 
   # deploy/api.Dockerfile's `build` stage: this exact stage is where #673
   # fixed a real Coolify deploy failure (arm64-only "exec format error", exit
