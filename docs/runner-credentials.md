@@ -634,6 +634,12 @@ the fallback policy, and the credential mode.
   `DEEPSEEK_API_KEY`, `OPENROUTER_API_KEY`, `GOOGLE_GENERATIVE_AI_API_KEY`, another harness's
   key): none of these is in the default, so a session that delegates needs a `selected`
   profile granting them (or legacy injection while you migrate).
+  **Organisation model proxy.** A proxied `claude` run holds `ANTHROPIC_BASE_URL`,
+  `ANTHROPIC_AUTH_TOKEN` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` (no `ANTHROPIC_API_KEY`); a
+  proxied `gemini`/`antigravity` run holds `GOOGLE_GEMINI_BASE_URL` (not Google's own) and
+  `GEMINI_API_KEY`. `delegate-task` passes these to a worker of the same family only, reports its
+  auth as `proxy`, prefers them over a stored login, never passes `ANTHROPIC_API_KEY` beside the
+  token, and withholds the Gemini proxy token from opencode workers. `NO_PROXY` is passed as before.
 - Profiles in `all` mode keep delivering everything; review them.
 - Existing sessions and profiles are untouched. The vault is untouched.
 - The migration only adds a table.
