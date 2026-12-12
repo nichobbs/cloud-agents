@@ -30,6 +30,14 @@ vi.mock('../lib/orgs', async importOriginal => ({
   githubAppApi: ghApp,
 }));
 
+const keys = vi.hoisted(() => ({ list: vi.fn(), put: vi.fn(), revoke: vi.fn() }));
+const tokensApi = vi.hoisted(() => ({ list: vi.fn(), create: vi.fn(), revoke: vi.fn() }));
+vi.mock('../lib/modelKeys', async importOriginal => ({
+  ...(await importOriginal<typeof import('../lib/modelKeys')>()),
+  modelKeysApi: keys,
+  handoffTokensApi: tokensApi,
+}));
+
 import { Organisations } from './Organisations';
 
 const personal: Org = { id: 'personal:gh-1', name: 'octocat', kind: 'personal', role: 'owner', source: 'native', suspended: false };
@@ -47,6 +55,8 @@ beforeEach(() => {
   ]);
   api.invitations.mockResolvedValue([]);
   ghApp.get.mockResolvedValue({ configured: false });
+  keys.list.mockResolvedValue([]);
+  tokensApi.list.mockResolvedValue([]);
   api.freezeStatus.mockResolvedValue({ frozen: false, effectiveScope: '', canManage: true, tenantId: 'org-1', globalActive: false, freezes: [] });
 });
 
@@ -213,5 +223,34 @@ describe('GitHub App panel placement', () => {
     fireEvent.click(screen.getByRole('button', { name: /Team/ }));
     await waitFor(() => expect(api.members).toHaveBeenCalled());
     expect(ghApp.get).not.toHaveBeenCalledWith({ kind: 'org', orgId: 'org-1' });
+  });
+});
+
+describe('Organisation model keys and hand-off tokens', () => {
+  it('shows both to an owner of an organisation', async () => {
+    activeId = 'org-1';
+    render(<Organisations />);
+    expect(await screen.findByRole('heading', { name: 'Organisation model keys' })).toBeInTheDocument();
+    expect(await screen.findByText('ANTHROPIC_API_KEY')).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Hand-off tokens' })).toBeInTheDocument();
+    expect(keys.list).toHaveBeenCalledWith('org-1');
+  });
+
+  it('shows a plain member only the explanation, with no key or token calls', async () => {
+    orgs = [personal, { ...team, role: 'member' }];
+    activeId = 'org-1';
+    render(<Organisations />);
+    expect(await screen.findByText(/Only owners and admins can see or change/)).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Hand-off tokens' })).not.toBeInTheDocument();
+    expect(keys.list).not.toHaveBeenCalled();
+    expect(tokensApi.list).not.toHaveBeenCalled();
+  });
+
+  it('tells a personal organisation that keys belong to an organisation', async () => {
+    orgs = [personal];
+    render(<Organisations />);
+    expect(await screen.findByText(/not to your personal organisation/)).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Hand-off tokens' })).not.toBeInTheDocument();
+    expect(keys.list).not.toHaveBeenCalled();
   });
 });
