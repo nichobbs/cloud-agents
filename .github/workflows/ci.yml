@@ -100,6 +100,11 @@ jobs:
             scripts/test-register-callbacks-mcp.sh \
             scripts/test-repo-mcp-trust.sh \
             docker/repo-mcp-trust.sh \
+            docker/repo-agy-trust.sh \
+            scripts/test-repo-agy-trust.sh \
+            scripts/test-gemini-entrypoint.sh \
+            scripts/test-antigravity-entrypoint.sh \
+            scripts/test-agy-repo-config.sh \
             docker/github-credential-helper.sh \
             scripts/test-github-credential-helper.sh \
             scripts/check-docker-proxy.sh \
@@ -242,6 +247,17 @@ jobs:
       # docker/repo-mcp-trust.sh (a cloned repository's .mcp.json is not trusted unless the session says so).
       - name: Test repository MCP trust rendering
         run: ./scripts/test-repo-mcp-trust.sh
+
+      # The gemini and antigravity entrypoints as the model proxy's targets
+      # (docs/org-model-credentials.md 2.11.3): trust and auth pins, the agy
+      # launch flags and resume, and docker/repo-agy-trust.sh. Offline; the
+      # real-CLI checks need GEMINI_BIN / AGY_BIN and are skipped here (the
+      # Docker build workflow runs them against the image).
+      - name: Test gemini and antigravity entrypoints
+        run: |
+          ./scripts/test-gemini-entrypoint.sh
+          ./scripts/test-antigravity-entrypoint.sh
+          ./scripts/test-repo-agy-trust.sh
 
       # Regression tests for the per-harness instruction rendering
       # (docker/render-branch-policy.sh, #732) and the cloud-agents MCP shim

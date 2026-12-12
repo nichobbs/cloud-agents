@@ -6,15 +6,29 @@
 #
 # Usage: install-harness-cli.sh [--prefix DIR] [--latest-json FILE] TOOL
 #        install-harness-cli.sh --package TOOL | --fallback TOOL
-#   TOOL           claude | codex | gemini | opencode | uv
+#        install-harness-cli.sh --print-pin antigravity
+#   TOOL           claude | codex | gemini | opencode | antigravity | uv
 #   --prefix DIR   npm install prefix (default: npm's global prefix). Ignored
-#                  for uv, which installs into UV_INSTALL_DIR.
+#                  for uv, which installs into UV_INSTALL_DIR. For antigravity
+#                  the binary goes to DIR/bin/agy (default /usr/local/bin/agy).
 #   --latest-json  the npm registry's `latest` metadata for the package (for
 #                  uv, its installer script), which the Dockerfiles ADD so that
 #                  Docker reruns the install layer when a new version is
 #                  published. With HARNESS_CLI_MIN_AGE_DAYS=0 its version is
 #                  installed directly; otherwise it only triggers the rerun.
 #   --package / --fallback  print TOOL's package name / known-good version.
+#   --print-pin antigravity  print a new docker/antigravity-cli.pin from the
+#                  vendor's current manifests (the review step of a bump).
+#
+# antigravity is the genuine Antigravity CLI (`agy`), a closed binary that is
+# NOT on npm (the npm name `antigravity-cli` is a third-party placeholder:
+# never install it). It is installed from the vendor's per-platform manifest
+# at a PINNED version (docker/antigravity-cli.pin), not the newest release:
+# the manifest carries no publish date, so the HARNESS_CLI_MIN_AGE_DAYS
+# cool-down cannot apply, and a deliberate bump of the pin file (reviewed
+# diff, image build, entrypoint tests) is the equivalent. The vendor's own
+# install.sh is read, never executed: it ends by running `agy install`, which
+# edits shell profiles. The SHA-512 of the download is always verified.
 #
 # Used by every runner image at build time and by delegate-task.sh for workers
 # it installs on demand.
@@ -26,6 +40,9 @@
 # version. Bump a FALLBACK version once a newer release has passed the check.
 set -euo pipefail
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+check="$here/check-harness-cli.sh"
+[ -x "$check" ] || check="$(command -v check-harness-cli.sh)"
 prefix=""
 latest_json=""
 while [ "$#" -gt 0 ]; do
@@ -45,9 +62,14 @@ package() {
     gemini)   echo "@google/gemini-cli" ;;
     opencode) echo "opencode-ai" ;;
     uv)       echo "uv" ;;
+    # antigravity is deliberately absent: it is not an npm package.
     *) return 1 ;;
   esac
 }
+# The antigravity pin file: `version X.Y.Z` and one `PLATFORM SHA512 URL` line
+# per platform, all from the vendor's manifests (see --print-pin).
+agy_pin_file() { echo "${AGY_PIN_FILE:-$here/antigravity-cli.pin}"; }
+agy_pin_version() { awk '$1 == "version" {print $2; exit}' "$(agy_pin_file)"; }
 fallback() {
   case "$1" in
     claude)   echo "2.1.304" ;;
@@ -55,6 +77,7 @@ fallback() {
     gemini)   echo "0.51.0" ;;
     opencode) echo "1.18.4" ;;
     uv)       echo "0.12.0" ;;
+    antigravity) agy_pin_version ;;
   esac
 }
 
@@ -62,10 +85,117 @@ case "$tool" in
   --package)  package "${2:-}"; exit ;;
   --fallback) fallback "${2:-}"; exit ;;
 esac
+AGY_MANIFEST_BASE_URL="${AGY_MANIFEST_BASE_URL:-https://antigravity-cli-auto-updater-974169037036.us-central1.run.app}"
+AGY_PLATFORMS="linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl"
+
+agy_platform() {
+  if [ -n "${AGY_PLATFORM:-}" ]; then echo "$AGY_PLATFORM"; return; fi
+  [ "$(uname -s)" = Linux ] || { echo "install-harness-cli: antigravity: Linux only here, not $(uname -s)" >&2; return 1; }
+  local arch libc=""
+  case "$(uname -m)" in
+    x86_64|amd64) arch=amd64 ;;
+    aarch64|arm64) arch=arm64 ;;
+    *) echo "install-harness-cli: antigravity: unsupported architecture $(uname -m)" >&2; return 1 ;;
+  esac
+  # The same musl test as the vendor's install.sh.
+  if [ -f /lib/libc.musl-x86_64.so.1 ] || [ -f /lib/libc.musl-aarch64.so.1 ] || ldd /bin/ls 2>&1 | grep -q musl; then
+    libc=_musl
+  fi
+  echo "linux_${arch}${libc}"
+}
+
+# agy_fetch URL [OUT]: a bounded, retried download (stdout when OUT is omitted).
+agy_fetch() {
+  local url="$1" out="${2:-}"
+  if [ -n "$out" ]; then
+    curl -fsSL --connect-timeout 10 --max-time 600 --retry 3 --retry-delay 3 -o "$out" "$url"
+  else
+    curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 --retry-delay 3 "$url"
+  fi
+}
+
+# agy_manifest PLATFORM: the vendor manifest JSON, only when it is well formed
+# and names a download under the vendor's own storage path. Fails otherwise.
+agy_manifest() {
+  local json
+  json="$(agy_fetch "$AGY_MANIFEST_BASE_URL/manifests/$1.json")" || return 1
+  jq -e --arg files "${AGY_ALLOW_FILE_URLS:-0}" \
+    '(.version | type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$"))
+     and (.sha512 | type == "string" and test("^[0-9a-f]{128}$"))
+     and (.url | type == "string"
+          and (startswith("https://storage.googleapis.com/antigravity-public/")
+               or ($files == "1" and startswith("file://"))))' \
+    <<< "$json" > /dev/null || return 1
+  printf '%s\n' "$json"
+}
+
+if [ "${1:-}" = --print-pin ]; then
+  [ "${2:-}" = antigravity ] || { echo "usage: install-harness-cli.sh --print-pin antigravity" >&2; exit 2; }
+  version=""; lines=""
+  for platform in $AGY_PLATFORMS; do
+    m="$(agy_manifest "$platform")" || { echo "install-harness-cli: no valid manifest for $platform" >&2; exit 1; }
+    v="$(jq -r .version <<< "$m")"
+    [ -z "$version" ] || [ "$version" = "$v" ] || { echo "install-harness-cli: platforms disagree on the version ($version, $v)" >&2; exit 1; }
+    version="$v"
+    lines="$lines$platform $(jq -r '.sha512 + " " + .url' <<< "$m")"$'\n'
+  done
+  printf 'version %s\n%s' "$version" "$lines"
+  exit 0
+fi
+
+install_antigravity() {
+  local pin platform want_version want_sha want_url m="" mv="" ms="" mu=""
+  pin="$(agy_pin_file)"
+  [ -f "$pin" ] || { echo "install-harness-cli: antigravity: pin file $pin not found" >&2; return 1; }
+  platform="$(agy_platform)" || return 1
+  want_version="$(agy_pin_version)"
+  read -r want_sha want_url < <(awk -v p="$platform" '$1 == p {print $2, $3; exit}' "$pin") || true
+  if [ -z "${want_version:-}" ] || [ -z "${want_sha:-}" ] || [ -z "${want_url:-}" ]; then
+    echo "install-harness-cli: antigravity: $pin has no pin for $platform" >&2; return 1
+  fi
+  # The vendor manifest is advisory for a pinned install: it tells us whether
+  # the vendor has moved on, and whether it changed bytes under our version.
+  if m="$(agy_manifest "$platform" 2> /dev/null)"; then
+    mv="$(jq -r .version <<< "$m")"; ms="$(jq -r .sha512 <<< "$m")"; mu="$(jq -r .url <<< "$m")"
+    if [ "$mv" = "$want_version" ]; then
+      if [ "$ms" != "$want_sha" ] || [ "$mu" != "$want_url" ]; then
+        echo "install-harness-cli: antigravity: the vendor manifest names $mv with a different download or SHA-512 than the pin; refusing. Review it and bump deliberately (--print-pin antigravity)." >&2
+        return 1
+      fi
+    else
+      echo "install-harness-cli: antigravity: the vendor manifest is at $mv; installing the pinned $want_version (bump docker/antigravity-cli.pin deliberately)" >&2
+    fi
+  else
+    echo "install-harness-cli: WARNING: could not read the vendor manifest for $platform; installing the pinned $want_version" >&2
+  fi
+  local dir dest
+  dir="$(mktemp -d)"
+  dest="${prefix:-/usr/local}/bin"
+  echo "install-harness-cli: antigravity $want_version ($platform)" >&2
+  agy_fetch "$want_url" "$dir/agy.tar.gz" || { rm -rf "$dir"; echo "install-harness-cli: antigravity: download failed" >&2; return 1; }
+  if [ "$(sha512sum "$dir/agy.tar.gz" | cut -d' ' -f1)" != "$want_sha" ]; then
+    rm -rf "$dir"
+    echo "install-harness-cli: antigravity: SHA-512 of the download does not match the pin; aborting" >&2
+    return 1
+  fi
+  # Only a single member named `antigravity` is ever extracted.
+  if [ "$(tar -tzf "$dir/agy.tar.gz" | sed 's#^\./##')" != antigravity ]; then
+    rm -rf "$dir"
+    echo "install-harness-cli: antigravity: the archive does not hold exactly one file named antigravity" >&2
+    return 1
+  fi
+  tar -xzf "$dir/agy.tar.gz" -C "$dir" antigravity
+  mkdir -p "$dest"
+  install -m 755 "$dir/antigravity" "$dest/agy"
+  rm -rf "$dir"
+  "$check" --bin "$dest/agy" antigravity
+}
+
+if [ "$tool" = antigravity ]; then
+  install_antigravity
+  exit $?
+fi
 pkg="$(package "$tool")" || { echo "usage: install-harness-cli.sh [--prefix DIR] [--latest-json FILE] TOOL" >&2; exit 2; }
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-check="$here/check-harness-cli.sh"
-[ -x "$check" ] || check="$(command -v check-harness-cli.sh)"
 
 # retry CMD...: three attempts, five seconds apart (transient registry errors).
 retry() {

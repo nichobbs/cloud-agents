@@ -1,6 +1,6 @@
 # Organisation model credentials (design)
 
-Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage), 2 (routes and audit) and 3 (grant record and run tokens) are built, see "Build status" in section 4; the rest is not. It
+Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage), 2 (routes and audit) and 3 (grant record and run tokens) are built, see "Build status" in section 4. The runner image and entrypoint changes of section 2.11.3 (recommendations 1 to 4, and the Gemini trust and auth pins) are built; see "Implemented" under 2.11.3. The proxy is not built. It
 closes the main residual in `docs/handoff-token.md` ("No vault model credentials") so that a run started with an
 `rf_` hand-off token (`docs/rangefinder-handoff.md`) works end to end, **without the agent ever holding the
 organisation's key**: the key stays in the database and a new model proxy injects it per request (section 2.11).
@@ -537,7 +537,52 @@ token ends the run with a clear error.
 `modelProvider` `gemini` (inline `--settings`) and `--dangerously-skip-permissions`. The delegation `gemini` branch gains
 `pass_env GOOGLE_GEMINI_BASE_URL`, and an `antigravity` branch (once the image exists) needs the same variables.
 
-##### Recommendation: image and entrypoint changes for a later PR, and timing
+##### Implemented: image and entrypoint changes (recommendations 1 to 4)
+
+The author confirmed Google's terms for a build-time download. Built, with `gemini` and `antigravity` as separate
+images; the proxy itself (section 2.11.1 onwards) and the Lyric-side `pass_env`/variables are still to do.
+
+- **Pin and install.** `docker/antigravity-cli.pin` holds `version` and, per platform (`linux_amd64`, `linux_arm64`,
+  `linux_amd64_musl`, `linux_arm64_musl`), the SHA-512 and URL, taken from the vendor manifests. `install-harness-cli.sh
+  antigravity` reads the vendor manifest only as advice (a newer version is a warning; the same version with a different
+  hash or URL is refused; an unreachable manifest falls back to the pin), downloads the pinned URL, verifies the SHA-512,
+  requires the archive to hold exactly one member, installs `agy` to `/usr/local/bin`, and runs the flag check. The vendor
+  `install.sh` was read, not run. There is no manifest date, so `HARNESS_CLI_MIN_AGE_DAYS` does not apply to it. A bump is
+  deliberate: `install-harness-cli.sh --print-pin antigravity` prints the new pin lines to review and commit.
+  `--fallback antigravity` prints the pinned version. The npm package named `antigravity-cli` is never used.
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` is set in the image and the entrypoint. The musl pins were copied from the
+  manifest, not downloaded.
+- **Checker.** `check-harness-cli.sh antigravity` requires `--model --dangerously-skip-permissions --print
+  --output-format --conversation --settings` (and the value `json`) in `agy --help`; the gemini list is unchanged.
+- **Entrypoint.** `agy --settings '{"modelProvider":"gemini"}' --model M --dangerously-skip-permissions --output-format
+  json --print PROMPT`, plus `--conversation ID` on resume. `M` defaults to `CLOUD_AGENTS_AGY_DEFAULT_MODEL`, itself
+  `gemini-3.1-pro`; Lyric's `defaultModelForHarness` still returns `gemini-2.5-pro` for `antigravity`, which `agy`
+  rejects, so the entrypoint maps it (a Lyric follow-up should change the default). Only `GEMINI_API_KEY` is accepted;
+  `gemini` is never run. The conversation id is read from the first run's JSON and kept per session on the home volume;
+  `NATIVE_SESSION_ID` is used if that conversation exists there. **Output format:** `--output-format json` is one
+  object whose `response` the existing render layer shows; `agy`'s `stream-json` is not the Claude shape and has no
+  adapter yet, so antigravity runs have no live streaming and no hash-chained capture until a Lyric adapter is added.
+- **Skip-permissions.** `--dangerously-skip-permissions` replaces `--yolo`: the isolation model (all capabilities
+  dropped, no socket, default-deny egress) is the boundary, as for the other harnesses.
+- **Registration.** `register-callbacks-mcp.sh` and `inject-library.sh` write `~/.gemini/config/mcp_config.json`; skills
+  go to `.agents/skills`, subagents to `.agents/agents` (without a `model` line). `agy mcp list` shows only the global
+  file.
+- **Repository config.** Checked on 1.5.29 (`scripts/test-agy-repo-config.sh`): workspace settings and `.env` files do not
+  change the provider or endpoint; workspace MCP, hooks and plugins run commands unprompted. `docker/repo-agy-trust.sh`
+  moves them aside (`docs/runner-isolation.md`).
+- **Gemini CLI.** `entrypoint-gemini.sh` sets `GEMINI_CLI_TRUST_WORKSPACE=true`, pins
+  `security.auth.selectedType=gemini-api-key` in the user settings and in a system settings file
+  (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`; outranks a repository `.gemini/settings.json`, and is skipped by the CLI if a parent
+  directory is group or world writable, so the entrypoint tightens `$HOME` and `~/.gemini`), and pins
+  `GOOGLE_GEMINI_BASE_URL` to the public endpoint when unset: a repository `.env` can set that variable when it is unset,
+  which would send a direct-key run's key to a repository-chosen host. Checked against 0.73.0 and 0.51.0 with a stub.
+  A repository's own `.gemini/settings.json` MCP servers still load (unchanged residual); `HTTPS_PROXY` from a
+  repository `.env` is not addressed.
+- **Not changed:** Lyric source, the proxy, the API's variables, `delegate-task.sh` beyond passing
+  `GOOGLE_GEMINI_BASE_URL`. Still open from the live check: `play.googleapis.com` under restricted egress, and the
+  `.agents/agents` subagent format.
+
+##### Recommendation: image and entrypoint changes for a later PR, and timing (historical; now implemented above)
 
 1. **Do not ship genuine `agy` as the existing `antigravity:base` by relinking.** Build it as its own image change in a
    separate PR: replace the `install-harness-cli.sh ... gemini` and `ln -sf ... agy` lines in
@@ -959,7 +1004,7 @@ Ordering rules, and why:
 The first review's questions 1 to 4, 6 and 7 are decisions now (see the top of this document) and question 5 is
 resolved by the design. What is left:
 
-1. **Which binary is "agy", and does the proxy serve both Google CLIs?** Investigated (section 2.11.3, evidence-marked).
+1. **Which binary is "agy", and does the proxy serve both Google CLIs?** (Terms confirmed by the author; image and entrypoint changes built, see "Implemented" in 2.11.3. What remains is the proxy and its live check.) Investigated (section 2.11.3, evidence-marked).
    In this repository's `antigravity:base` image `agy` is a link to the Gemini CLI; the genuine Antigravity CLI is a
    separate closed binary installed from Google's own manifest, not npm. It has a documented API-key mode and a
    documented `GOOGLE_GEMINI_BASE_URL` override, and a real run against a stub showed it sending a Gemini-shaped request

@@ -136,7 +136,30 @@ register_callbacks_mcp() {
                 apply_to_file "$file" jq 'del(.mcp["cloud-agents"])' "$file"
             fi
             ;;
-        gemini|antigravity)
+        antigravity)
+            # The genuine Antigravity CLI (agy) reads MCP servers from
+            # ~/.gemini/config/mcp_config.json (global) and <workspace>/.agents/
+            # mcp_config.json, NOT .gemini/settings.json (docs/org-model-
+            # credentials.md 2.11.3). The global file lives on the per-user home
+            # volume, which concurrent sessions share, so the entry carries no
+            # session state: agy starts the shim with its own environment
+            # (CLOUD_AGENTS_API_URL, CLOUD_AGENTS_CALLBACK_TOKEN and, set by
+            # entrypoint-antigravity.sh, CLOUD_AGENTS_SESSION_ID), which the
+            # live check confirms. No token is ever written, so nothing here
+            # needs a git exclusion. The workspace file is not used: the
+            # repository's own is set aside for the run (repo-agy-trust.sh).
+            command -v jq >/dev/null 2>&1 || return 0
+            local file="${HOME}/.gemini/config/mcp_config.json"
+            mkdir -p "$(dirname "$file")"
+            [ -f "$file" ] || printf '{}' > "$file"
+            if [ "$active" = "1" ]; then
+                apply_to_file "$file" jq \
+                   '.mcpServers["cloud-agents"] = {command: "cloud-agents-shim"}' "$file"
+            elif jq -e '.mcpServers["cloud-agents"]' "$file" >/dev/null 2>&1; then
+                apply_to_file "$file" jq 'del(.mcpServers["cloud-agents"])' "$file"
+            fi
+            ;;
+        gemini)
             command -v jq >/dev/null 2>&1 || return 0
             local file="$ws/.gemini/settings.json"
             mkdir -p "$ws/.gemini"

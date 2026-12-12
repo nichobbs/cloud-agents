@@ -35,7 +35,10 @@ cd /workspace
 case "$HARNESS" in
     claude)             SKILLS_DIR=".claude/skills";   AGENTS_DIR=".claude/agents"   ;;
     codex)              SKILLS_DIR=".agents/skills";   AGENTS_DIR=".codex/agents"    ;;
-    gemini|antigravity) SKILLS_DIR=".gemini/skills";   AGENTS_DIR=".gemini/agents"   ;;
+    gemini)             SKILLS_DIR=".gemini/skills";   AGENTS_DIR=".gemini/agents"   ;;
+    # The genuine Antigravity CLI discovers workspace skills and subagents under
+    # .agents/ (docs/org-model-credentials.md 2.11.3), not .gemini/.
+    antigravity)        SKILLS_DIR=".agents/skills";   AGENTS_DIR=".agents/agents"   ;;
     opencode)           SKILLS_DIR=".opencode/skills"; AGENTS_DIR=".opencode/agents" ;;
     *)
         echo "inject-library.sh: unknown harness '$HARNESS', skipping" >&2
@@ -76,8 +79,10 @@ render_skills() {
 }
 
 # ── Subagents: YAML-frontmatter harnesses (claude, gemini) ─────────────────
+# $2 = "no-model": leave the model line out. agy's subagent `model` is one of
+# inherit/flash/pro, not a provider model id, so a profile's value is not passed.
 render_subagents_yaml_frontmatter() {
-    local dir="$1"
+    local dir="$1" with_model="${2:-model}"
     mkdir -p "$dir"
     find "$dir" -mindepth 1 -maxdepth 1 -name 'cloud-agents-*.md' -delete 2>/dev/null || true
     [ -n "${CLOUD_AGENTS_SUBAGENTS_B64:-}" ] || return 0
@@ -93,7 +98,7 @@ render_subagents_yaml_frontmatter() {
             printf -- '---\n'
             printf 'name: %s\n' "$name_json"
             printf 'description: %s\n' "$desc_json"
-            if [ -n "$model" ]; then
+            if [ -n "$model" ] && [ "$with_model" = model ]; then
                 printf 'model: %s\n' "$(jq -r '.model | @json' <<<"$item")"
             fi
             printf -- '---\n'
@@ -231,6 +236,7 @@ mcp_headers_json() {
 #   gemini   -> {"httpUrl": ..., "headers": {...}} (no "type" — Gemini CLI
 #               selects transport by which of command/url/httpUrl is present)
 #   opencode -> {"type": "remote", "url": ..., "headers": {...}}
+#   agy      -> {"serverUrl": ..., "headers": {...}} (Streamable HTTP only)
 # `headers` is always present (possibly `{}`), matching how stdio's `env` is
 # always emitted even when empty.
 render_mcp_json() {
@@ -269,6 +275,9 @@ render_mcp_json() {
                         ;;
                     opencode)
                         entry=$(jq -c --argjson headers "$headers_json" '{type: "remote", url: .url, headers: $headers}' <<<"$item")
+                        ;;
+                    agy)
+                        entry=$(jq -c --argjson headers "$headers_json" '{serverUrl: .url, headers: $headers}' <<<"$item")
                         ;;
                     *)
                         entry=$(jq -c --argjson headers "$headers_json" '{type: "http", url: .url, headers: $headers}' <<<"$item")
@@ -387,9 +396,18 @@ case "$HARNESS" in
         render_subagents_yaml_frontmatter "$AGENTS_DIR"
         render_mcp_json ".claude/mcp.json" '{"mcpServers":{}}' "mcpServers" "claude"
         ;;
-    gemini|antigravity)
+    gemini)
         render_subagents_yaml_frontmatter "$AGENTS_DIR"
         render_mcp_json ".gemini/settings.json" '{}' "mcpServers" "gemini"
+        ;;
+    antigravity)
+        render_subagents_yaml_frontmatter "$AGENTS_DIR" no-model
+        # Global, on the per-user home volume: agy's per-session MCP file would be
+        # the repository's own .agents/mcp_config.json, which repo-agy-trust.sh sets
+        # aside. Keys are cloud-agents-lib-*, so only this script's entries are ever
+        # replaced, but concurrent sessions of one user share the file (residual,
+        # docs/org-model-credentials.md 2.11.3).
+        render_mcp_json "${HOME}/.gemini/config/mcp_config.json" '{"mcpServers":{}}' "mcpServers" "agy"
         ;;
     opencode)
         render_subagents_opencode "$AGENTS_DIR"
