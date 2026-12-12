@@ -77,12 +77,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0024_handoff_push_queue", statements = handoffPushQueueStatements()),
     PgMigration(version = "0025_tenant_model_credentials", statements = tenantModelCredentialStatements()),
     PgMigration(version = "0026_grant_model_source", statements = grantModelSourceStatements()),
-    PgMigration(version = "0027_run_model_tokens", statements = runModelTokenStatements())
+    PgMigration(version = "0027_run_model_tokens", statements = runModelTokenStatements()),
+    PgMigration(version = "0028_model_caps", statements = modelCapStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0027_run_model_tokens"
+  return "0028_model_caps"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1657,7 +1658,7 @@ func runModelTokenStatements(): slice[String] {
     "GRANT SELECT, INSERT ON public.run_model_tokens TO cloudagents_app",
     "GRANT UPDATE (first_used_at, last_used_at, request_count, revoked_at, revoked_reason) " +
       "ON public.run_model_tokens TO cloudagents_app",
-    runModelTokenGuardFn(),
+    runModelTokenGuardFn("CREATE", false),
     "CREATE TRIGGER run_model_tokens_guard BEFORE UPDATE ON public.run_model_tokens FOR EACH ROW " +
       "EXECUTE FUNCTION public.run_model_tokens_guard()"
   ]
@@ -1666,8 +1667,8 @@ func runModelTokenStatements(): slice[String] {
 /// What an UPDATE of a `run_model_tokens` row may do, enforced where it cannot be bypassed. Every
 /// column the service role cannot update is also refused here, so the owner role's mistakes are caught
 /// too (the table is never rewritten, only used and revoked).
-func runModelTokenGuardFn(): String {
-  return "CREATE FUNCTION public.run_model_tokens_guard() RETURNS trigger LANGUAGE plpgsql " +
+func runModelTokenGuardFn(createVerb: in String, useClock: in Bool): String {
+  return createVerb + " FUNCTION public.run_model_tokens_guard() RETURNS trigger LANGUAGE plpgsql " +
     "SET search_path = pg_catalog, public AS $fn$ BEGIN " +
     "IF NEW.token_hash IS DISTINCT FROM OLD.token_hash OR NEW.session_id IS DISTINCT FROM OLD.session_id OR " +
     "NEW.run_seq IS DISTINCT FROM OLD.run_seq OR NEW.tenant_id IS DISTINCT FROM OLD.tenant_id OR " +
@@ -1688,5 +1689,30 @@ func runModelTokenGuardFn(): String {
     "IF OLD.last_used_at IS NOT NULL AND NEW.last_used_at IS NULL THEN " +
     "RAISE EXCEPTION 'run_model_tokens: last_used_at is not cleared' USING ERRCODE = 'check_violation'; END IF; " +
     "IF NEW.revoked_at IS NOT NULL THEN NEW.revoked_at := pg_catalog.now(); END IF; " +
+    (if useClock {
+      "IF NEW.first_used_at IS DISTINCT FROM OLD.first_used_at THEN NEW.first_used_at := pg_catalog.now(); END IF; " +
+        "IF NEW.last_used_at IS DISTINCT FROM OLD.last_used_at THEN NEW.last_used_at := pg_catalog.now(); END IF; "
+    } else {
+      ""
+    }) +
     "RETURN NEW; END $fn$"
+}
+
+/// Migration 0028: the caps on runs that use an organisation's model key (docs/org-model-credentials.md
+/// sections 2.7 and 2.11.8). Two PARTIAL indexes on `run_credential_grants`, only over the rows the caps
+/// count (`model_source = 'org_proxy'`, so the index carries nothing for ordinary runs): `(tenant_id, user_id,
+/// occurred_at)` for the per-hand-off-token count and `(tenant_id, occurred_at)` for the per-organisation count,
+/// which the first cannot serve as a range scan. The table stays INSERT and SELECT only; no new privilege.
+///
+/// It also replaces the `run_model_tokens` guard trigger function so that `first_used_at` and `last_used_at`
+/// are the DATABASE's clock whenever they change, as `revoked_at` already was (a service role with a skewed or
+/// hostile clock can no longer write a backdated or future use time; the audit-oriented columns are DB-timed).
+func modelCapStatements(): slice[String] {
+  return [
+    "CREATE INDEX run_credential_grants_org_proxy_user ON public.run_credential_grants (tenant_id, user_id, occurred_at) " +
+      "WHERE model_source = 'org_proxy'",
+    "CREATE INDEX run_credential_grants_org_proxy_tenant ON public.run_credential_grants (tenant_id, occurred_at) " +
+      "WHERE model_source = 'org_proxy'",
+    runModelTokenGuardFn("CREATE OR REPLACE", true)
+  ]
 }

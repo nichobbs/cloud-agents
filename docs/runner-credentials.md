@@ -221,7 +221,7 @@ give the run its token: `not_configured`, `no_installation`, `repos_not_covered`
 `app_permissions` (the requested set), `app_token_expires_at`, `installation_id`,
 `model_source` (migration `0026`: empty for every row so far; `org_proxy` for a run whose container receives only a
 per-run model proxy token, in which case `credential_names` is the token's **scope**, not names delivered to the container,
-and no value or token is in any row; `docs/org-model-credentials.md` 2.5; nothing writes it yet), and
+and no value or token is in any row; `docs/org-model-credentials.md` 2.5; nothing writes it yet; the daily run caps count the BASE rows with this source, never a `request_secret`, renewal or push row, `CloudAgents.PgStore.ModelCaps`, migration `0028`), and
 `grant_digest`: the SHA-256 of a canonical JSON form of the fields above (without `id` and
 `occurred_at`; `model_source` joins the form only when non-empty, so every earlier row's digest is unchanged), so a later governed-run attestation can bind to it without trusting the
 table's ordering. **No value, token, key or JWT is ever in the row.**
