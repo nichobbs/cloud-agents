@@ -1,6 +1,6 @@
 # Organisation model credentials (design)
 
-Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage), 2 (routes and audit), 3 (grant record and run tokens), 4 (caps), 5 (the proxy) and 6 (selection and the opt-in flag) are built, see "Build status" in section 4. The runner image and entrypoint changes of section 2.11.3 (recommendations 1 to 4, and the Gemini trust and auth pins) are built; see "Implemented" under 2.11.3. The proxy is built (PR 5) and the start path that mints its tokens is built (PR 6, migration 0029; see "Build status"), so an opted-in hand-off token now runs end to end, pending the live checks listed under PR 6. It
+Status: design, second review (the author's answers to the first review are recorded below). Build plan PRs 1 (storage), 2 (routes and audit), 3 (grant record and run tokens), 4 (caps), 5 (the proxy), 6 (selection and the opt-in flag) and 7 (the frontend) are built, see "Build status" in section 4. The runner image and entrypoint changes of section 2.11.3 (recommendations 1 to 4, and the Gemini trust and auth pins) are built; see "Implemented" under 2.11.3. The proxy is built (PR 5) and the start path that mints its tokens is built (PR 6, migration 0029; see "Build status"), so an opted-in hand-off token now runs end to end, pending the live checks listed under PR 6. It
 closes the main residual in `docs/handoff-token.md` ("No vault model credentials") so that a run started with an
 `rf_` hand-off token (`docs/rangefinder-handoff.md`) works end to end, **without the agent ever holding the
 organisation's key**: the key stays in the database and a new model proxy injects it per request (section 2.11).
@@ -1117,11 +1117,27 @@ new migrations are `0025` or later); take the next free number if another lands 
   (pure) and `tests/org_proxy_start_tests.l` (live Postgres: the flag, its immutability, the plan matrix, mint then record, a
   failing grant revoking the token, the caps, the early 409 and 429 through the real `admitRequest`, the freeze refusal coming first,
   and a token without the flag unchanged); the `docker_manager` glue itself needs a Docker host.
+- **PR 7 (frontend): built.** On the Organisations page (`frontend/src/pages/Organisations.tsx`) two panels, both for owners and
+  admins of an organisation. **Organisation model keys** (`components/OrgModelKeysPanel.tsx`) lists the two storable names
+  (`ANTHROPIC_API_KEY` for Claude Code, `GEMINI_API_KEY` for Antigravity) with set or not set, when and by whom, and sets,
+  replaces or revokes a key (revoke asks for confirmation). The key goes through a write-only password field: labelled,
+  `autocomplete="off"`, never pre-filled, cleared the moment it is submitted (a failed save needs it typed again), sent only in
+  the PUT body, and held in no URL, log, toast, query cache or browser storage; the client reads only `name`, `updatedAt` and
+  `updatedBy` from a listing, so a value could not be shown even if the server sent one. A plain member and a personal
+  organisation see an explanation instead and make no key calls. **Hand-off tokens** (`components/HandoffTokensPanel.tsx`) did
+  not exist in the frontend, so this PR adds list, create and revoke for owners and admins, with the opt-in checkbox "Use the
+  organisation's model keys" (off by default; the text says it is fixed at creation and that a new token replaces it), the flag
+  shown on each listed token, the secret shown once, and a help list of the refusal codes (409 `no_model_credential`,
+  `model_proxy_not_configured`, `model_harness_unsupported`, `model_harness_gated`; 429 `throttled`) in plain words. Errors
+  (400, 403, 404, 409, 429, 5xx, no connection) map to fixed text in `lib/modelKeys.ts`; the server's own message is never
+  shown, and only a `code` on a known list is read from a body. A frontend test reads `storableNames` from
+  `src/org_model_credentials/core.l` and fails if the UI's list drifts. The frontend has no lint script, so verification is
+  `tsc`, the Vitest suite and the production build. No backend, migration or route changed.
+  there is no moment when a token can use an organisation key without a cap. The proxy also enforces them (2.11.8).
 
 Ordering rules, and why:
 
 - **Caps before the opt-in flag.** The flag and the mint field arrive only in PR 6, after the caps exist (PR 4), so
-  there is no moment when a token can use an organisation key without a cap. The proxy also enforces them (2.11.8).
 - **The proxy before the opt-in flag.** PR 5 lands before PR 6, and PR 6 is the first change that points a run at the
   proxy. There is therefore no build in which an opted-in run could receive a key in its environment: the "key in the
   environment" path of the first draft is never built.

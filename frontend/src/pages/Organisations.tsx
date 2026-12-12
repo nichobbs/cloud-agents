@@ -3,6 +3,8 @@ import { useOrgs } from '../context/OrgContext';
 import { getLogin } from '../lib/auth';
 import { SUSPENDED_REASON, inviteLink, orgsApi } from '../lib/orgs';
 import { GithubAppPanel } from './GithubAppPanel';
+import { HandoffTokensPanel } from '../components/HandoffTokensPanel';
+import { OrgModelKeysPanel } from '../components/OrgModelKeysPanel';
 import type { FreezeStatus, Org, OrgInvitation, OrgMember, OrgRole } from '../lib/orgs';
 
 
@@ -289,6 +291,7 @@ function OrgDetail({
         <>
           <div style={mutedStyle}>Your personal organisation has no members to manage.</div>
           <GithubAppPanel scope={{ kind: 'personal' }} onError={onError} />
+          <OrgModelKeysPanel orgId={org.id} kind={org.kind} role={org.role} />
         </>
       ) : (
         <>
@@ -386,6 +389,14 @@ function OrgDetail({
           )}
 
           {canInvite && <GithubAppPanel scope={{ kind: 'org', orgId: org.id }} onError={onError} />}
+
+          <OrgModelKeysPanel
+            orgId={org.id}
+            kind={org.kind}
+            role={org.role}
+            loginOf={id => members.find(m => m.userId === id)?.githubLogin || id}
+          />
+          {canInvite && <HandoffTokensPanel orgId={org.id} />}
 
           {canInvite && (
             <>

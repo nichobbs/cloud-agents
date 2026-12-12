@@ -225,7 +225,7 @@ new token cannot read the old token's sessions; overlap the two for as long as r
 - **No vault model credentials (a token without the opt-in).** Vault credentials are per user and a token is no user, so a run it starts receives
   no vault model API key (the repository credential can still come from the organisation's GitHub App). Until
   organisation-level model credentials exist, such a run needs another source for its harness credentials. This is
-  the main follow-up before the token is useful end to end. The answer is `docs/org-model-credentials.md` (built; mint the token with `"useOrgModelCredentials": true`):
+  the main follow-up before the token is useful end to end. The answer is `docs/org-model-credentials.md` (built; mint the token with `"useOrgModelCredentials": true`, or tick "Use the organisation's model keys" under Hand-off tokens on the Organisations page):
   an organisation owner or admin stores the key, a token is minted with an immutable opt-in flag, and a **model proxy**
   injects the key per request so the agent never holds it (decided: the first harnesses are `claude` and
   `antigravity`). Revoking such a token also stops the model access of a run already in flight, at its next
