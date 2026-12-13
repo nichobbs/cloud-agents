@@ -273,7 +273,11 @@ needs_human item gets one structured comment (reason, blockers as `#N` or
 identified by a hidden `<!-- agent-ledger:session=…;item=… -->` marker and
 edited in place as the item changes. Once the item is unstuck the comment is
 rewritten as resolved rather than deleted. A comment deleted on GitHub is
-found again by its marker or posted anew.
+found again by its marker or posted anew. The marker only counts when it
+starts the comment and the comment was written by the token's own GitHub
+account (`GET /user`, resolved per lookup; if that fails the lookup fails
+closed), so another user pasting the marker cannot make the ledger edit or
+adopt their comment (#1116).
 
 **Inbound.** Each pass reads the issue before writing:
 

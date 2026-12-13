@@ -13,6 +13,7 @@ import Std.Json
 import CloudAgents.Streaming
 import CloudAgents.GitHubApi
 import CloudAgents.Ledger.GitHubSync
+import CloudAgents.Ledger.Model.{asciiLower}
 
 pub interface GitHubPort {
   /// The issue's state ("open" / "closed") and label names.
@@ -28,7 +29,10 @@ pub interface GitHubPort {
 
   func removeLabel(ownerRepo: in String, number: in String, label: in String): Result[Unit, String]
 
-  /// The id of the issue comment containing `marker`, or "" when none does.
+  /// The id of the issue comment that starts with `marker` and was written by
+  /// the token's own account, or "" when none does. Anyone who can comment on
+  /// the issue can paste the (guessable) marker, so a comment by another
+  /// author is never taken for the ledger's own.
   func findComment(ownerRepo: in String, number: in String, marker: in String): Result[String, String]
 
   /// Post a comment; returns its id.
@@ -87,11 +91,14 @@ impl GitHubPort for HttpGitHubPort {
   func findComment(ownerRepo: in String, number: in String, marker: in String): Result[String, String] {
     // The ledger's comment is posted by the owner and edited in place, so a
     // few pages of 100 cover any real issue.
+    // The comment is the token owner's own; resolve who that is so a forged
+    // marker from another account is not matched. Unknown -> fail closed.
+    val me = parseUserLogin(call(self.token, "GET", "https://api.github.com/user", "")?)?
     var page = 1
     while page <= 5 {
       val url = api + ownerRepo + "/issues/" + number + "/comments?per_page=100&page=" + toString(page)
       val body = call(self.token, "GET", url, "")?
-      val found = commentWithMarker(body, marker)
+      val found = commentWithMarker(body, marker, me)
       if found.id.length.toInt() > 0 {
         return Ok(value = found.id)
       }
@@ -256,14 +263,45 @@ pub func idOf(body: in String): Result[String, String] {
   }
 }
 
-/// A page of issue comments: the id of the first whose body contains
-/// `marker` ("" if none) and how many comments the page held.
+/// The `login` of a GitHub `/user` response.
+pub func parseUserLogin(body: in String): Result[String, String] {
+  val doc = match Std.Json.tryParseJson(body) {
+    case Ok(d) -> d
+    case Err(_) -> return Err(error = "unexpected GitHub user response")
+  }
+  defer {
+    Std.Json.disposeJson(doc)
+  }
+  return try {
+    val root = Std.Json.rootElement(doc)
+    if Std.Json.valueKind(root) != kindObject {
+      Err(error = "unexpected GitHub user response")
+    } else {
+      match Std.Json.tryGetProperty(root, "login") {
+        case Some(l) -> {
+          if Std.Json.valueKind(l) == kindString and Std.Json.getString(l).length.toInt() > 0 {
+            Ok(value = Std.Json.getString(l))
+          } else {
+            Err(error = "unexpected GitHub user response")
+          }
+        }
+        case _ -> Err(error = "unexpected GitHub user response")
+      }
+    }
+  } catch Bug as b {
+    Err(error = "unexpected GitHub user response")
+  }
+}
+
+/// A page of issue comments: the id of the first whose body starts with
+/// `marker` and whose author is `author` ("" if none) and how many comments
+/// the page held. An empty `author` matches nothing (fail closed).
 pub record CommentSearch {
   pub id: String
   pub count: Int
 }
 
-pub func commentWithMarker(body: in String, marker: in String): CommentSearch {
+pub func commentWithMarker(body: in String, marker: in String, author: in String): CommentSearch {
   val doc = match Std.Json.tryParseJson(body) {
     case Ok(d) -> d
     case Err(_) -> return CommentSearch(id = "", count = 0)
@@ -285,7 +323,14 @@ pub func commentWithMarker(body: in String, marker: in String): CommentSearch {
             case Some(b) -> if Std.Json.valueKind(b) == kindString { Std.Json.getString(b) } else { "" }
             case _ -> ""
           }
-          if text.contains(marker) {
+          val login = match Std.Json.tryGetProperty(el, "user") {
+            case Some(u) -> match Std.Json.tryGetProperty(u, "login") {
+              case Some(l) -> if Std.Json.valueKind(l) == kindString { Std.Json.getString(l) } else { "" }
+              case _ -> ""
+            }
+            case _ -> ""
+          }
+          if author.length.toInt() > 0 and asciiLower(login) == asciiLower(author) and text.startsWith(marker) {
             found = match Std.Json.tryGetProperty(el, "id") { case Some(i) -> Std.Json.getRawText(i); case _ -> "" }
           }
         }
