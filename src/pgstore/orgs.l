@@ -580,8 +580,10 @@ pub func revokeInvitation(callerId: in String, tenantId: in String, invitationId
 
 /// Accept an invitation as `callerId`. The caller's recorded GitHub login
 /// must match the invited login (case-insensitively), and the invitation
-/// must be unexpired and unused. An existing membership becomes native,
-/// unsuspended, and keeps the higher of its role and the invited one.
+/// must be unexpired and unused. An existing membership becomes native and
+/// keeps the higher of its role and the invited one. A SUSPENDED membership is
+/// refused (Conflict) and the invitation stays unused: only the GitHub sync
+/// lifts a suspension (#1243).
 pub func acceptInvitation(callerId: in String, token: in String): Result[Org, OrgFailure] {
   if token.length == 0 {
     return Err(error = Invalid(message = "token is required"))
@@ -612,13 +614,23 @@ pub func acceptInvitation(callerId: in String, token: in String): Result[Org, Or
   }
   val tenantId = col(inv, "tenant_id")
   val invitedRole = col(inv, "role")
-  val existing = qo(u, "SELECT role FROM memberships WHERE tenant_id = @p0 AND user_id = @p1 FOR UPDATE", [tenantId, callerId])?
+  val existing = qo(u, "SELECT role, suspended::text AS suspended FROM memberships WHERE tenant_id = @p0 AND user_id = @p1 FOR UPDATE", [tenantId, callerId])?
   if existing.length == 0 {
     exo(u, "INSERT INTO memberships (tenant_id, user_id, role, source) VALUES (@p0, @p1, @p2, 'native')", [tenantId, callerId, invitedRole])?
   } else {
+    // A suspension is the GitHub sync's verdict (its token was refused); an invitation from any admin must not
+    // overrule it, and turning the row native would also take it out of the sync's reach for good (#1243). The
+    // invitation is left unused (nothing here commits), so it works once the sync has lifted the suspension.
+    if col(existing[0], "suspended") == "true" {
+      return Err(
+        error = Conflict(
+          message = "your membership in this organisation is suspended until GitHub confirms it again; sign in again, then accept the invitation"
+        )
+      )
+    }
     val current = col(existing[0], "role")
     val role = if roleRank(current) >= roleRank(invitedRole) { current } else { invitedRole }
-    exo(u, "UPDATE memberships SET role = @p2, source = 'native', suspended = false WHERE tenant_id = @p0 AND user_id = @p1", [tenantId, callerId, role])?
+    exo(u, "UPDATE memberships SET role = @p2, source = 'native' WHERE tenant_id = @p0 AND user_id = @p1", [tenantId, callerId, role])?
   }
   exo(u, "UPDATE invitations SET accepted_at = now() WHERE id = @p0", [col(inv, "id")])?
   val org = orgFor(u, tenantId, callerId)?

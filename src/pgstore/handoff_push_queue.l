@@ -255,6 +255,24 @@ pub func finish(
   return Ok(value = true)
 }
 
+/// Whether run `runSeq` of the session has a queue row in any state (its successful end queued a push, which
+/// is open, done or given up). A run that failed, was cancelled, or whose queueing failed has none. The push
+/// flow asks it about a NEWER run before it lets that run's push stand in for an older one (#1449).
+pub func hasRowForRun(
+  sessionId: in String, runSeq: in Int, sc: in CloudAgents.Pg.TenantScope
+): Result[Bool, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val params: slice[String] = [sessionId, toString(runSeq)]
+  val rows = CloudAgents.PgStore.q(
+    u, "SELECT 1 AS one FROM handoff_push_queue WHERE session_id = @p0 AND run_seq = @p1::integer LIMIT 1", params
+  )?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = rows.length > 0)
+}
+
 /// How the session's CURRENT run's push stands: `isOpen` when the session's `run_seq` has a row that is
 /// `pending` or `pushing`. A row of an earlier run is never shown as the current one (the summary shows
 /// only the current run's push, like `HandoffPushOutcomes.latestOutcome`).

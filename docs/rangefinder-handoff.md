@@ -27,7 +27,8 @@ happens in an isolated runner and comes back as proof. Words follow the book: a 
    a fenced block, never an instruction to cloud-agents.
 3. cloud-agents runs the agent in a runner under the existing credential policy (default-deny egress, the profile's
    grants, the freeze gate). The agent works on the `rf/...` branch in the workspace and is told not to push or open a
-   pull request: cloud-agents does both at the end (decision 1).
+   pull request: cloud-agents does both at the end (decision 1). The instruction is a convenience, not the control:
+   the control is that the agent's repository token is read-only (see "How the agent is kept from pushing" below).
 4. Rangefinder writes the same `started`, `finished`, `failed` lines to the slice's note, with preset `cloud-agents`
    and the cloud-agents session id, and learns the run has ended by polling.
 5. On `finished`, Rangefinder reads back the branch and commit count (from source control, not from the agent), the
@@ -81,6 +82,31 @@ on one by one; each still needs its own review when built.
    several. Recommendation: one cloud-agents session per task, grouped in one cloud-agents space (shown as the slice)
    so the owner-approved plan, the contract between areas and the decision queue are shared. Rangefinder's approved
    plan could seed the space plan.
+
+## How the agent is kept from pushing
+
+"Never held by the agent" in decision 1 holds because of the following, each of which can be checked in the code or
+through `GET /api/sessions/{id}/credential-grants`; none of it relies on the prompt.
+
+1. **A read-only clone credential for these runs.** A run of a session started by an `rf_` token mints its repository
+   token with `HandoffPush.runPermissionsJson` (`contents`, `pull_requests`, `checks` and `metadata` at `read`, no
+   write permission) on the session's repository only. GitHub rejects a push or a pull request made with it by
+   any tool (git, `gh`, an MCP server, `curl`). The run's grant row records the permissions.
+2. **The vault token cannot stand in for it.** The owner of such a session is the synthetic `handoff:<token id>`, not
+   a user, so it has no vault and a run's vault lookup is empty: when no GitHub App can mint (no App, no
+   installation, an uncovered repository) the run has no repository credential at all, and the push step refuses
+   rather than use any other token (`requireApp`). A token cannot set a session profile, so no profile grant can
+   add one either.
+3. **The renewal helper cannot widen it.** `RunnerBroker` renews with `HandoffPush.renewalPermissionsJson` of the
+   permissions the run's base grant recorded: a read-only run is renewed read-only, and a recorded set it does not
+   recognise narrows to read-only.
+4. **The write token never reaches the agent.** The push token (`contents: write`, `pull_requests: write`) is minted
+   for the end-of-run step only, after the run has ended, goes into a short-lived push container with the workspace
+   mounted read-only, and is revoked when the step ends (`docs/runner-credentials.md` "Hand-off runs").
+
+What is not controlled: the agent can still commit to the workspace, and a branch policy text that told it to push
+would only waste turns (the hand-off branch policy tells it to commit and stay on the `rf/` branch). The
+defence-in-depth ruleset of #1427 is an operator setting that cloud-agents cannot check.
 
 ## What would be built
 

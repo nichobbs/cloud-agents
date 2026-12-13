@@ -47,6 +47,7 @@ import CloudAgents.Pg
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.HandoffPushOutcomes
+import CloudAgents.PgStore.HandoffPushQueue
 import CloudAgents.PgStore.Sessions
 import CloudAgents.RunnerBroker
 import CloudAgents.RunnerCredentials
@@ -240,9 +241,11 @@ func pushStep(
   if early.length > 0 {
     return refuseRecorded(sc, sessionId, runSeq, "frozen", early)
   }
-  // 2. The run this push belongs to is still the session's latest: the push runs after the run ended, and a
-  // newer run may have started since (its own end queues its own push, of the same branch). The workspace of a
-  // newer run is not this run's, so this run's push is not made.
+  // 2. The run this push belongs to is still the session's latest. A newer run may have started since the run
+  // ended (the push is queued). The branch is shared by every run of the session, so what happens next depends
+  // on that newer run (#1449): if it queued its own push, that covers the branch and this one is refused as
+  // superseded; if it is still going, this push waits (a retry, nothing minted); if it ended with no push
+  // queued (it failed or was cancelled), nothing else will push the branch, so this one goes ahead.
   val latest = match CloudAgents.PgStore.Sessions.latestRunSeq(sessionId, sc) {
     case Ok(Some(n)) -> n
     case Ok(None) -> return refuseRecorded(sc, sessionId, runSeq, "no_run", "the session was not found, so nothing is pushed")
@@ -252,10 +255,35 @@ func pushStep(
     }
   }
   if latest != runSeq {
-    return refuseRecorded(
-      sc, sessionId, runSeq, CloudAgents.HandoffPushQueue.supersededCode,
-      "a newer run of this session has started, so this run's branch is not pushed: that run's own push covers the branch"
-    )
+    val newerHasRow = match CloudAgents.PgStore.HandoffPushQueue.hasRowForRun(sessionId, latest, sc) {
+      case Ok(b) -> b
+      case Err(e) -> {
+        println("ERROR: could not read the push queue for a hand-off push: " + CloudAgents.Db.dbErrorMessage(e))
+        return refuseRecorded(sc, sessionId, runSeq, "unavailable", "could not determine whether the newer run's push is queued")
+      }
+    }
+    val status = match CloudAgents.PgStore.Sessions.sessionStatus(sessionId, sc) {
+      case Ok(Some(t)) -> t
+      case Ok(None) -> return refuseRecorded(sc, sessionId, runSeq, "no_run", "the session was not found, so nothing is pushed")
+      case Err(e) -> {
+        println("ERROR: could not read the session status for a hand-off push: " + CloudAgents.Db.dbErrorMessage(e))
+        return refuseRecorded(sc, sessionId, runSeq, "unavailable", "could not determine whether the newer run has ended")
+      }
+    }
+    val action = CloudAgents.HandoffPushQueue.supersededAction(newerHasRow, status)
+    if action == CloudAgents.HandoffPushQueue.supersededCovered {
+      return refuseRecorded(
+        sc, sessionId, runSeq, CloudAgents.HandoffPushQueue.supersededCode,
+        "a newer run of this session has queued its own push of the branch, so this run's push is not made: that push covers the branch"
+      )
+    }
+    if action == CloudAgents.HandoffPushQueue.supersededWait {
+      return refuseRecorded(
+        sc, sessionId, runSeq, CloudAgents.HandoffPushQueue.supersededWaitingCode,
+        "a newer run of this session is still going, so this run's branch is not pushed yet; it is decided again when that run has ended"
+      )
+    }
+    println("hand-off push of session " + sessionId + " run " + toString(runSeq) + ": the newer run " + toString(latest) + " ended with no push queued, so this run's push covers the branch")
   }
   // A push that already ended for this run (the branch is on GitHub, or there was nothing to push) is never repeated.
   val ended = match CloudAgents.PgStore.HandoffPushOutcomes.pushEndedForRun(sessionId, runSeq, sc) {

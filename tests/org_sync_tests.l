@@ -368,6 +368,50 @@ test "a refused token suspends GitHub memberships until the next sync reports th
   assertTrue(active(user, tenantId), "a later sync lifts the suspension")
 }
 
+test "accepting an invitation does not lift a suspension, and the invitation stays usable (#1243)" {
+  if not live() {
+    return
+  }
+  migrate()
+  val owner = newUser("owner" + short())
+  val login = "sus" + short()
+  val user = newUser(login)
+  val orgId = freshOrgId()
+  val tenantId = connect(owner, orgId, "inv-" + short()).id
+  reconcile(user, [gm(orgId, "inv", "member")])
+  match CloudAgents.PgStore.Orgs.suspendGitHubMemberships(user) {
+    case Ok(n) -> assertEqualInt(n, 1, "one membership suspended")
+    case Err(e) -> assertTrue(false, CloudAgents.Db.dbErrorMessage(e))
+  }
+  val inv = match CloudAgents.PgStore.Orgs.createInvitation(owner, tenantId, login, "admin") {
+    case Ok(c) -> c
+    case Err(f) -> panic(CloudAgents.PgStore.Orgs.orgFailureMessage(f))
+  }
+  match CloudAgents.PgStore.Orgs.acceptInvitation(user, inv.token) {
+    case Ok(_) -> assertTrue(false, "a suspended member's acceptance must be refused")
+    case Err(f) -> match f {
+      case Conflict(_) -> ()
+      case _ -> assertTrue(false, "refused as a conflict, got: " + CloudAgents.PgStore.Orgs.orgFailureMessage(f))
+    }
+  }
+  assertFalse(active(user, tenantId), "still suspended after the refused acceptance")
+  match membership(user, tenantId) {
+    case Some(o) -> {
+      assertTrue(o.suspended, "still listed as suspended")
+      assertEqual(o.source, "github", "still GitHub-sourced, so the sync can lift it")
+      assertEqual(o.role, "member", "the invited role was not applied")
+    }
+    case None -> assertTrue(false, "the membership is still there")
+  }
+  // The sync lifts it; the same invitation (never consumed) is then accepted.
+  reconcile(user, [gm(orgId, "inv", "member")])
+  assertTrue(active(user, tenantId), "the sync lifted the suspension")
+  match CloudAgents.PgStore.Orgs.acceptInvitation(user, inv.token) {
+    case Ok(o) -> assertEqual(o.role, "admin", "the unused invitation applies once the member is active")
+    case Err(f) -> panic(CloudAgents.PgStore.Orgs.orgFailureMessage(f))
+  }
+}
+
 test "the hourly claim returns users with stale GitHub memberships, once per lease" {
   if not live() {
     return

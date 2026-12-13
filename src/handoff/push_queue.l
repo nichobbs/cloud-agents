@@ -52,6 +52,31 @@ pub val interruptedCode: String = "interrupted"
 /// The code of a refusal because a newer run of the session has started.
 pub val supersededCode: String = "superseded"
 
+/// The code of a refusal because a newer run is still going: the older run's push waits (retryable) and is
+/// decided again once that run has ended (#1449).
+pub val supersededWaitingCode: String = "superseded_waiting"
+
+/// What an older run's push does when a NEWER run of the session exists (#1449). `covered`: the newer run has
+/// its own queue row (it succeeded), and that push covers the one branch both runs share, so this one is
+/// refused as superseded. `wait`: the newer run has no row yet and is still going (`RUNNING`, or being
+/// created or cloned), so its workspace is mid-change and its own end may still queue a push: retry later.
+/// `push`: the newer run has ended with no push queued (it failed, was cancelled, or the queueing failed), so
+/// nothing else will ever push the branch and the older run's push goes ahead with the shared workspace as it
+/// stands (committed work only; the push script never sends anything else).
+pub val supersededCovered: String = "covered"
+pub val supersededWait: String = "wait"
+pub val supersededPush: String = "push"
+
+pub func supersededAction(newerRunHasRow: in Bool, sessionStatus: in String): String {
+  if newerRunHasRow {
+    return supersededCovered
+  }
+  if sessionStatus == "RUNNING" or sessionStatus == "CREATED" or sessionStatus == "CLONING" {
+    return supersededWait
+  }
+  return supersededPush
+}
+
 /// The code of a refusal because the token could not be minted for a reason a later try could cure
 /// (a GitHub outage, a rate limit); `CloudAgents.HandoffPushFlow` uses it for `RepoRefused` messages
 /// that name a mint failure.
@@ -102,7 +127,7 @@ pub func retryDelaySeconds(attemptsMade: in Int): Int {
 /// there, and every outcome that is not a failure are not.
 pub func isRetryable(status: in String, code: in String): Bool {
   if status == "refused" {
-    return code == appTokenFailedCode or code == appUnavailableCode
+    return code == appTokenFailedCode or code == appUnavailableCode or code == supersededWaitingCode
   }
   if status != "failed" {
     return false
