@@ -28,7 +28,7 @@
 #    header) never travels next to the organisation's key. `model-auth` still refuses the headers it probes (it sees
 #    the runner's own headers, because the subrequest is sent before the drop); the allowlist is the second, closed
 #    list. The pipeline: after `forward_auth` the allowed headers' values are saved in request VARIABLES (`vars`, which
-#    survive a header deletion), `request_header -*` deletes every header, and the saved ones are put back (only those
+#    survive a header deletion), a wildcard header deletion (the directive below) removes every header, and the saved ones are put back (only those
 #    the runner actually sent: a header that was absent stays absent). `anthropic-beta` is allowed because Claude Code
 #    needs it for its own features; it is the one header that can enable behaviour on the organisation's account, and
 #    the operator who wants it closed removes the `anthropic-beta` lines (the harness then runs without those
