@@ -21,6 +21,9 @@
 #   5. a request body over the cap is refused with 413 before authorisation;
 #   6. paths and headers outside the allowlist are refused, an agent-supplied Host or alternate-provider header
 #      cannot redirect the upstream, and a redirect from the upstream is not followed;
+#   6b. the header ALLOWLIST (#1471): each allowed header reaches the upstream with its value, a header the runner
+#      invents (a billing project, a quota user, any x-goog-*, x-amz-* or custom header) does not, an allowed header the
+#      runner did not send is not sent empty, and only the provider's own extra headers pass on its route;
 #   7. HEAD /api/hello is answered locally, and an unreachable telemetry host (play.googleapis.com) does not
 #      disturb the proxy;
 #   8. the agent network cannot reach model-auth or the upstream at all;
@@ -161,7 +164,7 @@ for _ in 1 2 3 4 5; do codes="$codes $(agent http://model-proxy:8081/v1/messages
 # 4. streaming -----------------------------------------------------------------------------------------------------
 up_reset
 OUT="$(docker exec "$C_CLIENT" curl -sN --max-time 40 -o /tmp/sse -w '%{http_code} %{time_starttransfer} %{time_total}' \
-  http://model-proxy:8081/v1/messages -X POST "${A[@]}" -H 'x-stub-stream: 20:0.3' -d '{}' 2>&1)"
+  'http://model-proxy:8081/v1/messages?stub=stream:20:0.3' -X POST "${A[@]}" -d '{}' 2>&1)"
 read -r code ttfb total <<<"$OUT"
 events="$(docker exec "$C_CLIENT" grep -c '^event: ping' /tmp/sse 2>/dev/null)"
 [ "$code" = 200 ] && [ "$events" = 20 ] && pass "a long SSE response arrives whole (20 events)" || fail "a long SSE response arrives whole ($OUT, $events events)"
@@ -190,11 +193,51 @@ code="$(agent http://model-proxy:8081/v1/messages -X POST "${A[@]}" -H 'x-api-ke
 code="$(agent http://model-proxy:8081/v1/messages -X POST "${A[@]}" -H 'x-goog-api-key: other' -d '{}' | status_of)"
 [ "$code" = 403 ] && pass "an alternate-provider header is refused" || fail "an alternate-provider header is refused (got $code)"
 [ "$(up_count)" = 0 ] && pass "no refused path or header reached the upstream" || fail "no refused path or header reached the upstream"
-R="$(agent http://model-proxy:8081/v1/messages -X POST "${A[@]}" -H 'Host: evil.example' -H 'X-Forwarded-Host: evil.example' -H 'Forwarded: host=evil.example' -H 'x-stub-behaviour: echo-key' -d '{}')"
+R="$(agent 'http://model-proxy:8081/v1/messages?stub=echo-key' -X POST "${A[@]}" -H 'Host: evil.example' -H 'X-Forwarded-Host: evil.example' -H 'Forwarded: host=evil.example' -d '{}')"
 L="$(up_log)"
 { [ "$(lget 0 host)" = "upstream:9000" ] && [ "$(lget 0 x-api-key)" = "$CANARY" ]; } && pass "an agent-supplied Host cannot redirect the upstream" || fail "an agent-supplied Host cannot redirect the upstream"
-R="$(agent http://model-proxy:8081/v1/messages -X POST "${A[@]}" -H 'x-stub-behaviour: redirect' -d '{}')"
+R="$(agent 'http://model-proxy:8081/v1/messages?stub=redirect' -X POST "${A[@]}" -d '{}')"
 [ "$(printf '%s' "$R" | status_of)" = 302 ] && pass "an upstream redirect is passed on, not followed" || fail "an upstream redirect is passed on, not followed"
+
+# 6b. the header allowlist (#1471) -------------------------------------------------------------------------------------
+# Every header Caddy is told to keep, with a distinct value; and headers it must not pass, none of which the stub
+# `model-auth` refuses (it probes only the credential-bearing ones), so only the Caddyfile can stop them.
+UNLISTED=(X-Goog-User-Project X-Goog-Quota-User X-Goog-Request-Reason X-Billing-Project X-Custom-Thing X-Stainless-Lang X-App
+  X-Amz-Meta-Foo Anthropic-Version-Override Baggage Traceparent)
+unlisted_args() { local out=() h; for h in "${UNLISTED[@]}"; do out+=(-H "$h: runner-$h"); done; printf '%s\0' "${out[@]}"; }
+mapfile -d '' UNLISTED_ARGS < <(unlisted_args)
+up_reset
+R="$(agent http://model-proxy:8081/v1/messages -X POST "${A[@]}" "${UNLISTED_ARGS[@]}" -H 'Accept: application/json' -H 'Accept-Encoding: identity' \
+  -H 'Accept-Language: en-AU' -H 'User-Agent: allowlist-check/1' -H 'anthropic-beta: beta-one,beta-two' -H 'x-goog-api-client: not-on-this-route' -d '{}')"
+L="$(up_log)"
+[ "$(printf '%s' "$R" | status_of)" = 200 ] && pass "a request with extra headers is answered 200" || fail "a request with extra headers is answered 200"
+for pair in "accept=application/json" "accept-encoding=identity" "accept-language=en-AU" "user-agent=allowlist-check/1" \
+  "content-type=application/json" "anthropic-version=2023-06-01" "anthropic-beta=beta-one,beta-two"; do
+  n="${pair%%=*}"; v="${pair#*=}"
+  [ "$(lget 0 "$n")" = "$v" ] && pass "allowed header $n reaches the anthropic upstream" || fail "allowed header $n reaches the anthropic upstream (got $(lget 0 "$n"))"
+done
+for h in "${UNLISTED[@]}" x-goog-api-client; do
+  n="$(printf '%s' "$h" | tr 'A-Z' 'a-z')"
+  [ "$(lget 0 "$n")" = "<absent>" ] && pass "unlisted header $n does not reach the anthropic upstream" || fail "unlisted header $n reached the anthropic upstream: $(lget 0 "$n")"
+done
+# Only the headers the runner sent are put back: none is sent empty.
+up_reset
+R="$(agent http://model-proxy:8081/v1/messages -X POST "${A[@]}" -d '{}')"
+L="$(up_log)"
+for n in anthropic-beta accept-language x-goog-api-client; do
+  [ "$(lget 0 "$n")" = "<absent>" ] && pass "$n the runner did not send is not sent upstream" || fail "$n the runner did not send was sent upstream: '$(lget 0 "$n")'"
+done
+# The Google route has its own list.
+up_reset
+R="$(agent 'http://model-proxy:8082/v1beta/models/gemini-x:generateContent' -X POST "${G[@]}" "${UNLISTED_ARGS[@]}" -H 'x-goog-api-client: genai-js/1' \
+  -H 'anthropic-beta: not-on-this-route' -H 'anthropic-version: 2023-06-01' -d '{}')"
+L="$(up_log)"
+[ "$(printf '%s' "$R" | status_of)" = 200 ] && pass "a google request with extra headers is answered 200" || fail "a google request with extra headers is answered 200"
+[ "$(lget 0 x-goog-api-client)" = "genai-js/1" ] && pass "allowed header x-goog-api-client reaches the google upstream" || fail "allowed header x-goog-api-client reaches the google upstream"
+[ "$(lget 0 x-goog-api-key)" = "$CANARY" ] && pass "the injected key is the google upstream's only credential" || fail "the injected key is the google upstream's only credential"
+for n in anthropic-beta anthropic-version x-goog-user-project x-goog-quota-user x-goog-request-reason x-billing-project x-custom-thing x-app authorization; do
+  [ "$(lget 0 "$n")" = "<absent>" ] && pass "$n does not reach the google upstream" || fail "$n reached the google upstream: $(lget 0 "$n")"
+done
 
 # 7. hello and telemetry ---------------------------------------------------------------------------------------------
 up_reset

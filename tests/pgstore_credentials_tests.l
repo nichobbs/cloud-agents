@@ -277,6 +277,14 @@ test "profile injection: all, selected, missing profile, no profile" {
     "",
     "a missing profile injects nothing"
   )
+  // The names an org-proxy run passes as `skip` are never decrypted or returned, in every mode (#1473).
+  val skipA: slice[String] = ["A"]
+  val skipB: slice[String] = ["B", "NOT_STORED"]
+  assertEqual(pairs(Vault.decryptedCredentialsForProfileWithout(sc, selected.id, skipA)), "C=3,", "selected mode, A skipped")
+  assertEqual(pairs(Vault.decryptedCredentialsForProfileWithout(sc, all.id, skipB)), "A=1,C=3,", "all mode, B skipped")
+  assertEqual(pairs(Vault.decryptedCredentialsForProfileWithout(sc, "", skipB)), "A=1,C=3,", "no profile, B skipped")
+  assertEqual(pairs(Vault.decryptedCredentialsForProfileWithout(sc, all.id, none)), "A=1,B=2,C=3,", "nothing skipped is the plain call")
+  assertEqual(pairs(Vault.decryptedCredentialsForProfileWithout(sc, "no-such-profile", skipA)), "", "a missing profile still injects nothing")
 }
 
 test "the vault is private to its user and follows them across tenants" {

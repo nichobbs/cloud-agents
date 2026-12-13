@@ -191,11 +191,25 @@ func encryptedRows(sc: in CloudAgents.Pg.UserScope): Result[slice[DbRow], CloudA
 func decryptRows(
   rows: in slice[DbRow], all: in Bool, only: in slice[String]
 ): slice[CloudAgents.Repository.CredentialValue] {
+  val none: slice[String] = []
+  return decryptRowsWithout(rows, all, only, none)
+}
+
+/// `decryptRows` that never decrypts a row whose name is in `skip` (checked before any decryption).
+func decryptRowsWithout(
+  rows: in slice[DbRow], all: in Bool, only: in slice[String], skip: in slice[String]
+): slice[CloudAgents.Repository.CredentialValue] {
   var acc: slice[CloudAgents.Repository.CredentialValue] = []
   for r in rows {
     val name = CloudAgents.PgStore.col(r, "name")
-    var wanted = all
-    if not all {
+    var skipped = false
+    for k in skip {
+      if k == name {
+        skipped = true
+      }
+    }
+    var wanted = all and not skipped
+    if not all and not skipped {
       for g in only {
         if g == name {
           wanted = true
@@ -311,9 +325,20 @@ pub func refreshClaudeLogin(
 pub func decryptedCredentialsForProfile(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
 ): Result[slice[CloudAgents.Repository.CredentialValue], CloudAgents.Repository.CredentialError] {
+  val none: slice[String] = []
+  return decryptedCredentialsForProfileWithout(sc, profileId, none)
+}
+
+/// `decryptedCredentialsForProfile` that never decrypts the credentials named in `skip`: the same profile rules, with those
+/// names left out of the result and never read. A run that reaches its model through the organisation's key proxy passes the
+/// names of the model credential variables here (#1473), because the vault's own copies are removed from its environment
+/// afterwards and must not be decrypted for nothing.
+pub func decryptedCredentialsForProfileWithout(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String, skip: in slice[String]
+): Result[slice[CloudAgents.Repository.CredentialValue], CloudAgents.Repository.CredentialError] {
   val user = CloudAgents.Scope.userScope(sc.userId)
   if profileId.length == 0 {
-    return decryptedCredentials(user)
+    return decryptedCredentialsWithout(user, skip)
   }
   val profile = match CloudAgents.PgStore.Library.getProfile(profileId, sc) {
     case Ok(p) -> p
@@ -326,12 +351,20 @@ pub func decryptedCredentialsForProfile(
     }
     case Some(p) -> {
       if p.credentialMode != "selected" {
-        return decryptedCredentials(user)
+        return decryptedCredentialsWithout(user, skip)
       }
       val rows = match encryptedRows(user) { case Ok(r) -> r; case Err(e) -> return Err(error = dbErr(e)) }
-      return Ok(value = decryptRows(rows, false, p.credentials))
+      return Ok(value = decryptRowsWithout(rows, false, p.credentials, skip))
     }
   }
+}
+
+func decryptedCredentialsWithout(
+  sc: in CloudAgents.Pg.UserScope, skip: in slice[String]
+): Result[slice[CloudAgents.Repository.CredentialValue], CloudAgents.Repository.CredentialError] {
+  val rows = match encryptedRows(sc) { case Ok(r) -> r; case Err(e) -> return Err(error = dbErr(e)) }
+  val none: slice[String] = []
+  return Ok(value = decryptRowsWithout(rows, true, none, skip))
 }
 
 /// What a profile says about credentials (see `CloudAgents.Repository.ProfileCredentialInfo`).

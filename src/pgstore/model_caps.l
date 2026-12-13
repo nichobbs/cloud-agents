@@ -15,16 +15,22 @@
 //!    `org` refuses it with `CloudAgents.ModelCaps.refusalMessage`, status 429, audit `auth_failure` with
 //!    mechanism `handoff_token` and reason `throttled`. Admission (the send handler) asks the same function,
 //!    so a send over the cap is answered 429 before a run is queued.
-//!  - PROXY (PR 5), per request, after the token is looked up and the run state accepted:
-//!      1. `claimFirstUse(token)`. If it answers true this is the token's first request: call
-//!         `checkRunCaps(tenantId, userId, true)` (the grants table already holds this run's own row, so the
-//!         counts include it). `Err` or a verdict other than "" refuses the request, revokes the token with
-//!         `CloudAgents.RunModelTokens.reasonRunCap` and answers 429 `x-should-retry: false`.
-//!      2. `takeRequestSlot(token, requestsPerRunCap())` on EVERY request, the first included. Anything but
-//!         `slotTaken` refuses the request (`slotCap`: 429 `x-should-retry: false` for the rest of the run;
-//!         `slotRevoked`, `slotExpired`, `slotUnknown`: the token is no longer live).
-//!    `claimFirstUse` must come before the first `takeRequestSlot`; `takeRequestSlot` never sets
-//!    `first_used_at`.
+//!  - PROXY (PR 5), per request, after the token is looked up and the run state accepted. The order matters, and was
+//!    changed by #1467 and #1470 (the first design claimed the first use BEFORE the re-check and the slot):
+//!      1. While the token is UNCLAIMED (`TokenInfo.firstUsed` false, so `first_used_at` is null): call
+//!         `checkRunCaps(tenantId, userId, true)` (the grants table already holds this run's own row, so the counts
+//!         include it). `Err` or a verdict other than "" refuses the request, revokes the token with
+//!         `CloudAgents.RunModelTokens.reasonRunCap` and answers 429 `x-should-retry: false`. Every request of an
+//!         unclaimed token runs it, so a proxy that died after an earlier request but before the claim cannot
+//!         leave the run unchecked: the next request checks again.
+//!      2. `takeRequestSlot(token, requestsPerRunCap())` on EVERY request. Anything but `slotTaken` refuses the
+//!         request (`slotCap`: 429 `x-should-retry: false` for the rest of the run; `slotRevoked`, `slotExpired`,
+//!         `slotUnknown`: the token is no longer live). A refused request has claimed nothing.
+//!      3. Only for an unclaimed token whose slot was taken: `claimFirstUse(token)`. It answers true for exactly one
+//!         caller, ever, and that caller writes the `model_proxy_first_use` audit row (the first accepted request).
+//!         A claim that fails with `Err` is logged and the request goes ahead; the token stays unclaimed, so the
+//!         next accepted request claims it and writes the row.
+//!    `takeRequestSlot` never sets `first_used_at`; the claim is the only writer of it.
 @runtime_checked
 package CloudAgents.PgStore.ModelCaps
 
@@ -182,8 +188,9 @@ pub record SlotResult {
 
 /// Record the token's FIRST use: true for exactly one caller, ever (`first_used_at` is set once, by the database
 /// clock, in a single statement that only matches a live token with it still null). False for every later
-/// caller, for a revoked or expired token, an unknown one and a value that is not shaped like a token. Call it
-/// before the first `takeRequestSlot` (see the package doc).
+/// caller, for a revoked or expired token, an unknown one and a value that is not shaped like a token. Call it AFTER a
+/// request's slot is taken and the run caps were re-checked (see the package doc): claiming first would lose the
+/// first-use audit row to a slot failure and the cap re-check to a crash (#1470, #1467).
 pub func claimFirstUse(token: in String): Result[Bool, CloudAgents.Db.DbError] {
   if not CloudAgents.RunModelTokens.looksLikeToken(token) {
     return Ok(value = false)

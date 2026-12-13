@@ -23,6 +23,7 @@ import CloudAgents.Pg
 import CloudAgents.Pg.Migrate
 import CloudAgents.RunModelTokens
 import CloudAgents.PgStore.HandoffTokens
+import CloudAgents.PgStore.ModelCaps as Caps
 import CloudAgents.PgStore.RunModelTokens as Tokens
 import CloudAgents.PgStore.Sessions
 import CloudAgents.PgStore.TenantModelCredentials as Creds
@@ -242,6 +243,13 @@ func stateOf(token: in String): String {
   return match Tokens.lookup(token) {
     case Ok(Some(i)) -> i.state + "/" + i.revokedReason
     case _ -> "missing"
+  }
+}
+
+func firstUsedOf(token: in String): Bool {
+  return match Tokens.lookup(token) {
+    case Ok(Some(i)) -> i.firstUsed
+    case _ -> panic("the token exists")
   }
 }
 
@@ -487,6 +495,57 @@ test "the first request re-checks the daily run caps: over the per-token cap rev
   assertEqual(stateOf(w.token), "revoked/run_cap", "the token is revoked, with the run_cap reason")
   assertEqual(codeOf(decide(w.token)), "revoked", "and stays refused")
   assertEqualInt(countEvents(w.tenantId, "model_proxy_first_use"), 0, "no first-use row for a refused first request")
+  clearCaps()
+}
+
+test "a request refused at the slot step claims nothing: the next accepted request writes the one first-use row (#1470)" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUDAGENTS_MODEL_PROXY_MAX_REQUESTS_PER_RUN", "1")
+  val w = world(true)
+  // A caller that took the only slot and then died before it claimed the first use: the token has a counted request and
+  // no first use.
+  match Caps.takeRequestSlot(w.token, 1) {
+    case Ok(s) -> assertEqual(s.outcome, Caps.slotTaken, "the slot is taken")
+    case Err(_) -> panic("takeRequestSlot failed")
+  }
+  assertFalse(firstUsedOf(w.token), "no first use yet")
+  // The next request is refused at the slot step (cap 1). It must not claim the first use.
+  assertEqual(codeOf(decide(w.token)), "throttled", "refused at the slot step")
+  assertFalse(firstUsedOf(w.token), "the refused request claimed nothing")
+  assertEqualInt(countEvents(w.tenantId, "model_proxy_first_use"), 0, "and wrote no first-use row")
+  // The cap is raised: the next request is accepted, claims the first use and writes the one row.
+  Env.SetEnvironmentVariable("CLOUDAGENTS_MODEL_PROXY_MAX_REQUESTS_PER_RUN", "5")
+  assertEqual(codeOf(decide(w.token)), "allowed", "accepted")
+  assertTrue(firstUsedOf(w.token), "now the first use is recorded")
+  assertEqualInt(countEvents(w.tenantId, "model_proxy_first_use"), 1, "exactly one first-use row")
+  assertEqual(codeOf(decide(w.token)), "allowed", "later requests")
+  assertEqualInt(countEvents(w.tenantId, "model_proxy_first_use"), 1, "still one row")
+  clearCaps()
+}
+
+test "a caller that died before the first-use claim leaves the token unclaimed, so the daily run caps are re-checked (#1467)" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("CLOUDAGENTS_HANDOFF_MAX_RUNS_PER_TOKEN_PER_DAY", "3")
+  val w = world(true)
+  // An earlier caller took a slot and died before it claimed the first use or re-checked the caps; the runs have since
+  // gone over the per-token cap (four rows against three, this run's own included).
+  match Caps.takeRequestSlot(w.token, 100) {
+    case Ok(s) -> assertEqual(s.outcome, Caps.slotTaken, "the slot is taken")
+    case Err(_) -> panic("takeRequestSlot failed")
+  }
+  ownerSql(
+    "INSERT INTO run_credential_grants (occurred_at, session_id, run_seq, tenant_id, user_id, mode, repo_source, grant_digest, model_source) " +
+      "SELECT now(), 's-cap-' || g, g, '" + w.tenantId + "', '" + w.userId + "', 'default', 'vault', '" +
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef', 'org_proxy' FROM generate_series(1, 4) g"
+  )
+  assertFalse(firstUsedOf(w.token), "unclaimed")
+  assertEqual(codeOf(decide(w.token)), "throttled", "the unclaimed token is checked against the caps")
+  assertEqual(stateOf(w.token), "revoked/run_cap", "and revoked with run_cap")
+  assertEqualInt(countEvents(w.tenantId, "model_proxy_first_use"), 0, "no first-use row")
   clearCaps()
 }
 

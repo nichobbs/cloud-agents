@@ -82,26 +82,89 @@ pub func antigravityRouteOn(setting: in String): Bool {
 pub val anthropicUrlVar: String = "CLOUD_AGENTS_MODEL_PROXY_ANTHROPIC_URL"
 pub val googleUrlVar: String = "CLOUD_AGENTS_MODEL_PROXY_GOOGLE_URL"
 
-/// Whether `url` is usable as a base URL handed to a harness: `http://` or `https://`, no whitespace or control
-/// character, no userinfo, no query or fragment, at most 200 characters. An empty or malformed value reads as "the
-/// proxy is not configured".
-pub func proxyUrlUsable(url: in String): Bool {
+/// Why `url` is not usable as a base URL handed to a harness, or "" when it is: `http://` or `https://`, no whitespace
+/// or control character, no userinfo, no query or fragment, at most 200 characters, a host of letters, digits, `.`, `-`
+/// and `_` (or a bracketed IPv6 literal), and a port, when there is one, that is a number from 1 to 65535. The words
+/// are short and fixed so a startup line can say them (`CloudAgents.OrgProxyStart.modelProxyBanners`). An empty value is
+/// "not set". This is a syntax check; it does not prove that anything answers there (#1474).
+pub func proxyUrlProblem(url: in String): String {
   val n = url.length.toInt()
-  if n == 0 or n > 200 {
-    return false
+  if n == 0 {
+    return "not set"
+  }
+  if n > 200 {
+    return "longer than 200 characters"
   }
   if not (url.startsWith("http://") or url.startsWith("https://")) {
-    return false
+    return "not an http:// or https:// URL"
   }
   var i = 0
   while i < n {
     val c = url.codeUnitAt(i)
     if c <= 32 or c == 127 or c == 64 or c == 63 or c == 35 {
+      return "holds a space, control character, @, ? or #"
+    }
+    i = i + 1
+  }
+  val host = hostOfBaseUrl(url)
+  if host.length.toInt() == 0 {
+    return "has no host"
+  }
+  val schemeAt = url.indexOf("://")
+  var rest = url.substring(schemeAt + 3, n - schemeAt - 3)
+  val slash = rest.indexOf("/")
+  if slash >= 0 {
+    rest = rest.substring(0, slash)
+  }
+  // A bracketed IPv6 literal (`hostOfBaseUrl` returns it without the brackets) is not held to the host-name characters.
+  if not rest.startsWith("[") {
+    if not hostCharsOk(host) {
+      return "has a host with characters a host name does not have"
+    }
+    val colon = rest.indexOf(":")
+    if colon >= 0 and not portOk(rest.substring(colon + 1, rest.length.toInt() - colon - 1)) {
+      return "has a port that is not a number from 1 to 65535"
+    }
+  }
+  return ""
+}
+
+func hostCharsOk(host: in String): Bool {
+  var i = 0
+  val n = host.length.toInt()
+  while i < n {
+    val c = host.codeUnitAt(i)
+    val ok = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 46 or c == 45 or c == 95
+    if not ok {
       return false
     }
     i = i + 1
   }
-  return url.length.toInt() > 8
+  return true
+}
+
+func portOk(port: in String): Bool {
+  val n = port.length.toInt()
+  if n == 0 or n > 5 {
+    return false
+  }
+  var value = 0
+  var i = 0
+  while i < n {
+    val c = port.codeUnitAt(i)
+    if c < 48 or c > 57 {
+      return false
+    }
+    value = value * 10 + (c - 48)
+    i = i + 1
+  }
+  return value >= 1 and value <= 65535
+}
+
+/// Whether `url` is usable as a base URL handed to a harness (`proxyUrlProblem` is empty). An empty or malformed value
+/// reads as "the proxy is not configured".
+pub func proxyUrlUsable(url: in String): Bool {
+  return proxyUrlProblem(url).length.toInt() == 0
 }
 
 // ─── The decision ────────────────────────────────────────────────────────────

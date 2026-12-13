@@ -738,6 +738,97 @@ test "a run taken over by the sweep loses its model token as it loses its callba
   assertEqual(reasonOf(token), "takeover", "reason takeover")
 }
 
+test "the retry-safe revoke ends the tokens of runs that are over and never a newer run's (#1465)" {
+  if not live() {
+    return
+  }
+  val u = newUser("stale")
+  val sc = CloudAgents.Pg.personalScope(u)
+  val s = "s-stale-" + uid()
+  addSession(sc, s)
+  val run1 = beginRun(sc, s)
+  val first = mintTok(sc.tenantId, s, run1, u)
+  match CloudAgents.SessionStore.endRun(s, sc) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(stateOf(first), "revoked", "run 1's token is revoked by endRun")
+  // The next run starts and mints its token. A token of run 1 that is still live (the revoke that should have ended it
+  // failed) is minted by hand here.
+  val run2 = beginRun(sc, s)
+  assertTrue(run2 > run1, "a later run")
+  val leftover = mintTok(sc.tenantId, s, run1, u)
+  val second = mintTok(sc.tenantId, s, run2, u)
+  assertEqualInt(count(Store.revokeEndedRunsOfSession(sc, s, "run_end")), 1, "exactly the run-1 leftover")
+  assertEqual(stateOf(leftover), "revoked", "the stale token is revoked")
+  assertEqual(reasonOf(leftover), "run_end", "with the reason given")
+  assertEqual(stateOf(second), "live", "the running run's token is untouched")
+  assertEqualInt(count(Store.revokeEndedRunsOfSession(sc, s, "run_end")), 0, "and repeating it changes nothing")
+  // A repeated endRun that does end the (new) run revokes it, as the first call would have.
+  match CloudAgents.SessionStore.endRun(s, sc) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(stateOf(second), "revoked", "the ended run's token goes with it")
+}
+
+test "the retry-safe revoke revokes nothing for a session its scope cannot see" {
+  if not live() {
+    return
+  }
+  val u = newUser("seen")
+  val sc = CloudAgents.Pg.personalScope(u)
+  val s = "s-seen-" + uid()
+  addSession(sc, s)
+  val run = beginRun(sc, s)
+  val token = mintTok(sc.tenantId, s, run, u)
+  val stranger = CloudAgents.Pg.personalScope(newUser("stranger"))
+  assertEqualInt(count(Store.revokeEndedRunsOfSession(stranger, s, "run_end")), 0, "another tenant's scope")
+  val sameTenantOtherUser = CloudAgents.Scope.TenantScope(tenantId = sc.tenantId, userId = "someone-else-" + uid())
+  assertEqualInt(count(Store.revokeEndedRunsOfSession(sameTenantOtherUser, s, "run_end")), 0, "another user of the tenant")
+  assertEqual(stateOf(token), "live", "an invisible session never reads as not running")
+}
+
+test "a repeated sweep release revokes the model token a first, failed revoke left live (#1465)" {
+  if not live() {
+    return
+  }
+  val u = newUser("retry")
+  val sc = CloudAgents.Pg.personalScope(u)
+  val s = "s-retry-" + uid()
+  addSession(sc, s)
+  val run = beginRun(sc, s)
+  val u1 = match CloudAgents.PgStore.open(sc) {
+    case Ok(x) -> x
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  val ids: slice[String] = [s]
+  match CloudAgents.PgStore.ex(u1, "UPDATE sessions SET run_instance = 'sweeper-z' WHERE id = @p0", ids) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.PgStore.commit(u1) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  CloudAgents.PgStore.release(u1)
+  val stranded = CloudAgents.SessionStore.StrandedRun(
+    tenantScope = sc, sessionId = s, containerId = "", previousInstance = "gone", sweeper = "sweeper-z"
+  )
+  match CloudAgents.SessionStore.releaseStrandedRun(stranded) {
+    case Ok(freed) -> assertTrue(freed, "the sweep frees the run")
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  // The revoke in that call "failed": a token of the ended run is live again (minted by hand).
+  val left = mintTok(sc.tenantId, s, run, u)
+  match CloudAgents.SessionStore.releaseStrandedRun(stranded) {
+    case Ok(freed) -> assertFalse(freed, "the second call changes no session row")
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  assertEqual(stateOf(left), "revoked", "but it still revokes the leftover token")
+  assertEqual(reasonOf(left), "takeover", "with the takeover reason")
+}
+
 test "revoking a hand-off token revokes every live model token of its sessions and no other token's" {
   if not live() {
     return

@@ -169,6 +169,48 @@ test "the Caddyfile renames only the key header, forwards the front secret, stri
   assertEqualInt(occurrences(c, "import provider_proxy google "), 1, "the Google listener")
 }
 
+test "the Caddyfile header allowlist saves and restores the same headers, after forward_auth and before the upstream (#1471)" {
+  val c = textOf("deploy/model-proxy/Caddyfile")
+  assertEqualInt(occurrences(c, "request_header -*"), 1, "every header is deleted exactly once")
+  val auth = c.indexOf("forward_auth model-auth:8090")
+  val saved = c.indexOf("import capture_common")
+  val wiped = c.indexOf("request_header -*")
+  val put = c.indexOf("import restore_common")
+  val upstream = c.indexOf("reverse_proxy {args[2]}")
+  assertTrue(auth >= 0 and auth < saved, "the headers are saved after forward_auth (model-auth sees the runner's own)")
+  assertTrue(saved < wiped and wiped < put, "saved, then deleted, then restored")
+  assertTrue(put < upstream, "restored before the upstream request")
+  var captured: slice[String] = []
+  var restored: slice[String] = []
+  for raw in c.split("\n") {
+    val line = raw.trim()
+    if line.startsWith("import capture_header ") {
+      captured = captured.append(line.replace("import capture_header ", ""))
+    } else if line.startsWith("import restore_header ") {
+      restored = restored.append(line.replace("import restore_header ", ""))
+    }
+  }
+  assertTrue(captured.length.toInt() >= 8, "the allowlist names its headers")
+  assertEqualInt(captured.length.toInt(), restored.length.toInt(), "as many restored as saved")
+  for entry in captured {
+    var found = false
+    for r in restored {
+      if r == entry {
+        found = true
+      }
+    }
+    assertTrue(found, "'" + entry + "' is saved and restored")
+  }
+  // The credential headers are never on the list: the runner's token is dropped, and only the injected key header comes back.
+  for entry in captured {
+    val lower = entry.toLower()
+    assertFalse(lower.startsWith("authorization "), "Authorization is not allowed")
+    assertFalse(lower.startsWith("cookie "), "Cookie is not allowed")
+    assertFalse(lower.startsWith("proxy-authorization "), "Proxy-Authorization is not allowed")
+    assertFalse(lower.startsWith("x-goog-user-project "), "the billing project header is not allowed")
+  }
+}
+
 test "both compose files wire the same two services onto the right networks" {
   for path in ["deploy/docker-compose.yml", "deploy/docker-compose.coolify.yml"] {
     val t = textOf(path)

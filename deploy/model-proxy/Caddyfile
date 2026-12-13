@@ -22,6 +22,19 @@
 #    `X-Forwarded-Host` cannot redirect or confuse anything; redirects are not followed; the connection is
 #    HTTP/1.1 or HTTP/2 to a TLS upstream, with no `CONNECT`, `Upgrade` or WebSocket support (`model-auth` refuses an
 #    `Upgrade` header).
+#  - Header ALLOWLIST (#1471). Only the headers named in `keep_common_*` and `keep_<provider>_*` below, and the
+#    provider's injected key header, reach the upstream; every other runner header is dropped here, so a header the
+#    probe list in `model-auth` does not know (a billing project, a quota user, any `x-goog-*`, `x-amz-*` or custom
+#    header) never travels next to the organisation's key. `model-auth` still refuses the headers it probes (it sees
+#    the runner's own headers, because the subrequest is sent before the drop); the allowlist is the second, closed
+#    list. The pipeline: after `forward_auth` the allowed headers' values are saved in request VARIABLES (`vars`, which
+#    survive a header deletion), a wildcard header deletion (the directive below) removes every header, and the saved ones are put back (only those
+#    the runner actually sent: a header that was absent stays absent). `anthropic-beta` is allowed because Claude Code
+#    needs it for its own features; it is the one header that can enable behaviour on the organisation's account, and
+#    the operator who wants it closed removes the `anthropic-beta` lines (the harness then runs without those
+#    features). To allow another header, add it to BOTH the `capture` and the `restore` snippet of its list (the two
+#    lists must name the same headers; `scripts/check-model-proxy.sh` sends each allowed header and an unlisted one
+#    and fails if they differ).
 #  - `X-Forwarded-For` on the subrequest is the connecting address, never what the runner sent, so `model-auth`'s
 #    per-source throttle and audit rows see the real container address.
 #  - Streaming: `flush_interval -1` writes every upstream chunk to the runner at once (server-sent events must not be
@@ -61,6 +74,55 @@
 	}
 }
 
+# The header allowlist (#1471). `capture_header <name> <key>` saves the runner's value of <name> in the request variable
+# `keep_<key>` (and that it was sent in `has_<key>`) BEFORE every header is deleted; `restore_header <name> <key>` puts it
+# back AFTERWARDS, only when it was sent. Header names are matched case-insensitively. The lists below are per provider:
+# `*_common` for both, then `anthropic` or `google`. Each header appears in a capture snippet AND a restore snippet.
+(capture_header) {
+	@cap_{args[1]} header {args[0]} *
+	vars @cap_{args[1]} keep_{args[1]} "{http.request.header.{args[0]}}"
+	vars @cap_{args[1]} has_{args[1]} 1
+}
+
+(restore_header) {
+	@res_{args[1]} vars {http.vars.has_{args[1]}} 1
+	request_header @res_{args[1]} {args[0]} "{http.vars.keep_{args[1]}}"
+}
+
+(capture_common) {
+	import capture_header Accept accept
+	import capture_header Accept-Encoding accept_encoding
+	import capture_header Accept-Language accept_language
+	import capture_header Content-Type content_type
+	import capture_header User-Agent user_agent
+}
+
+(restore_common) {
+	import restore_header Accept accept
+	import restore_header Accept-Encoding accept_encoding
+	import restore_header Accept-Language accept_language
+	import restore_header Content-Type content_type
+	import restore_header User-Agent user_agent
+}
+
+(capture_anthropic) {
+	import capture_header Anthropic-Version anthropic_version
+	import capture_header Anthropic-Beta anthropic_beta
+}
+
+(restore_anthropic) {
+	import restore_header Anthropic-Version anthropic_version
+	import restore_header Anthropic-Beta anthropic_beta
+}
+
+(capture_google) {
+	import capture_header X-Goog-Api-Client goog_api_client
+}
+
+(restore_google) {
+	import restore_header X-Goog-Api-Client goog_api_client
+}
+
 # The authorise-then-forward pipeline for one provider. {args[0]} is the provider name `model-auth` is told,
 # {args[1]} the header the organisation's key is put in, {args[2]} the upstream.
 (provider_proxy) {
@@ -86,6 +148,16 @@
 			# replacing any value; nothing is copied when `model-auth` refuses.
 			copy_headers X-Model-Upstream-Key>{args[1]}
 		}
+
+		# The header allowlist: save what is allowed, delete everything, put the allowed headers back. The injected key
+		# header ({args[1]}) is the one credential header that survives.
+		import capture_common
+		import capture_{args[0]}
+		import capture_header {args[1]} upstream_key
+		request_header -*
+		import restore_common
+		import restore_{args[0]}
+		import restore_header {args[1]} upstream_key
 
 		reverse_proxy {args[2]} {
 			flush_interval -1

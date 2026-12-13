@@ -1077,6 +1077,15 @@ pub func decryptedCredentialsForProfile(
   return CloudAgents.PgStore.Credentials.decryptedCredentialsForProfile(sc, profileId)
 }
 
+/// `decryptedCredentialsForProfile` that never decrypts the credentials named in `skip` (every other rule is the same). An
+/// org-proxy run passes the model credential variable names, which its environment drops, so the vault's model keys are not
+/// read for it (#1473).
+pub func decryptedCredentialsForProfileWithout(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String, skip: in slice[String]
+): Result[slice[CredentialValue], CredentialError] {
+  return CloudAgents.PgStore.Credentials.decryptedCredentialsForProfileWithout(sc, profileId, skip)
+}
+
 /// What the profile `profileId` (empty: none) says about credentials. A non-empty id
 /// that does not resolve is `found = false`: the caller must inject nothing.
 pub func profileCredentialInfo(

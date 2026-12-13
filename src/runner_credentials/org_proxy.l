@@ -144,6 +144,43 @@ pub func plan(tenantId: in String, userId: in String, harness: in String): Resul
   )
 }
 
+/// What one route's configured base URL looks like, for a startup line: the host and port only (never the whole value),
+/// whether it is plain http (the documented internal-network hop) and, when it is unusable, why. "off" for an unset one.
+pub func routeSummary(name: in String, url: in String): String {
+  val problem = CloudAgents.OrgModelSelection.proxyUrlProblem(url)
+  if url.length.toInt() == 0 {
+    return name + " route off (" + (if name == "anthropic" { CloudAgents.OrgModelSelection.anthropicUrlVar } else { CloudAgents.OrgModelSelection.googleUrlVar }) + " is not set)"
+  }
+  if problem.length.toInt() > 0 {
+    return name + " route UNUSABLE (" + problem + "), opted-in runs for it are refused"
+  }
+  val scheme = if url.startsWith("https://") { "https" } else { "http" }
+  return name + " route " + scheme + "://" + CloudAgents.OrgModelSelection.hostOfBaseUrl(url) + " configured"
+}
+
+/// The startup lines for the organisation model proxy settings, from the two base URLs and the Antigravity switch. They say
+/// what is CONFIGURED and that the URLs are well formed; they are not a live check: nothing here contacts the proxy, and
+/// whether a real harness image sends its first request through it needs a Docker host (scripts/check-model-proxy.sh runs
+/// the proxy's front against a stub; docs/org-model-credentials.md says what is not verified). A malformed URL is a WARNING
+/// line, because every opted-in run for that provider is refused with `model_proxy_not_configured`.
+pub func modelProxyBanners(anthropicBase: in String, googleBase: in String, antigravityEnabled: in Bool): slice[String] {
+  var lines: slice[String] = []
+  val bad = (anthropicBase.length.toInt() > 0 and not CloudAgents.OrgModelSelection.proxyUrlUsable(anthropicBase)) or
+    (googleBase.length.toInt() > 0 and not CloudAgents.OrgModelSelection.proxyUrlUsable(googleBase))
+  val prefix = if bad { "WARNING: " } else { "NOTE: " }
+  lines = lines.append(
+    prefix + "org model proxy: " + routeSummary("anthropic", anthropicBase) + "; " + routeSummary("google", googleBase) +
+      "; antigravity route " + (if antigravityEnabled { "on" } else { "off" }) +
+      " (settings only, not a live check of the proxy or of a harness through it)"
+  )
+  return lines
+}
+
+/// `modelProxyBanners` for the deployment's own settings.
+pub func modelProxyBannersNow(): slice[String] {
+  return modelProxyBanners(anthropicUrl(), googleUrl(), antigravityOn())
+}
+
 /// The audit reason of a refusal code.
 pub func reasonOf(code: in String): CloudAgents.Audit.Reason {
   if code == CloudAgents.OrgModelSelection.codeNoModelCredential {
@@ -182,6 +219,15 @@ pub func mintAndRecord(
   deliveredNames: in slice[String],
   repo: in CloudAgents.RunnerBroker.RepoCredential
 ): Result[String, String] {
+  // A second chance for the revoke a previous run's end may have failed (#1465): end the live tokens of this session's
+  // earlier runs before the new one is minted. Best effort (the proxy refuses such a token anyway: it is not the running
+  // run's) and it spares the token of the session's running run, so it never touches the one minted next.
+  match CloudAgents.PgStore.RunModelTokens.revokeEndedRunsOfSession(
+    CloudAgents.Scope.TenantScope(tenantId = tenantId, userId = userId), sessionId, CloudAgents.RunModelTokens.reasonRunEnd
+  ) {
+    case Ok(_) -> ()
+    case Err(e) -> println("WARNING: could not end the earlier model proxy tokens of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+  }
   val minted = match CloudAgents.PgStore.RunModelTokens.mint(tenantId, sessionId, runSeq, userId, harness, plan.provider, plan.keyScope) {
     case Ok(m) -> m
     case Err(e) -> {
