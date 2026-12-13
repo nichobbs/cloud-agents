@@ -42,7 +42,7 @@ case "$model" in
     exit 3 ;;
   stub/incomplete)
     echo '{"type":"step_finish","part":{"reason":"tool-calls","tokens":{"input":1,"output":1},"cost":0}}' ;;
-  stub/env)
+  stub/env|opencode/envdump|openai/envdump|google/envdump|anthropic/envdump)
     env > "$STUB_ENV_DUMP"
     printf '%s' "$prompt" > "$STUB_PROMPT_DUMP"
     finish "env dumped" ;;
@@ -327,17 +327,87 @@ check "proxy: token not in the JSON result"     bash -c "! grep -q tok-run-1 <<<
 rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb OPENAI_API_KEY=sk-oai ANTHROPIC_BASE_URL=http://model-proxy:8081 ANTHROPIC_AUTH_TOKEN=tok-run-1 \
   "$SCRIPT" -m codex:x "x")" || rc=$?
 check "proxy: codex worker gets no proxy token"  bash -c "! grep -q 'tok-run-1' '$STUB_DIR/codex.env'"
-rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082 GEMINI_API_KEY=tok-run-2 \
+rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082 GEMINI_API_KEY=mrt_run2 \
   GEMINI_OAUTH_CREDS_JSON='{"access_token":"a","refresh_token":"r","expiry_date":1792000000001}' "$SCRIPT" -m gemini:x "x")" || rc=$?
 check "proxy: gemini auth reported as proxy"    [ "$(field '.attempts[0].auth')" = proxy ]
-check "proxy: gemini gets the proxy token"      grep -qx "GEMINI_API_KEY=tok-run-2" "$STUB_DIR/gemini.env"
+check "proxy: gemini gets the proxy token"      grep -qx "GEMINI_API_KEY=mrt_run2" "$STUB_DIR/gemini.env"
 check "proxy: gemini gets the proxy base URL"   grep -qx "GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082" "$STUB_DIR/gemini.env"
 check "proxy: gemini login not used over proxy" bash -c "! grep -q '^GOOGLE_GENAI_USE_GCA=' '$STUB_DIR/gemini.env'"
 rm -f "$STUB_DIR/gemini.env"
-rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082 GEMINI_API_KEY=tok-run-2 \
+rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082 GEMINI_API_KEY=mrt_run2 \
   STUB_ENV_DUMP="$WORK/oc-proxy.env" STUB_PROMPT_DUMP="$WORK/oc-proxy.prompt" DELEGATE_PASS_ENV="STUB_DIR STUB_ENV_DUMP STUB_PROMPT_DUMP" \
   PATH="$WORK/bin:$PATH" "$SCRIPT" -m stub/env "x")" || rc=$?
-check "proxy: opencode gets no gemini proxy token" bash -c "! grep -q 'tok-run-2' '$WORK/oc-proxy.env'"
+check "proxy: opencode gets no gemini proxy token" bash -c "! grep -q mrt_run2 '$WORK/oc-proxy.env'"
+# The Google names are withheld from opencode under the proxy, and every OTHER name in OPENCODE_KEYS still goes
+# (#1477: one list). The two branches are tested against the same dump.
+oc_names="$(grep -o '^OPENCODE_KEYS="[^"]*"' "$SCRIPT" | sed 's/^OPENCODE_KEYS="//; s/"$//')"
+oc_env() {  # oc_env DUMP VAR=value ...: an opencode worker, with every opencode key set to a distinct value
+  local dump="$1"; shift
+  local keys=() k; for k in $oc_names; do keys+=("$k=val-$k"); done
+  rm -f "$dump"
+  (cd "$repo" && git checkout -q -- calc.txt && hb "${keys[@]}" "$@" STUB_ENV_DUMP="$dump" STUB_PROMPT_DUMP="$dump.prompt" \
+    DELEGATE_PASS_ENV="STUB_DIR STUB_ENV_DUMP STUB_PROMPT_DUMP" PATH="$WORK/bin:$PATH" "$SCRIPT" -m stub/env "x" > /dev/null) || true
+}
+oc_env "$WORK/oc-a.env" GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082 GEMINI_API_KEY=mrt_run2
+check "proxy: opencode gets every non-Google key from OPENCODE_KEYS" bash -c 'for k in $1; do case $k in GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY) continue;; esac; grep -qx "$k=val-$k" "$0" || { echo "missing $k" >&2; exit 1; }; done' "$WORK/oc-a.env" "$oc_names"
+check "proxy: ...and none of the three Google names" bash -c '! grep -qE "^(GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY)=" "$0"' "$WORK/oc-a.env"
+oc_env "$WORK/oc-b.env"
+check "no proxy: opencode still gets the Gemini and Google keys (the other branch)" bash -c 'for k in GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENERATIVE_AI_API_KEY; do grep -qx "$k=val-$k" "$0" || exit 1; done' "$WORK/oc-b.env"
+check "no proxy: ...and every key in OPENCODE_KEYS"   bash -c 'for k in $1; do grep -qx "$k=val-$k" "$0" || { echo "missing $k" >&2; exit 1; }; done' "$WORK/oc-b.env" "$oc_names"
+
+# An opencode worker gets only the key(s) of its model's provider (#1297): a free opencode/* model gets no vendor key.
+oc_model() {  # oc_model MODEL DUMP: a worker on MODEL with every opencode key set to a distinct value
+  local m="$1" dump="$2" keys=() k; for k in $oc_names; do keys+=("$k=val-$k"); done
+  rm -f "$dump"
+  (cd "$repo" && git checkout -q -- calc.txt && hb "${keys[@]}" STUB_ENV_DUMP="$dump" STUB_PROMPT_DUMP="$dump.prompt" \
+    DELEGATE_PASS_ENV="STUB_DIR STUB_ENV_DUMP STUB_PROMPT_DUMP" PATH="$WORK/bin:$PATH" "$SCRIPT" -m "$m" "x" > /dev/null) || true
+}
+only_keys() {  # only_keys DUMP NAME...: exactly these opencode key names are in the dump
+  local dump="$1" want=" ${*:2} " k
+  for k in $oc_names; do
+    if [[ "$want" == *" $k "* ]]; then grep -qx "$k=val-$k" "$dump" || { echo "missing $k" >&2; return 1; }
+    else ! grep -q "^$k=" "$dump" || { echo "unexpected $k" >&2; return 1; }; fi
+  done
+}
+oc_model opencode/envdump "$WORK/oc-p1.env"
+check "opencode/*: only the OpenCode keys"          only_keys "$WORK/oc-p1.env" OPENCODE_API_KEY OPENCODE_ZEN_API_KEY
+oc_model openai/envdump "$WORK/oc-p2.env"
+check "openai/*: only OPENAI_API_KEY"               only_keys "$WORK/oc-p2.env" OPENAI_API_KEY
+oc_model anthropic/envdump "$WORK/oc-p3.env"
+check "anthropic/*: only ANTHROPIC_API_KEY"         only_keys "$WORK/oc-p3.env" ANTHROPIC_API_KEY
+oc_model google/envdump "$WORK/oc-p4.env"
+check "google/*: only the three Google names"       only_keys "$WORK/oc-p4.env" GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENERATIVE_AI_API_KEY
+check "an unlisted provider (stub/env) keeps every key" only_keys "$WORK/oc-b.env" $oc_names
+
+# A spec too long for one argv entry is refused up front with a usage error, not run to fail on every model (#1294).
+head -c 130000 /dev/zero | tr '\0' 'a' > "$WORK/big.spec"
+rc=0; out="$(cd "$repo" && hb "$SCRIPT" --spec-file "$WORK/big.spec" -m stub/noop 2> "$WORK/big.err")" || rc=$?
+check "a 130000-byte spec is a usage error (exit 2)"  [ "$rc" = 2 ]
+check "...saying why, before any worker ran"          grep -q 'one command-line argument' "$WORK/big.err"
+check "...and prints no JSON result"                  [ -z "$out" ]
+head -c 100000 /dev/zero | tr '\0' 'a' > "$WORK/ok.spec"
+rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb PATH="$WORK/bin:$PATH" "$SCRIPT" --spec-file "$WORK/ok.spec" -m stub/noop 2> /dev/null)" || rc=$?
+check "a 100000-byte spec still runs"                 [ "$(jq -r .status <<< "$out")" = ok ]
+rc=0; out="$(cd "$repo" && hb DELEGATE_PROMPT_MAX_BYTES=50 "$SCRIPT" -m stub/noop "this spec is longer than fifty bytes, certainly, yes" 2> /dev/null)" || rc=$?
+check "the limit is DELEGATE_PROMPT_MAX_BYTES"        [ "$rc" = 2 ]
+
+# A custom Gemini gateway with the user's own key is not the proxy (#1478): the key is an ordinary key, opencode
+# keeps it, and the worker reports api_key, not proxy.
+oc_env "$WORK/oc-c.env" GOOGLE_GEMINI_BASE_URL=https://gateway.example.com/v1 GEMINI_API_KEY=AIzaSyVendorKey
+check "custom gateway: opencode keeps the Gemini key" grep -qx "GEMINI_API_KEY=AIzaSyVendorKey" "$WORK/oc-c.env"
+check "custom gateway: ...and the Google key" grep -qx "GOOGLE_API_KEY=val-GOOGLE_API_KEY" "$WORK/oc-c.env"
+rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb DELEGATE_HOME="$WORK/home-gw" GOOGLE_GEMINI_BASE_URL=https://gateway.example.com/v1 GEMINI_API_KEY=AIzaSyVendorKey "$SCRIPT" -m gemini:x "x")" || rc=$?
+check "custom gateway: gemini auth is api_key, not proxy" [ "$(field '.attempts[0].auth')" = api_key ]
+check "custom gateway: gemini gets its key and the gateway URL" bash -c 'grep -qx "GEMINI_API_KEY=AIzaSyVendorKey" "$0" && grep -qx "GOOGLE_GEMINI_BASE_URL=https://gateway.example.com/v1" "$0"' "$STUB_DIR/gemini.env"
+# A proxy token held under GOOGLE_API_KEY only is still the proxy token.
+rm -f "$STUB_DIR/gemini.env"
+rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && hb DELEGATE_HOME="$WORK/home-gw2" GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082 GOOGLE_API_KEY=mrt_run3 "$SCRIPT" -m gemini:x "x")" || rc=$?
+check "GOOGLE_API_KEY-only token: gemini auth is proxy" [ "$(field '.attempts[0].auth')" = proxy ]
+check "GOOGLE_API_KEY-only token: handed over as GEMINI_API_KEY" grep -qx "GEMINI_API_KEY=mrt_run3" "$STUB_DIR/gemini.env"
+oc_env "$WORK/oc-d.env" GOOGLE_GEMINI_BASE_URL=http://model-proxy:8082 GEMINI_API_KEY= GOOGLE_API_KEY=mrt_run3
+check "GOOGLE_API_KEY-only token: opencode gets no Google name" bash -c '! grep -qE "^(GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENERATIVE_AI_API_KEY)=" "$0"' "$WORK/oc-d.env"
+# The proxy token prefix is the API's (src/run_model_tokens/core.l): a drift fails here, not in a run.
+check "the proxy token prefix matches the API's" bash -c 'a="$(sed -n "s/^PROXY_TOKEN_PREFIX=\"\(.*\)\"/\1/p" "$0")"; b="$(sed -n "s/^pub val tokenPrefix: String = \"\(.*\)\"/\1/p" "$1")"; [ -n "$a" ] && [ "$a" = "$b" ]' "$SCRIPT" "$REPO_ROOT/src/run_model_tokens/core.l"
 
 # 11. Subscription logins are preferred, installed newest-wins, and linked.
 repo="$(new_repo login)"

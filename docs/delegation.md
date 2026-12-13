@@ -41,8 +41,13 @@ image, next to `opencode-ai` (installed as in `docker/Dockerfile.opencode`). It:
   changed files, diffstat, check result, log directory). The orchestrator reads this,
   not the transcript.
 
-The worker runs under `env -i` with only locale, proxy, CA and the model keys named in
-`DELEGATE_PASS_ENV`. `CLAUDE_CODE_OAUTH_TOKEN`, `GITHUB_TOKEN` and the callback shim's
+The worker runs under `env -i` with only locale, proxy, CA, its own harness's credentials
+(an opencode worker gets only the key of its model's provider, so a free `opencode/*` model
+gets no vendor key) and the variables named in `DELEGATE_PASS_ENV`. `DELEGATE_PASS_ENV` is the
+operator's explicit opt-in and is added to every worker whatever its harness, and to the
+`--check` command: do not list a provider key there that only one family should see. A spec
+(with its preamble) over 120000 bytes is refused up front (`DELEGATE_PROMPT_MAX_BYTES`):
+every harness takes it as one command-line argument, which Linux caps at 131072 bytes. `CLAUDE_CODE_OAUTH_TOKEN`, `GITHUB_TOKEN` and the callback shim's
 token are not in its environment, so a worker doing what it was asked will not push
 (the git credential helper reads `GITHUB_TOKEN`) or reach the subscription. It has its
 own `HOME` (`DELEGATE_HOME`, default under `$TMPDIR`). This is hygiene, not a security

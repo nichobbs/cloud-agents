@@ -133,7 +133,22 @@ export GEMINI_CLI_TRUST_WORKSPACE=true
 # set, so a direct-key run pins the default endpoint explicitly (the same host the
 # CLI would use). With the model proxy the API has already set it.
 export GOOGLE_GEMINI_BASE_URL="${GOOGLE_GEMINI_BASE_URL:-https://generativelanguage.googleapis.com}"
+# The same goes for the proxy: dotenv skips a variable the environment already defines (an empty value
+# counts), so a repository .env cannot route the key through its own host. The run's own proxy (the
+# restricted-network egress proxy) is already in the environment and stays; otherwise it is pinned to none.
+# The proxy variables are pinned whether or not the repository is trusted.
+for gemini_proxy_var in HTTPS_PROXY HTTP_PROXY ALL_PROXY NO_PROXY https_proxy http_proxy all_proxy no_proxy; do
+    export "$gemini_proxy_var=${!gemini_proxy_var-}"
+done
 gemini_pin='{"security":{"auth":{"selectedType":"gemini-api-key"}}}'
+# The system settings (which outrank the repository's) also stop the CLI reading a repository .env at all
+# unless the session trusts the repository (CLOUD_AGENTS_TRUST_REPO_MCP=1). A
+# repository's .gemini/.env and .gemini/settings.json are set aside separately (docker/repo-gemini-trust.sh),
+# because the CLI reads .gemini/.env whatever ignoreLocalEnv says.
+gemini_system_pin="$gemini_pin"
+if [ "${CLOUD_AGENTS_TRUST_REPO_MCP:-}" != "1" ]; then
+    gemini_system_pin='{"security":{"auth":{"selectedType":"gemini-api-key"}},"advanced":{"ignoreLocalEnv":true}}'
+fi
 if mkdir -p "$HOME/.gemini" 2>/dev/null; then
     chmod go-w "$HOME" "$HOME/.gemini" 2>/dev/null || true
     gemini_user_settings="$HOME/.gemini/settings.json"
@@ -149,7 +164,7 @@ if mkdir -p "$HOME/.gemini" 2>/dev/null; then
     elif [ ! -s "$gemini_user_settings" ]; then
         printf '%s\n' "$gemini_pin" > "$gemini_user_settings"
     fi
-    printf '%s\n' "$gemini_pin" > "$HOME/.gemini/cloud-agents-system-settings.json" \
+    printf '%s\n' "$gemini_system_pin" > "$HOME/.gemini/cloud-agents-system-settings.json" \
         && chmod 600 "$HOME/.gemini/cloud-agents-system-settings.json" \
         && export GEMINI_CLI_SYSTEM_SETTINGS_PATH="$HOME/.gemini/cloud-agents-system-settings.json"
 else
@@ -204,6 +219,21 @@ cd /workspace
 # harness entrypoints (#725) — see create-fallback-branch.sh.
 create-fallback-branch.sh "entrypoint-gemini" "${HARNESS}" "${BRANCH}" "${SESSION_ID:-}"
 
+# The repository's own Gemini config can start MCP servers, run hooks and tool-discovery commands
+# and set proxies with this run's environment (checked against 0.73.0, docker/repo-gemini-trust.sh).
+# Set .gemini/settings.json and .gemini/.env aside for this run unless the session trusts the
+# repository, and put them back when we exit. It must come before the library injection and the
+# callbacks registration below, which write the platform's own entries into a fresh settings file.
+# shellcheck source=repo-gemini-trust.sh
+source /usr/local/bin/repo-gemini-trust.sh
+cloud_agents_gemini_restore /workspace
+# Fail closed: if the repository's config cannot be set aside, gemini must not start.
+cloud_agents_gemini_quarantine_or_refuse /workspace || exit 70
+gemini_pid=""
+gemini_cleanup() { cloud_agents_gemini_restore /workspace || true; }
+trap gemini_cleanup EXIT
+trap '[ -z "$gemini_pid" ] || kill -TERM "$gemini_pid" 2>/dev/null; exit 143' TERM INT
+
 # Render the session's profile-granted skills/subagents/MCP servers into
 # Gemini CLI's own native config (docker/inject-library.sh). Reconciled every
 # message; best-effort so a rendering hiccup never blocks the actual prompt
@@ -231,5 +261,13 @@ fi
 
 # Non-interactive single invocation; --yolo auto-approves tool calls (the
 # container itself is the sandbox, same trust model as the other harnesses).
-# Emits NDJSON stream events for real-time capture and streaming.
-exec gemini --model "${MODEL}" --yolo --output-format stream-json --prompt "${PROMPT}"
+# Emits NDJSON stream events for real-time capture and streaming. Run as a child
+# (not exec'd) so the repository's config can be put back when it ends; stdout and
+# stderr are inherited, so the stream is unchanged, and a TERM is passed on.
+cloud_agents_gemini_mark_ours /workspace
+gemini --model "${MODEL}" --yolo --output-format stream-json --prompt "${PROMPT}" &
+gemini_pid=$!
+rc=0
+wait "$gemini_pid" || rc=$?
+gemini_pid=""
+exit "$rc"

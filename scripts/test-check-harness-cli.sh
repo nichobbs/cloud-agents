@@ -38,7 +38,8 @@ launch_text() {
       grep -hE '^\s*exec claude ' "$D/entrypoint.sh"
       grep -hE '^(STREAM_JSON_ARGS|\s*PERMISSION_PROMPT_ARGS)=\(' "$D/entrypoint.sh" ;;
     codex)    grep -hE '^\s*exec codex ' "$D/entrypoint-codex.sh" ;;
-    gemini)   grep -hE '^\s*exec gemini ' "$D/entrypoint-gemini.sh" ;;
+    # gemini is run as a child (so the repository's config can be put back afterwards), not exec'd.
+    gemini)   grep -hE '^\s*gemini --model ' "$D/entrypoint-gemini.sh" ;;
     antigravity)
       # agy is run as a child (so its conversation id can be captured), not exec'd.
       grep -hE '^\s*agy_args(\+)?=\(' "$D/entrypoint-antigravity.sh"
@@ -328,6 +329,25 @@ printf '%s\n' "$bump" > "$AGYW/bump.pin"
 check "agy: --print-pin output installs"              agy_install "$AGYW/bump.pin" "$AGYW/p9"
 jq '.version = "1.5.30"' "$AGYW/mf/manifests/linux_arm64.json" > "$AGYW/x.json"; mv "$AGYW/x.json" "$AGYW/mf/manifests/linux_arm64.json"
 check "agy: --print-pin refuses platforms that disagree" bash -c '! AGY_MANIFEST_BASE_URL="file://$1/mf" "$0" --print-pin antigravity > /dev/null 2>&1' "$INSTALL" "$AGYW"
+# --verify-pin: every platform's archive is downloaded and hashed, no build needed
+agy_manifest 1.5.29 good
+verify_pin() { AGY_PIN_FILE="$1" AGY_MANIFEST_BASE_URL="file://$AGYW/mf" PATH="/usr/bin:/bin" "$INSTALL" --verify-pin antigravity > "$AGYW/out" 2>&1; }
+check "agy: --verify-pin passes a good pin"           verify_pin "$AGYW/good.pin"
+check "agy: ...and checks all four platforms"         bash -c '[ "$(grep -c "download matches the pin" "$0")" -eq 4 ]' "$AGYW/out"
+agy_manifest 1.6.0 good
+check "agy: --verify-pin passes when the vendor has moved on" verify_pin "$AGYW/good.pin"
+check "agy: ...and reports it"                        grep -q 'vendor manifest is at 1.6.0' "$AGYW/out"
+agy_pin "$AGYW/vp-bad.pin" 1.5.29 good
+sed -i 's/^linux_arm64_musl [0-9a-f]\{128\}/linux_arm64_musl '"$(printf 'd%.0s' $(seq 128))"'/' "$AGYW/vp-bad.pin"
+vp_rejects() { ! verify_pin "$AGYW/vp-bad.pin"; }
+check "agy: --verify-pin fails when ONE musl hash is wrong" vp_rejects
+check "agy: ...naming the platform"                   grep -q 'linux_arm64_musl: SHA-512 MISMATCH' "$AGYW/out"
+agy_manifest 1.5.29 good "$(printf 'c%.0s' $(seq 128))"
+vp_manifest_rejects() { ! verify_pin "$AGYW/good.pin"; }
+check "agy: --verify-pin fails when the manifest disagrees at the pinned version" vp_manifest_rejects
+agy_manifest 1.5.29 good
+check "agy: the committed pin names a hash and URL for every platform" bash -c 'for p in linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl; do awk -v p="$p" "\$1==p && \$2 ~ /^[0-9a-f]{128}\$/ && \$3 ~ /^https:\\/\\/storage.googleapis.com\\/antigravity-public\\// {f=1} END{exit !f}" "$0" || exit 1; done' "$D/antigravity-cli.pin"
+
 unset AGY_ALLOW_FILE_URLS
 # The committed pin file itself.
 PINF="$D/antigravity-cli.pin"

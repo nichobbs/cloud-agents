@@ -102,6 +102,9 @@ jobs:
             docker/repo-mcp-trust.sh \
             docker/repo-agy-trust.sh \
             scripts/test-repo-agy-trust.sh \
+            docker/repo-gemini-trust.sh \
+            scripts/test-repo-gemini-trust.sh \
+            scripts/repro-model-runner-evidence.sh \
             scripts/test-gemini-entrypoint.sh \
             scripts/test-antigravity-entrypoint.sh \
             scripts/test-agy-repo-config.sh \
@@ -259,6 +262,7 @@ jobs:
           ./scripts/test-gemini-entrypoint.sh
           ./scripts/test-antigravity-entrypoint.sh
           ./scripts/test-repo-agy-trust.sh
+          ./scripts/test-repo-gemini-trust.sh
 
       # Regression tests for the per-harness instruction rendering
       # (docker/render-branch-policy.sh, #732) and the cloud-agents MCP shim

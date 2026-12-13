@@ -84,6 +84,7 @@ on:
       - 'deploy/docker-compose.coolify.yml'
       - 'docker/repo-mcp-trust.sh'
       - 'docker/repo-agy-trust.sh'
+      - 'docker/repo-gemini-trust.sh'
       - 'docker/antigravity-cli.pin'
       - 'docker/entrypoint-*.sh'
       - 'scripts/test-agy-repo-config.sh'
@@ -266,6 +267,21 @@ jobs:
           ./docker/check-harness-cli.sh --bin "$AGY_BIN" antigravity
           ./scripts/test-antigravity-entrypoint.sh
           ./scripts/test-agy-repo-config.sh
+
+  # Every platform in docker/antigravity-cli.pin, not only the amd64 glibc one
+  # the image build above exercises: each archive is downloaded and hashed
+  # against the pin, and compared with the vendor manifest while the manifest
+  # still names the pinned version (#1459). No image build, so a wrong musl or
+  # arm64 hash fails here rather than at someone's first build on that host.
+  antigravity-pin-verify:
+    name: Antigravity pin (all platforms)
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Verify every pinned archive against its SHA-512
+        run: ./docker/install-harness-cli.sh --verify-pin antigravity
 
   # deploy/api.Dockerfile's `build` stage: this exact stage is where #673
   # fixed a real Coolify deploy failure (arm64-only "exec format error", exit
