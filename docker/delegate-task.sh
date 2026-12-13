@@ -72,12 +72,16 @@
 #             CODEX_API_KEY / OPENAI_API_KEY
 #   gemini    GEMINI_OAUTH_CREDS_JSON (a Google login's
 #             ~/.gemini/oauth_creds.json), else GEMINI_API_KEY / GOOGLE_API_KEY
-#   opencode  OPENCODE_API_KEY and provider keys; free opencode/* models need none
+#   opencode  only the key(s) of the model's provider (opencode/* models:
+#             OPENCODE_API_KEY / OPENCODE_ZEN_API_KEY, and none are needed for the free ones; anthropic/*:
+#             ANTHROPIC_API_KEY, ...); a model with an unlisted provider or none gets every name in OPENCODE_KEYS
 # Login files live in a per-harness worker HOME on the home volume
 # (DELEGATE_HOME, default ~/.cache/cloud-agents/delegate/<harness>), are only
 # overwritten by a newer vault copy, and are refreshed in place by the CLI, so
 # a rotated refresh token is not lost between runs. Plus locale, proxy, CA and
-# any names in DELEGATE_PASS_ENV. GITHUB_TOKEN and the callback shim's
+# any names in DELEGATE_PASS_ENV: an operator's explicit opt-in, added to EVERY
+# worker's environment whatever its harness, and to --check (it is not per
+# harness: do not list a provider key there that only one family should see). GITHUB_TOKEN and the callback shim's
 # credentials are not passed. This is hygiene, not a security boundary: a
 # same-user process can still read the session user's files and other
 # processes' /proc/<pid>/environ.
@@ -102,6 +106,12 @@ script_dir="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 
 DEFAULT_MODELS="opencode/nemotron-3.5-lightning-free,opencode/nemotron-3.5-super-vl-free,opencode/big-pickle,opencode/glm-5.3-flash-free,opencode/deepseek-v4.1-flash-free"
 OPENCODE_KEYS="OPENCODE_API_KEY OPENCODE_ZEN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENERATIVE_AI_API_KEY DEEPSEEK_API_KEY OPENROUTER_API_KEY"
+# The names in OPENCODE_KEYS that carry a Google key. Under the organisation model proxy they hold the per-run proxy
+# token for the gemini family, so opencode gets OPENCODE_KEYS minus these (opencode_keys_for), never a second list.
+GOOGLE_KEY_NAMES="GEMINI_API_KEY GOOGLE_API_KEY GOOGLE_GENERATIVE_AI_API_KEY"
+# The prefix of every per-run model proxy token (CloudAgents.RunModelTokens.tokenPrefix, src/run_model_tokens/core.l;
+# scripts/test-delegate-task.sh fails if the two drift apart).
+PROXY_TOKEN_PREFIX="mrt_"
 HARNESSES="opencode claude codex gemini"
 
 
@@ -383,6 +393,14 @@ ${guidance_block}Task:
 $spec"
 fi
 
+# The prompt is one argv string for every harness, and Linux caps a single argument at 128 KiB (MAX_ARG_STRLEN). A
+# longer one fails every attempt with exec E2BIG (exit 126), which the chain would count as a model failure, so
+# refuse it here with a clear error. (It is also visible in `ps` to the session user's other processes, as every
+# argv is; docs/delegation.md says a worker is not isolated from the session user.)
+prompt_bytes="$(printf '%s' "$prompt" | wc -c)"
+[ "$prompt_bytes" -le "${DELEGATE_PROMPT_MAX_BYTES:-120000}" ] ||
+  die_usage "the prompt (spec plus guidance) is $prompt_bytes bytes; a worker takes it as one command-line argument, which Linux limits to 131072 bytes. Shorten the spec: put detail in a file in the repository and name the file."
+
 # Base environment for every worker and for --check: nothing the session
 # holds beyond what any process needs. Per-harness credentials are added in
 # prepare_harness. ~/.local/bin is on PATH for on-demand installs.
@@ -436,11 +454,43 @@ write_login() {
   ( umask 077; printf '%s\n' "$json" > "$dest.tmp.$$" ) && mv -f "$dest.tmp.$$" "$dest"
 }
 
-# google_proxy_mode: true when the session's Google endpoint is not Google's
-# own, i.e. an organisation model proxy, so GEMINI_API_KEY / GOOGLE_API_KEY hold
-# a per-run proxy token rather than a vendor key.
+# google_proxy_mode: true when the session's Google key is a per-run organisation model proxy token: the key is
+# GEMINI_API_KEY (or GOOGLE_API_KEY) and carries the proxy token prefix, and an endpoint override is set (the API sets
+# both, and nothing else, for such a run). It does NOT guess from the base URL: a custom Gemini gateway with the user's
+# own key is an ordinary key run, and keeps its key for opencode too. A vendor key never starts with the prefix.
 google_proxy_mode() {
-  [ -n "${GOOGLE_GEMINI_BASE_URL:-}" ] && [[ "$GOOGLE_GEMINI_BASE_URL" != *generativelanguage.googleapis.com* ]]
+  local key="${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}"
+  [ -n "${GOOGLE_GEMINI_BASE_URL:-}" ] && [[ "$key" == "$PROXY_TOKEN_PREFIX"* ]]
+}
+
+# opencode_provider_keys MODEL: the names in OPENCODE_KEYS the provider of an opencode MODEL ("provider/model") can
+# use. A model with no provider, or one of a provider not listed here, gets every name (unchanged behaviour).
+opencode_provider_keys() {
+  local wanted k
+  case "${1%%/*}" in
+    opencode)   wanted="OPENCODE_API_KEY OPENCODE_ZEN_API_KEY" ;;
+    anthropic)  wanted="ANTHROPIC_API_KEY" ;;
+    openai)     wanted="OPENAI_API_KEY" ;;
+    google)     wanted="$GOOGLE_KEY_NAMES" ;;
+    deepseek)   wanted="DEEPSEEK_API_KEY" ;;
+    openrouter) wanted="OPENROUTER_API_KEY" ;;
+    *)          wanted="$OPENCODE_KEYS" ;;
+  esac
+  # One source of truth: only names that are in OPENCODE_KEYS, in its order.
+  for k in $OPENCODE_KEYS; do
+    [[ " $wanted " == *" $k "* ]] && printf '%s\n' "$k"
+  done
+}
+
+# opencode_keys_for MODEL: the credential names an opencode worker receives for MODEL: only its provider's (a free
+# opencode/* model never gets another provider's key), and never the Google names when the session's Google key is a
+# per-run proxy token (it is for the gemini family only).
+opencode_keys_for() {
+  local k
+  for k in $(opencode_provider_keys "$1"); do
+    if google_proxy_mode && [[ " $GOOGLE_KEY_NAMES " == *" $k "* ]]; then continue; fi
+    printf '%s\n' "$k"
+  done
 }
 
 # prepare_harness H MODEL: sets env_for (the worker environment) and auth_mode
@@ -493,10 +543,11 @@ prepare_harness() {
       if [ -n "${GEMINI_OAUTH_CREDS_JSON:-}" ]; then
         write_login "$wh/.gemini/oauth_creds.json" "$GEMINI_OAUTH_CREDS_JSON" '.expiry_date' || true
       fi
-      if google_proxy_mode && [ -n "${GEMINI_API_KEY:-}" ]; then
-        # Organisation model proxy: GEMINI_API_KEY is the per-run proxy token
-        # and the base URL is passed below; a stored Google login would bypass it.
-        pass_env GEMINI_API_KEY; auth_mode="proxy"
+      if google_proxy_mode; then
+        # Organisation model proxy: the Google key is the per-run proxy token
+        # (as GEMINI_API_KEY, whichever name the session holds it under) and the
+        # base URL is passed below; a stored Google login would bypass it.
+        env_for+=("GEMINI_API_KEY=${GEMINI_API_KEY:-${GOOGLE_API_KEY:-}}"); auth_mode="proxy"
       elif [ -s "$wh/.gemini/oauth_creds.json" ]; then
         # Headless gemini picks its auth type from the environment.
         env_for+=("GOOGLE_GENAI_USE_GCA=true"); auth_mode="subscription"
@@ -506,14 +557,10 @@ prepare_harness() {
       pass_env GOOGLE_CLOUD_PROJECT GOOGLE_GEMINI_BASE_URL
       ;;
     opencode)
-      # shellcheck disable=SC2086
-      if google_proxy_mode; then
-        # The Google keys here are a per-run proxy token for the gemini family
-        # only; opencode must not receive it.
-        pass_env OPENCODE_API_KEY OPENCODE_ZEN_API_KEY ANTHROPIC_API_KEY OPENAI_API_KEY DEEPSEEK_API_KEY OPENROUTER_API_KEY
-      else
-        pass_env $OPENCODE_KEYS
-      fi
+      # Only the model's provider's key (opencode_keys_for); under the model proxy the Google names are withheld
+      # (they hold the gemini family's per-run token).
+      # shellcheck disable=SC2046
+      pass_env $(opencode_keys_for "$model")
       if [[ "$model" == opencode/* ]] && [ -z "${OPENCODE_ZEN_API_KEY:-${OPENCODE_API_KEY:-}}" ]; then
         # The free models need some key value; the opencode harness's
         # entrypoint uses the same placeholder.

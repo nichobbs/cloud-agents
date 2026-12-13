@@ -256,13 +256,31 @@ if [ -n "$conversation_id" ]; then
     agy_args+=(--conversation "${conversation_id}")
 fi
 
+# `--output-format json` is one object written when the run ends (checked against 1.5.29), so
+# there is nothing to stream; agy's `stream-json` events are not the shape the capture layer parses
+# (docs/org-model-credentials.md 2.11.3, row 9). The output goes to a temp file so the conversation id
+# and status can be read from it, and is flushed to stdout and removed on EVERY exit path, so a
+# freeze, cancel or timeout (TERM, exit 143) loses nothing agy had written and leaves no file behind.
 agy_out="$(mktemp)"
+agy_flushed=0
+agy_flush() {
+    [ "$agy_flushed" = 0 ] || return 0
+    agy_flushed=1
+    [ ! -f "$agy_out" ] || cat "$agy_out" || true
+}
+agy_cleanup() {
+    agy_flush
+    rm -f "$agy_out"
+    cloud_agents_agy_restore /workspace || true
+}
+trap agy_cleanup EXIT
+trap '[ -z "$agy_pid" ] || kill -TERM "$agy_pid" 2>/dev/null; exit 143' TERM INT
 agy "${agy_args[@]}" --print "${PROMPT}" > "$agy_out" &
 agy_pid=$!
 rc=0
 wait "$agy_pid" || rc=$?
 agy_pid=""
-cat "$agy_out"
+agy_flush
 
 # Keep this session's conversation id for the next message.
 new_id="$(jq -rs '[.[] | select(type == "object") | .conversation_id // empty | select(. != "")] | last // empty' "$agy_out" 2>/dev/null || true)"
@@ -272,7 +290,6 @@ if [ -n "$conv_file" ] && [[ "$new_id" =~ $uuid_re ]]; then
 fi
 # A failed run can still exit 0: agy reports it as status ERROR in the JSON.
 status="$(jq -rs '[.[] | select(type == "object") | .status // empty] | last // empty' "$agy_out" 2>/dev/null || true)"
-rm -f "$agy_out"
 if [ "$rc" -eq 0 ] && [ -n "$status" ] && [ "$status" != "SUCCESS" ]; then
     echo "entrypoint-antigravity: agy finished with status ${status}" >&2
     rc=1

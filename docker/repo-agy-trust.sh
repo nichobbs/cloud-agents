@@ -38,12 +38,14 @@ cloud_agents_agy_config_paths() {
     done
 }
 
+# The quarantine directory is named after the harness (_CLOUD_AGENTS_QNAME, default agy;
+# docker/repo-gemini-trust.sh sets gemini and reuses the helpers below).
 _cloud_agents_agy_qdir() {
     local ws="$1" gitdir
     if gitdir="$(git -C "$ws" rev-parse --absolute-git-dir 2>/dev/null)" && [ -d "$gitdir" ]; then
-        printf '%s\n' "$gitdir/cloud-agents-agy-quarantine"
+        printf '%s\n' "$gitdir/cloud-agents-${_CLOUD_AGENTS_QNAME:-agy}-quarantine"
     else
-        printf '%s\n' "$ws/.cloud-agents/agy-quarantine"
+        printf '%s\n' "$ws/.cloud-agents/${_CLOUD_AGENTS_QNAME:-agy}-quarantine"
     fi
 }
 

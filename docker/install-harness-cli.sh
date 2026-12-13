@@ -19,6 +19,13 @@
 #   --package / --fallback  print TOOL's package name / known-good version.
 #   --print-pin antigravity  print a new docker/antigravity-cli.pin from the
 #                  vendor's current manifests (the review step of a bump).
+#   --verify-pin antigravity  download EVERY archive the pin names (all four
+#                  platforms, not only this host's), check each SHA-512 and
+#                  that it holds exactly one member named antigravity, and,
+#                  where the vendor manifest still names the pinned version,
+#                  that the manifest agrees. No image build, no root. A
+#                  manifest that has moved on is reported, not an error: the
+#                  pinned archives are what the images install.
 #
 # antigravity is the genuine Antigravity CLI (`agy`), a closed binary that is
 # NOT on npm (the npm name `antigravity-cli` is a third-party placeholder:
@@ -141,6 +148,47 @@ if [ "${1:-}" = --print-pin ]; then
   done
   printf 'version %s\n%s' "$version" "$lines"
   exit 0
+fi
+
+if [ "${1:-}" = --verify-pin ]; then
+  [ "${2:-}" = antigravity ] || { echo "usage: install-harness-cli.sh --verify-pin antigravity" >&2; exit 2; }
+  pin="$(agy_pin_file)"
+  [ -f "$pin" ] || { echo "install-harness-cli: antigravity: pin file $pin not found" >&2; exit 1; }
+  pv="$(agy_pin_version)"
+  vdir="$(mktemp -d)"; bad=0
+  for platform in $AGY_PLATFORMS; do
+    want_sha=""; want_url=""
+    read -r want_sha want_url < <(awk -v p="$platform" '$1 == p {print $2, $3; exit}' "$pin") || true
+    if [ -z "${want_sha:-}" ] || [ -z "${want_url:-}" ]; then
+      echo "verify-pin: $platform: no pin line" >&2; bad=1; continue
+    fi
+    if ! agy_fetch "$want_url" "$vdir/$platform.tgz"; then
+      echo "verify-pin: $platform: download failed ($want_url)" >&2; bad=1; continue
+    fi
+    got="$(sha512sum "$vdir/$platform.tgz" | cut -d' ' -f1)"
+    if [ "$got" != "$want_sha" ]; then
+      echo "verify-pin: $platform: SHA-512 MISMATCH (pin $want_sha, download $got)" >&2; bad=1; continue
+    fi
+    if [ "$(tar -tzf "$vdir/$platform.tgz" | sed 's#^\./##')" != antigravity ]; then
+      echo "verify-pin: $platform: archive does not hold exactly one file named antigravity" >&2; bad=1; continue
+    fi
+    echo "verify-pin: $platform: download matches the pin ($pv)"
+    if m="$(agy_manifest "$platform" 2> /dev/null)"; then
+      mv="$(jq -r .version <<< "$m")"
+      if [ "$mv" != "$pv" ]; then
+        echo "verify-pin: $platform: vendor manifest is at $mv (pin $pv); pinned archive still verified"
+      elif [ "$(jq -r .sha512 <<< "$m")" != "$want_sha" ] || [ "$(jq -r .url <<< "$m")" != "$want_url" ]; then
+        echo "verify-pin: $platform: manifest names $pv with a different download or SHA-512" >&2; bad=1
+      else
+        echo "verify-pin: $platform: manifest agrees"
+      fi
+    else
+      echo "verify-pin: $platform: WARNING: vendor manifest unreadable; the download check above still holds"
+    fi
+    rm -f "$vdir/$platform.tgz"
+  done
+  rm -rf "$vdir"
+  exit "$bad"
 fi
 
 install_antigravity() {

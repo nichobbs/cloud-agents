@@ -137,6 +137,32 @@ check "status ERROR with exit 0 becomes a failure"    [ "$rc" = 1 ]
 check "...and the error is still in the output"       grep -q boom "$WORK/stdout"
 launch "$WORK/h6" AGY_STUB_RC=7
 check "agy's own exit code is kept"                   [ "$rc" = 7 ]
+# A TERM mid-run (freeze, cancel, timeout) passes on to agy, flushes what it had written, exits 143
+# and leaves no temp file behind (#1461). Normal runs leave none behind either.
+mkdir -p "$WORK/slowbin" "$WORK/tmp"
+cat > "$WORK/slowbin/agy" <<'STUB'
+#!/usr/bin/env bash
+printf '{"partial":"written before the kill"}\n'
+echo $$ > "$AGY_STUB_OUT.started"
+exec sleep 30
+STUB
+chmod +x "$WORK/slowbin/agy"
+rm -f "$WORK/args.started"
+env -i PATH="$WORK/slowbin:$PATH" HOME="$WORK/h8" TMPDIR="$WORK/tmp" MODEL=m PROMPT=p SESSION_ID=s AGY_STUB_OUT="$WORK/args" \
+  bash -c 'set -euo pipefail; source "$0"' "$TAIL" > "$WORK/term.out" 2> "$WORK/term.err" &
+term_pid=$!
+for _ in $(seq 1 50); do [ -e "$WORK/args.started" ] && break; sleep 0.1; done
+kill -TERM "$term_pid"
+rc=0; wait "$term_pid" || rc=$?
+check "TERM: exits 143"                               [ "$rc" = 143 ]
+check "TERM: what agy had written is flushed"         grep -q 'written before the kill' "$WORK/term.out"
+check "TERM: the temp file is removed"                [ -z "$(ls -A "$WORK/tmp")" ]
+check "TERM: agy is not left running"                 bash -c '! kill -0 "$(cat "$0")" 2>/dev/null' "$WORK/args.started"
+check "a normal run leaves no temp file"              [ -z "$(ls -A "$WORK/tmp")" ]
+launch "$WORK/h9" TMPDIR="$WORK/tmp"
+check "a normal run leaves no temp file (after a run)" [ "$rc" = 0 ] && [ -z "$(ls -A "$WORK/tmp")" ]
+check "agy output is printed once, not twice"         [ "$(grep -c '"status":"SUCCESS"' "$WORK/stdout")" = 1 ]
+
 # No agy: no fallback.
 rm -f "$WORK/args.gemini"
 rc=0; env -i PATH="$WORK/gonly:/usr/bin:/bin" HOME="$WORK/h7" MODEL=m PROMPT=p SESSION_ID=s AGY_STUB_OUT="$WORK/args" bash -c 'set -euo pipefail; source "$0"' "$TAIL" > /dev/null 2>&1 || rc=$?

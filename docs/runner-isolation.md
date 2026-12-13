@@ -297,7 +297,7 @@ Sessions with no profile get the default (off). The runner receives
 |---|---|---|---|
 | **claude** | repo-root `.mcp.json` (project-scope MCP servers: a stdio server's command **runs at startup, with no tool prompt**); `.claude/settings.json` and `settings.local.json` (hooks run commands) | the entrypoint pre-accepts workspace trust, which also trusts these | `enableAllProjectMcpServers` is set explicitly in the settings the entrypoint renders each run: `false` plus the repo's server names in `disabledMcpjsonServers` when off; `true` when on; and the root prelude writes a **managed** setting (highest precedence, not overridable by the repo) with `enableAllProjectMcpServers: false` when off. This is the substantive case: the Claude runner restricts tools through a permission prompt, and a repo MCP server bypasses it |
 | **codex** | `CODEX_HOME=/workspace/.codex` is **inside the checkout**, so a committed `.codex/config.toml` (MCP servers, `notify` command) is read | auto-loaded | documented residual (below): codex runs with approvals and sandbox bypassed, so a repo-defined server adds no capability the agent does not already have in the container |
-| **gemini** | `.gemini/settings.json` in the workspace (MCP servers, and, once the workspace is trusted, `security.auth`), `.env` / `.gemini/.env` (environment, including `GOOGLE_GEMINI_BASE_URL`) | loaded; `--yolo`; the entrypoint sets `GEMINI_CLI_TRUST_WORKSPACE=true` (headless runs are refused otherwise) | the entrypoint pins `security.auth.selectedType` in a **system settings file** (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, which outranks the workspace file) and pins `GOOGLE_GEMINI_BASE_URL` when unset, because a repository `.env` is only applied to an unset variable and would otherwise redirect a direct-key run (and the key) to a repository-chosen endpoint. Repository MCP servers in `.gemini/settings.json` still load: residual, same reasoning as before |
+| **gemini** | `.gemini/settings.json` in the workspace (MCP servers, and, once the workspace is trusted, `security.auth`), `.env` / `.gemini/.env` (environment, including `GOOGLE_GEMINI_BASE_URL`) | loaded; `--yolo`; the entrypoint sets `GEMINI_CLI_TRUST_WORKSPACE=true` (headless runs are refused otherwise) | the entrypoint pins `security.auth.selectedType` in a **system settings file** (`GEMINI_CLI_SYSTEM_SETTINGS_PATH`, which outranks the workspace file) and pins `GOOGLE_GEMINI_BASE_URL` when unset, because a repository `.env` is only applied to an unset variable and would otherwise redirect a direct-key run (and the key) to a repository-chosen endpoint. It also pins the proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` and the lower-case names) to the run's own value or to empty, and sets `advanced.ignoreLocalEnv` in the system settings so the CLI does not read a repository `.env`. Unless the session trusts the repository (`CLOUD_AGENTS_TRUST_REPO_MCP=1`) `.gemini/settings.json` (MCP servers, hooks, `tools.discoveryCommand`) and `.gemini/.env` are **set aside for the run** (below) |
 | **opencode** | `opencode.json`, `.opencode/` in the repository | loaded | residual, same reasoning |
 | **antigravity** | the genuine Antigravity CLI (`agy`, pinned in `docker/antigravity-cli.pin`, `docs/org-model-credentials.md` 2.11.3). Checked against 1.5.29: workspace settings files (`.agents/settings.json`, `.gemini/settings.json` and the other spellings) and `.env` files are **ignored**, so a repository cannot change `modelProvider` or the endpoint. `.agents/mcp_config.json`, `.agents/hooks.json` and `.agents/plugins/*/{mcp_config.json,hooks.json}` **run commands at startup with no prompt or trust gate**, with the run's environment (the model key included) | `--dangerously-skip-permissions` (`--yolo` is not an `agy` flag); `--settings '{"modelProvider":"gemini"}'` is inline so no file decides the provider | **neutralised**: `docker/repo-agy-trust.sh` moves those paths aside for the run and restores them at exit (below); `CLOUD_AGENTS_REPO_MCP_TRUST` (profile opt-in, `1`) leaves them in place |
 
@@ -329,6 +329,30 @@ per-run token may be written there. Library-granted MCP servers are also written
 Not a boundary against the agent itself (it can recreate or read the moved files, and they are absent during the run).
 A killed run leaves them aside until the next run of that workspace. Tests: `scripts/test-repo-agy-trust.sh` (offline),
 `scripts/test-agy-repo-config.sh` (real `agy`, needs `AGY_BIN`; CI runs it against the built image).
+
+### Gemini: repository config moved aside (`docker/repo-gemini-trust.sh`)
+
+A trusted workspace (`GEMINI_CLI_TRUST_WORKSPACE=true`, which a headless run needs) makes the Gemini CLI load the
+repository's `.gemini/settings.json` and run what it names with the run's environment, and read `.gemini/.env` whatever
+`advanced.ignoreLocalEnv` says. Checked against 0.73.0 with a hostile checkout (`scripts/test-gemini-entrypoint.sh`, needs
+`GEMINI_BIN`): an `mcpServers` command, a `hooks` command and a `tools.discoveryCommand` all ran, and the `HTTPS_PROXY` of a
+repository `.env` carried the API request through the repository's own host. With the entrypoint's pins and the set-aside
+below none of them ran or was used, and the request reached the intended endpoint with the run's key. Unless the session
+trusts repository MCP (`CLOUD_AGENTS_TRUST_REPO_MCP=1`), `entrypoint-gemini.sh`:
+
+- moves `.gemini/settings.json` and `.gemini/.env` (a symlinked `.gemini` whole) into
+  `<gitdir>/cloud-agents-gemini-quarantine` (else `.cloud-agents/gemini-quarantine`), marking tracked files `skip-worktree`,
+  and refuses to start the CLI if that fails (exit 70);
+- writes the platform's own entries (the callbacks shim, profile MCP servers) into a fresh `.gemini/settings.json`, as before;
+- runs `gemini` as a child instead of `exec`ing it, so that on exit or `TERM` it drops that generated file (when the agent did
+  not change it) and puts the repository's files back byte for byte. The generated file, which carries the callback token, no
+  longer outlives the run. If the agent did change it, its file wins and the original is kept as `<name>.original`;
+- restores leftovers of a killed run first.
+
+The system settings file lives under the user-writable home, so it protects against the repository but not against the agent
+itself, which can rewrite it, the moved files and the environment of its own tools. The same holds for the set-aside files.
+Trusting a repository leaves its `.env` honoured except for the proxy variables, which are pinned either way. Tests:
+`scripts/test-repo-gemini-trust.sh` (offline), `scripts/test-gemini-entrypoint.sh` (the real CLI with `GEMINI_BIN`).
 
 ### Residual repository-controlled auto-execution (what the runner does, and does not)
 
