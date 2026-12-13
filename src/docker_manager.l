@@ -1230,9 +1230,6 @@ func emitRunnerCheckpoint(
   }
 }
 
-/// The most `secret_detected` events one run records; past it the run's detections are only counted.
-val maxSecretSignalsPerRun = 20
-
 /// Record what redaction replaced in the lines just consumed (docs/capture-redaction.md §4): one
 /// `secret_detected` event for the whole batch, naming the session, the event range and the kinds
 /// with counts, never a value. Called when the batch is consumed (it is not re-parsed after that),
@@ -1244,54 +1241,14 @@ func recordCaptureSignals(
   if detections.length.toInt() == 0 {
     return recorded
   }
-  if recorded >= maxSecretSignalsPerRun {
-    if recorded == maxSecretSignalsPerRun {
+  val decision = CloudAgents.Capture.signalDecision(recorded)
+  if decision != "record" {
+    if decision == "warn" {
       println("WARNING: session " + sessionId + " keeps producing secret detections; further ones in this run are not recorded individually")
     }
     return recorded + 1
   }
-  var lo = detections[0].seq
-  var hi = detections[0].seq
-  var kinds: slice[String] = []
-  var counts: slice[Int] = []
-  var i = 0
-  while i < detections.length.toInt() {
-    val d = detections[i]
-    if d.seq < lo {
-      lo = d.seq
-    }
-    if d.seq > hi {
-      hi = d.seq
-    }
-    var at = -1
-    var k = 0
-    while k < kinds.length.toInt() {
-      if kinds[k] == d.kind {
-        at = k
-      }
-      k = k + 1
-    }
-    if at < 0 {
-      kinds = kinds.append(d.kind)
-      counts = counts.append(d.count)
-    } else {
-      var next: slice[Int] = []
-      var c = 0
-      while c < counts.length.toInt() {
-        next = next.append(if c == at { counts[c] + d.count } else { counts[c] })
-        c = c + 1
-      }
-      counts = next
-    }
-    i = i + 1
-  }
-  var kindText = ""
-  var j = 0
-  while j < kinds.length.toInt() {
-    kindText = if kindText.length.toInt() == 0 { kinds[j] + ":" + toString(counts[j]) } else { kindText + "," + kinds[j] + ":" + toString(counts[j]) }
-    j = j + 1
-  }
-  val target = "session:" + sessionId + ";seq:" + toString(lo) + "-" + toString(hi) + ";kinds:" + kindText
+  val target = CloudAgents.Capture.detectionTarget(sessionId, detections)
   val _ = CloudAgents.SecurityEvents.recordWithMechanism(
     sc.tenantId, sc.userId, CloudAgents.Audit.ActSecretDetected, CloudAgents.Audit.sanitize(target, 400),
     CloudAgents.Audit.OutSuccess, CloudAgents.Audit.RsNone, CloudAgents.Audit.MechNone

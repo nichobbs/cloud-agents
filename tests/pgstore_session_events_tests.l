@@ -17,6 +17,9 @@ import CloudAgents.PgStore.SessionEvents as Store
 import CloudAgents.Repository
 import CloudAgents.Db
 import CloudAgents.Capture
+import CloudAgents.PgStore
+import CloudAgents.Capture.Redact
+import Db.{DbRow}
 
 func live(): Bool {
   val ok = CloudAgents.Pg.serviceConfigured() and
@@ -161,4 +164,66 @@ test "a byte-identical re-append is a no-op; divergent content rejects the whole
     "the stored event was not overwritten"
   )
   assertEqualInt(int(Store.appendSessionEvents(sid, sc, [])), 0, "an empty append")
+}
+
+test "kindsText names the kinds and counts of one event, in order, and nothing for another" {
+  val ds = [
+    Detection(seq = 2.toLong(), kind = "github-token", count = 2),
+    Detection(seq = 3.toLong(), kind = "secret", count = 1),
+    Detection(seq = 2.toLong(), kind = "aws-key-id", count = 1)
+  ]
+  assertEqual(Store.kindsText(ds, 2.toLong()), "github-token:2,aws-key-id:1", "event 2")
+  assertEqual(Store.kindsText(ds, 3.toLong()), "secret:1", "event 3")
+  assertEqual(Store.kindsText(ds, 4.toLong()), "", "no detections")
+  assertEqual(Store.kindsText([], 0.toLong()), "", "empty")
+}
+
+func sidecarRows(sc: in CloudAgents.Pg.TenantScope, sid: in String): slice[DbRow] {
+  val u = match CloudAgents.PgStore.open(sc) {
+    case Ok(x) -> x
+    case Err(e) -> panic(dbErrorMessage(e))
+  }
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  match CloudAgents.PgStore.q(u, "SELECT seq::text AS seq, redacted::text AS redacted, redacted_kinds, redaction_version::text AS version, payload FROM session_events WHERE session_id = @p0 ORDER BY seq", [sid]) {
+    case Ok(rows) -> return rows
+    case Err(e) -> panic(dbErrorMessage(e))
+  }
+}
+
+test "appendSessionEventsRedacted writes the redaction sidecar; plain append leaves version 0" {
+  if not live() {
+    return
+  }
+  migrate()
+  val sc = fresh()
+  val sid = "s-" + uid()
+  val tok = "ghp_abcdefghijklmnopqrstuvwxyz0123"
+  val raw = "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"GITHUB_TOKEN=" + tok + "\"}]}}\n" +
+    "{\"type\":\"result\",\"subtype\":\"success\"}\n"
+  val batch = parseStreamJson(raw, 0.toLong(), "")
+  assertEqualInt(batch.events.length.toInt(), 2, "two events")
+  assertTrue(batch.detections.length.toInt() >= 1, "the planted token was detected")
+  assertEqualInt(int(Store.appendSessionEventsRedacted(sid, sc, batch.events, batch.detections)), 2, "two appended")
+  val rows = sidecarRows(sc, sid)
+  assertEqualInt(rows.length.toInt(), 2, "two rows")
+  assertEqual(CloudAgents.PgStore.col(rows[0], "redacted"), "true", "event 0 is marked redacted")
+  assertEqual(CloudAgents.PgStore.col(rows[0], "redacted_kinds"), Store.kindsText(batch.detections, 0.toLong()), "kinds and counts, as text")
+  assertTrue(CloudAgents.PgStore.col(rows[0], "redacted_kinds").contains("secret:1"), "the kind and count are named")
+  assertEqual(CloudAgents.PgStore.col(rows[0], "version"), toString(CloudAgents.Capture.Redact.redactionVersion()), "the redaction version")
+  assertEqual(CloudAgents.PgStore.col(rows[1], "redacted"), "false", "a clean event is not marked")
+  assertEqual(CloudAgents.PgStore.col(rows[1], "redacted_kinds"), "", "no kinds")
+  assertEqual(CloudAgents.PgStore.col(rows[1], "version"), toString(CloudAgents.Capture.Redact.redactionVersion()), "the version is on every row of the batch")
+  assertFalse(CloudAgents.PgStore.col(rows[0], "payload").contains(tok), "the stored payload holds no token")
+  assertFalse(CloudAgents.PgStore.col(rows[0], "redacted_kinds").contains(tok), "the sidecar holds no value")
+  // The plain append (the pre-redaction path) leaves the sidecar at its defaults.
+  val sid2 = "s-" + uid()
+  assertEqualInt(int(Store.appendSessionEvents(sid2, sc, batch.events)), 2, "plain append")
+  val plain = sidecarRows(sc, sid2)
+  assertEqual(CloudAgents.PgStore.col(plain[0], "redacted"), "false", "plain append: not redacted")
+  assertEqual(CloudAgents.PgStore.col(plain[0], "version"), "0", "plain append: version 0")
+  // A byte-identical redacted re-append is an idempotent no-op that keeps the first row's sidecar.
+  assertEqualInt(int(Store.appendSessionEventsRedacted(sid, sc, batch.events, batch.detections)), 2, "re-append")
+  assertEqual(CloudAgents.PgStore.col(sidecarRows(sc, sid)[0], "redacted_kinds"), Store.kindsText(batch.detections, 0.toLong()), "sidecar unchanged")
 }

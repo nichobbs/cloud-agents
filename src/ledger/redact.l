@@ -438,10 +438,11 @@ func cliCredentials(s: in String, i: in Int): Match {
 
 /// Whether a key name says its value is secret. Matching on the name's ending
 /// keeps `max_tokens` and `tokens_used` out while catching `GITHUB_TOKEN`,
-/// `apiToken` and `client_secret`.
+/// `apiToken`, `client_secret` and the plurals `secrets` / `passwords` (a plain
+/// `tokens` is left out: `max_tokens`-style counters end that way).
 pub func isSecretKeyName(name: in String): Bool {
   val n = lowerAscii(name)
-  val endings = ["token", "secret", "password", "passwd", "pwd", "apikey", "api_key", "api-key", "private_key", "access_key", "authorization", "credential", "credentials"]
+  val endings = ["token", "secret", "password", "passwd", "pwd", "apikey", "api_key", "api-key", "private_key", "access_key", "authorization", "credential", "credentials", "secrets", "passwords", "api_keys", "apikeys", "private_keys", "access_keys"]
   var i = 0
   while i < endings.length.toInt() {
     if n.endsWith(endings[i]) {
@@ -674,8 +675,8 @@ func redactTokens(s: in String, entropy: in Bool): RedactResult {
   val n = s.length.toInt()
   while i < n {
     val boundary = i == 0 or not isRunChar(charAt(s, i - 1))
-    // A word (or a `-` option such as `-u`, `--password`) starts here.
-    if boundary and (isRunChar(charAt(s, i))) and not startsAt(s, i - 1, marker) {
+    // A word starts here; `-` is a word character, so options such as `-u` and `--password` qualify.
+    if boundary and isRunChar(charAt(s, i)) and not startsAt(s, i - 1, marker) {
       val m = firstMatch(s, i, entropy and i >= entropyFrom)
       if m.stop >= 0 {
         acc = acc + s.substring(copyFrom, i - copyFrom) + m.replacement

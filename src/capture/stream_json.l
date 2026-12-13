@@ -88,6 +88,75 @@ pub func detectionsFor(seq: in Long, kinds: in slice[String]): slice[Detection] 
   return found.toArray()
 }
 
+/// The audit target of one batch's detections (docs/capture-redaction.md §4):
+/// `session:<id>;seq:<lo>-<hi>;kinds:<kind>:<count>,...`, kinds in first-seen order with their
+/// counts summed over the batch, "" when there are none. Kinds and counts only, never a value.
+pub func detectionTarget(sessionId: in String, detections: in slice[Detection]): String {
+  if detections.length.toInt() == 0 {
+    return ""
+  }
+  var lo = detections[0].seq
+  var hi = detections[0].seq
+  var kinds: slice[String] = []
+  var counts: slice[Int] = []
+  var i = 0
+  while i < detections.length.toInt() {
+    val d = detections[i]
+    if d.seq < lo {
+      lo = d.seq
+    }
+    if d.seq > hi {
+      hi = d.seq
+    }
+    var at = -1
+    var k = 0
+    while k < kinds.length.toInt() {
+      if kinds[k] == d.kind {
+        at = k
+      }
+      k = k + 1
+    }
+    if at < 0 {
+      kinds = kinds.append(d.kind)
+      counts = counts.append(d.count)
+    } else {
+      var next: slice[Int] = []
+      var c = 0
+      while c < counts.length.toInt() {
+        next = next.append(if c == at { counts[c] + d.count } else { counts[c] })
+        c = c + 1
+      }
+      counts = next
+    }
+    i = i + 1
+  }
+  var kindText = ""
+  var j = 0
+  while j < kinds.length.toInt() {
+    kindText = if kindText.length.toInt() == 0 { kinds[j] + ":" + toString(counts[j]) } else { kindText + "," + kinds[j] + ":" + toString(counts[j]) }
+    j = j + 1
+  }
+  return "session:" + sessionId + ";seq:" + toString(lo) + "-" + toString(hi) + ";kinds:" + kindText
+}
+
+/// The most `secret_detected` events one run records individually; past it they are only counted.
+pub func maxSecretSignalsPerRun(): Int {
+  return 20
+}
+
+/// What to do with one more batch of detections, given how many of the run's batches were already
+/// counted: "record" (below the cap), "warn" (the batch that first passes it, so the run logs one
+/// warning), or "count" (silently counted). The caller adds one to its count each time.
+pub func signalDecision(recorded: in Int): String {
+  if recorded < maxSecretSignalsPerRun() {
+    return "record"
+  }
+  if recorded == maxSecretSignalsPerRun() {
+    return "warn"
+  }
+  return "count"
+}
+
 /// The `eventType` given to a line that is not valid JSON, or is JSON with no
 /// string `"type"` — captured, never dropped.
 pub func malformedType(): String {

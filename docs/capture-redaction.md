@@ -127,7 +127,7 @@ ALTER TABLE session_events
   ADD COLUMN redaction_version integer NOT NULL DEFAULT 0; -- 0 = written before redaction
 ```
 
-- **No hash of the original is stored.** The first draft stored `original_sha256`. The
+- **No hash of the original is stored.** The first draft stored `original_sha256` (the description of the pull request that introduced this spec still lists "original hash"; this section and the migration are authoritative, and no column for it exists). The
   redacted payload sits beside it, so the whole line is known except the secret, and a
   low-entropy secret (the secret-named-assignment rule's main target) falls to offline
   SHA-256 guessing in seconds. Its stated use needed the raw log, which is deleted at run end.
@@ -141,7 +141,7 @@ ALTER TABLE session_events
   and no consumer needs the flag yet. `redacted_kinds` and `redaction_version` are never returned.
 - **Idempotent re-append.** Unchanged: `ON CONFLICT DO NOTHING` plus the payload/hash comparison, so
   a retry of the same redacted batch is a no-op and a divergent payload rejects the batch (#965).
-  `redactionVersion()` is a constant bumped with any rule change; it is recorded per row so a later
+  `redactionVersion()` is a constant bumped with any rule change (2 since the escaped-ASCII, reverse-order `name`/`value` and plural-name rules); it is recorded per row so a later
   tool can tell which ruleset produced a payload. A re-append across a ruleset change (a deploy in
   the middle of a run) can only happen for already-consumed lines, which the poll loop does not
   re-parse, so no special policy is needed.
@@ -213,8 +213,11 @@ fails before the change.
 - A secret split across two events (streamed text deltas) is not seen by a per-event detector.
   The runner does not request partial messages today.
 - Pure-hex secrets and lower-case-only tokens outside a secret-named key remain accepted gaps.
-- A `value` string that appears before its `name` in an object is not paired with the secret-looking name; only name-then-value order is covered.
-- `\u00XX` escapes are decoded for letters, digits, space and `_-.=:` so a token written with them is still seen; other `\uXXXX` escapes stay as written and are not matched.
+- A `{"name":"X","value":"..."}` pair is covered in either order. A `value` seen first looks ahead to the end of its own object for a secret-named `name`/`key`/`variable` (a name in a nested or sibling object does not count). The lookahead reads at most twice the line length in total; past that budget every further `value` is redacted whole, so an adversarial line over-redacts rather than going quadratic.
+- A secret-named key redacts every string in an array or object value (a number or boolean under such a key is not a string and is kept). Plural names (`secrets`, `passwords`, `api_keys`) count; a bare `tokens` does not, because counters such as `max_tokens` end that way.
+- `\u00XX` escapes of printable ASCII (U+0020 to U+007E) are decoded, except `\u0022` and `\u005c` (the quote and the backslash), which stay escaped so the structure and round trip are exact. Control characters, non-ASCII `\uXXXX` escapes and lone surrogates stay as written and are not matched, so a token spelled with those is not seen.
+- `-u` / `--user` with a numeric `uid:gid` value (`docker run -u 1000:1000`) is not a credential and is kept. Named `user:group` forms (`--user www-data:www-data`) are still redacted: no command context is consulted, so evidence there is over-redacted rather than a `curl -u user:pass` ever being missed.
+- A slash-containing base64 secret is judged with its leading and trailing path or host components shed. A secret whose own first or last `/`-separated piece is three or more lower-case letters has that piece shed with the path, and is missed only if the rest is then shorter than 32 characters or loses a character class. That is a small chance for a random secret, and is accepted rather than redacting every mixed-case path.
 - Not a boundary against a hostile agent (see the top).
 
 ## 8. Existing data
