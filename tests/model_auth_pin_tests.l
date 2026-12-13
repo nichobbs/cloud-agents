@@ -203,7 +203,7 @@ test "the Caddyfile header allowlist saves and restores the same headers, after 
   }
   // The credential headers are never on the list: the runner's token is dropped, and only the injected key header comes back.
   for entry in captured {
-    val lower = entry.toLowerCase()
+    val lower = entry.toLower()
     assertFalse(lower.startsWith("authorization "), "Authorization is not allowed")
     assertFalse(lower.startsWith("cookie "), "Cookie is not allowed")
     assertFalse(lower.startsWith("proxy-authorization "), "Proxy-Authorization is not allowed")
