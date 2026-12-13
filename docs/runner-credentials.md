@@ -529,10 +529,23 @@ container (180 s cap) delayed the run's result by up to that. Now the run end on
   so the bound holds even if the worker dies mid-push. At most 4 attempts; a retryable failure waits 60 s, then
   300 s, then 900 s. Retryable: `app_token_failed` (GitHub or the broker failed while minting; the broker message
   prefix `no GitHub App token for this run (` is the marker), `app_unavailable` (the tenant App could not be read),
-  and a plain `failed` push. Permanent: a freeze, `not_permitted`, `no_app_token` (no App, no installation, an
-  uncovered repository), a bad branch, `superseded` (a newer run exists). When the attempts run out the row closes
+  `superseded_waiting` (see "A newer run" below), and a plain `failed` push. Permanent: a freeze, `not_permitted`,
+  `no_app_token` (no App, no installation, an uncovered repository), a bad branch, `superseded` (a newer run has
+  queued its own push). When the attempts run out the row closes
   `given_up` and the outcome is recorded as `failed`/`refused` with code `attempts_exhausted`, which the hand-off
   summary already understands.
+- **A newer run (#1449).** Every run of a session shares one workspace and one branch, and only a SUCCESSFUL run
+  queues a push. If a follow-up message starts run N+1 before run N's push is made, the flow looks at run N+1
+  (`CloudAgents.HandoffPushQueue.supersededAction`): it has a queue row of its own (any state), so its push
+  covers the branch and run N's is refused `superseded`; it is still going (`RUNNING`, `CREATED`, `CLONING`), so
+  run N's push is refused `superseded_waiting`, which is retryable and mints nothing, and is decided again on
+  the next attempt; it has ended with no row (it failed, was cancelled, or its queueing failed), so nothing else
+  will ever push the branch and run N's push goes ahead, with the shared workspace as it stands (committed work
+  only, which may include commits a failed run made). A push that succeeded is never repeated: the run's
+  outcome row and the attempt cap still apply, and a waiting attempt mints no token and writes no grant row.
+  Limit: the wait is bounded by the four attempts (60 s, 300 s, 900 s apart, about 21 minutes). If the newer run
+  is still going after that, the older run's push ends as `superseded_waiting` (gave up), and the branch is
+  pushed only if the newer run itself succeeds.
 - **A success is never retried**, so a retry never mints a second token for a push that reached GitHub:
   `draft_opened`, `draft_exists`, `pushed_no_pr` and `nothing_to_push` close the row as `done`. The flow itself
   also refuses when the run's outcome already shows an ended push, and when four grant rows exist for the run.

@@ -870,21 +870,30 @@ test "the push runs after the run has ended: an IDLE session's run is still push
   assertTrue(revokedOnce(), "revoked")
 }
 
-test "a run a newer run has superseded is not pushed, and its refusal is kept against its own run" {
+func queueRun(w: in World, runSeq: in Int): Unit {
+  match CloudAgents.PgStore.HandoffPushQueue.enqueue(w.sc, w.sessionId, runSeq, "https://github.com/acme/web", w.branch, "claude", "") {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func claimRun3(w: in World): CloudAgents.PgStore.HandoffPushQueue.QueuedPush {
+  return match CloudAgents.PgStore.HandoffPushQueue.claimOne(w.sc, w.sessionId, 3, 600) {
+    case Ok(Some(j)) -> j
+    case _ -> panic("expected a claim")
+  }
+}
+
+test "a run whose newer run queued its own push is refused as superseded, and the refusal is kept against its own run" {
   if not live() {
     return
   }
   val w = handoffWorld("app_token", "default", fullGrant())
-  // Run 3's push is queued; a newer run (4) starts before the push is made.
-  match CloudAgents.PgStore.HandoffPushQueue.enqueue(w.sc, w.sessionId, 3, "https://github.com/acme/web", w.branch, "claude", "") {
-    case Ok(_) -> ()
-    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
-  }
-  setSessionColumns(w.sc, w.sessionId, "status = 'RUNNING', run_seq = 4")
-  val job = match CloudAgents.PgStore.HandoffPushQueue.claimOne(w.sc, w.sessionId, 3, 600) {
-    case Ok(Some(j)) -> j
-    case _ -> panic("expected a claim")
-  }
+  // Run 3's push is queued; a newer run (4) started, succeeded and queued its own push before this one was made.
+  queueRun(w, 3)
+  queueRun(w, 4)
+  setSessionColumns(w.sc, w.sessionId, "status = 'IDLE', run_seq = 4")
+  val job = claimRun3(w)
   assertEqual(CloudAgents.HandoffPushDrain.settleClaimed(FlowAttempter(), job), "gave_up", "the push ends")
   assertEqual(lastOutcome(), "refused|superseded", "refused as superseded")
   assertEqualInt(mints(), 0, "no token was minted")
@@ -896,6 +905,57 @@ test "a run a newer run has superseded is not pushed, and its refusal is kept ag
     ownerScalarIn(w.sc.tenantId, "SELECT code AS v FROM handoff_push_outcomes WHERE session_id = @p0 AND run_seq = 3", [w.sessionId]),
     "superseded", "kept against run 3"
   )
+}
+
+test "a run whose newer run is still going waits: nothing minted, the row goes back to the queue (#1449)" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  queueRun(w, 3)
+  setSessionColumns(w.sc, w.sessionId, "status = 'RUNNING', run_seq = 4")
+  val job = claimRun3(w)
+  assertEqual(CloudAgents.HandoffPushDrain.settleClaimed(FlowAttempter(), job), "retried", "the push waits for the newer run")
+  assertEqual(lastOutcome(), "refused|superseded_waiting", "refused for now")
+  assertEqual(
+    ownerScalarIn(w.sc.tenantId, "SELECT count(*)::text AS v FROM handoff_push_outcomes WHERE session_id = @p0", [w.sessionId]),
+    "0", "no outcome is kept while it waits"
+  )
+  assertEqualInt(mints(), 0, "no token was minted")
+  assertEqualInt(trace.read("runs").length.toInt(), 0, "no container ran")
+  assertEqualInt(grants(w).length.toInt(), 1, "only the base grant")
+  assertEqual(
+    ownerScalarIn(w.sc.tenantId, "SELECT state AS v FROM handoff_push_queue WHERE session_id = @p0 AND run_seq = 3", [w.sessionId]),
+    "pending", "back in the queue"
+  )
+  assertEqual(
+    ownerScalarIn(w.sc.tenantId, "SELECT last_code AS v FROM handoff_push_queue WHERE session_id = @p0 AND run_seq = 3", [w.sessionId]),
+    "superseded_waiting", "with its reason"
+  )
+}
+
+test "a run whose newer run ended without a push is pushed itself, once (#1449)" {
+  if not live() {
+    return
+  }
+  val w = handoffWorld("app_token", "default", fullGrant())
+  // Run 3 succeeded and queued its push; run 4 started and failed (no row of its own), so nothing else pushes the branch.
+  queueRun(w, 3)
+  setSessionColumns(w.sc, w.sessionId, "status = 'IDLE', run_seq = 4")
+  val job = claimRun3(w)
+  assertEqual(CloudAgents.HandoffPushDrain.settleClaimed(FlowAttempter(), job), "closed", "the branch is pushed for run 3")
+  assertEqual(lastOutcome(), "draft_opened|ok", "a draft pull request was opened")
+  assertEqualInt(mints(), 1, "one token")
+  assertTrue(revokedOnce(), "revoked")
+  assertEqualInt(grants(w).length.toInt(), 2, "the base grant and the push's own row")
+  assertEqual(
+    ownerScalarIn(w.sc.tenantId, "SELECT status AS v FROM handoff_push_outcomes WHERE session_id = @p0 AND run_seq = 3", [w.sessionId]),
+    "draft_opened", "kept against run 3"
+  )
+  // A push that succeeded is never made again, however it is asked for.
+  val again = push(w)
+  assertEqual(again.status + "|" + again.code, "refused|already_pushed", "run 3's push is not repeated")
+  assertEqualInt(mints(), 1, "still one token")
 }
 
 test "a bad branch is kept against the current run" {

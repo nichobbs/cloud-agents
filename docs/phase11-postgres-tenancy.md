@@ -418,7 +418,9 @@ mode maps to the `default` user's personal tenant.
 - Any user can create a `native` organisation and becomes its `owner`.
 - Owners and admins invite by GitHub login. The invitation carries a
   single-use token (stored hashed), a role and an expiry; accepting it
-  requires signing in as that GitHub login.
+  requires signing in as that GitHub login. Accepting does not lift a suspension (a GitHub membership the sync
+  suspended, §6.2): it is refused with 409 and the invitation stays unused, so it works after the next sign-in sync
+  has confirmed the membership (#1243).
 - Owners can change roles and remove members; the last owner cannot be
   removed or demoted.
 

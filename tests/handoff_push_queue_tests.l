@@ -57,6 +57,20 @@ test "a failure that a later attempt could cure is retried until the attempts ru
   assertTrue(isRetryable("refused", appUnavailableCode), "an unreadable tenant App is retryable")
 }
 
+test "an older run's push waits for a newer run that is going, and runs when the newer run ended with no push queued (#1449)" {
+  assertTrue(isRetryable("refused", supersededWaitingCode), "waiting for a newer run is retryable")
+  assertEqual(disposition("refused", supersededWaitingCode, 1), dispositionRetry, "and retried")
+  assertEqual(disposition("refused", supersededWaitingCode, maxAttempts), dispositionGiveUp, "within the same bound")
+  assertEqual(supersededAction(true, "IDLE"), supersededCovered, "a newer run with its own push covers the branch")
+  assertEqual(supersededAction(true, "RUNNING"), supersededCovered, "whatever the session is doing now")
+  for status in ["RUNNING", "CREATED", "CLONING"] {
+    assertEqual(supersededAction(false, status), supersededWait, status + ": the newer run may still queue a push")
+  }
+  for status in ["IDLE", "WARM", "DESTROYED"] {
+    assertEqual(supersededAction(false, status), supersededPush, status + ": nothing else will push the branch")
+  }
+}
+
 test "a refusal by policy, a rejected push and a missing workspace end the push on the first attempt" {
   for code in ["frozen", "not_permitted", "bad_branch", "no_app_token", "repo_not_covered", "no_grant", "no_run", "not_handoff", "already_pushed", "attempts_exhausted", supersededCode, "unavailable"] {
     assertFalse(isRetryable("refused", code), "refused " + code + " is not retried")
