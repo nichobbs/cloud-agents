@@ -249,3 +249,79 @@ test "a token written with printable-ASCII unicode escapes is still caught" {
   val clean = "{\"type\":\"assistant\",\"text\":\"a\\u0041b \\u0022q\\u0022\"}"
   assertEqual(redactLine(clean).line, clean, "a clean line with escapes is byte-identical")
 }
+
+test "cloud-agents#1404: a token written with escaped punctuation is caught; control and structural escapes stay" {
+  val esc = "{\"type\":\"assistant\",\"text\":\"key Zk9QmT3v\\u002fLp7Rw2Xy5Bn8\\u002bCd1Fg4Hj6Ks0Ae end\"}"
+  val r = redactLine(esc)
+  assertTrue(not r.line.contains("Zk9QmT3v"), "the escaped-slash base64 secret is gone")
+  assertTrue(r.line.contains("[redacted:high-entropy]"), "marker present")
+  val upper = redactLine("{\"type\":\"assistant\",\"text\":\"\\u0041KIAABCDEFGHIJKLMNOP\"}")
+  assertTrue(not upper.line.contains("KIAABCDEFGHIJKLMNOP"), "an escaped first letter of an AWS key id")
+  val pwd = redactLine("{\"type\":\"assistant\",\"text\":\"db_password\\u003dhunter22x\"}")
+  assertTrue(not pwd.line.contains("hunter22x"), "an escaped = after a secret-named key")
+  val kept = "{\"type\":\"assistant\",\"text\":\"bell \\u0007 backslash \\u005c quote \\u0022 nbsp \\u00a0\"}"
+  assertEqual(redactLine(kept).line, kept, "control, backslash, quote and non-ASCII escapes are neither decoded nor changed")
+  assertEqual(redactLine(r.line).line, r.line, "idempotent")
+}
+
+test "cloud-agents#1403: a secret name after its value, plural names, and nested values are covered" {
+  val rev = redactLine("{\"type\":\"system\",\"env\":[{\"value\":\"correct horse\",\"name\":\"DB_PASSWORD\"},{\"name\":\"HOME\",\"value\":\"/root/work\"}]}")
+  assertTrue(not rev.line.contains("correct horse"), "value before a secret-named name")
+  assertTrue(rev.line.contains("\"value\":\"/root/work\""), "an ordinary pair keeps its value")
+  val plural = redactLine("{\"type\":\"system\",\"secrets\":[\"hunter2hunter2\"],\"passwords\":{\"a\":\"hunter3hunter3\"}}")
+  assertTrue(not plural.line.contains("hunter2hunter2"), "an array under secrets")
+  assertTrue(not plural.line.contains("hunter3hunter3"), "an object under passwords")
+  val obj = redactLine("{\"type\":\"system\",\"token\":{\"v\":\"hunter4hunter4\"}}")
+  assertTrue(not obj.line.contains("hunter4hunter4"), "an object under token")
+  // A name that belongs to a nested or sibling object does not pair with this value.
+  val other = "{\"type\":\"system\",\"a\":{\"value\":\"plain words here\"},\"b\":{\"name\":\"DB_PASSWORD\"}}"
+  assertEqual(redactLine(other).line, other, "a name in another object is not this value's name")
+  val nested = "{\"type\":\"system\",\"value\":\"plain words here\",\"meta\":{\"name\":\"DB_PASSWORD\"}}"
+  assertEqual(redactLine(nested).line, nested, "a nested name is not this object's name")
+  assertEqual(typeOfPayload(rev.line), "system", "still typed")
+  assertEqual(redactLine(rev.line).line, rev.line, "idempotent")
+}
+
+test "the value-before-name lookahead stays bounded and does not touch ordinary pairs" {
+  var big = "{\"type\":\"system\",\"items\":["
+  var i = 0
+  while i < 20000 {
+    big = big + "{\"value\":\"plain text\",\"name\":\"title\"},"
+    i = i + 1
+  }
+  big = big + "{}]}"
+  assertEqual(redactLine(big).line, big, "20000 ordinary pairs are left byte for byte")
+  // Deeply nested values: the lookahead budget runs out and the pass over-redacts rather than going quadratic.
+  var deep = "{\"type\":\"system\","
+  var d = 0
+  while d < 3000 {
+    deep = deep + "\"value\":\"abcdefgh\",\"x\":{"
+    d = d + 1
+  }
+  val dr = redactLine(deep)
+  assertFalse(dr.failed, "returns without failing closed")
+}
+
+test "signal aggregation: one target per batch with kinds in first-seen order and summed counts" {
+  assertEqual(detectionTarget("s1", []), "", "no detections, no target")
+  val ds = [
+    Detection(seq = 5.toLong(), kind = "github-token", count = 1),
+    Detection(seq = 3.toLong(), kind = "secret", count = 2),
+    Detection(seq = 9.toLong(), kind = "github-token", count = 3)
+  ]
+  assertEqual(detectionTarget("s1", ds), "session:s1;seq:3-9;kinds:github-token:4,secret:2", "range and sums")
+  assertEqual(detectionTarget("s1", [Detection(seq = 7.toLong(), kind = "redaction-failed", count = 1)]), "session:s1;seq:7-7;kinds:redaction-failed:1", "a single detection")
+  val b = parseStreamJson("{\"type\":\"user\",\"x\":\"GITHUB_TOKEN=" + ghp + "\"}\n", 0.toLong(), "")
+  val t = detectionTarget("s1", b.detections)
+  assertTrue(t.contains("kinds:"), "a real detection yields a target")
+  assertTrue(not t.contains(ghp), "no value in the target")
+}
+
+test "the per-run cap records 20 batches, warns once on the next, then only counts" {
+  assertEqualInt(maxSecretSignalsPerRun(), 20, "cap")
+  assertEqual(signalDecision(0), "record", "first")
+  assertEqual(signalDecision(19), "record", "last recorded")
+  assertEqual(signalDecision(20), "warn", "first past the cap")
+  assertEqual(signalDecision(21), "count", "silent after")
+  assertEqual(signalDecision(500), "count", "still silent")
+}

@@ -56,6 +56,28 @@ test "extra rules: sk_live_, Authorization token, curl -u, --password" {
   assertEqual(redactText("docker run -u 1000:1000 img"), "docker run -u 1000:1000 img", "uid:gid is not a credential")
 }
 
+test "cloud-agents#1398: numeric uid:gid forms are kept, a real user:password is not" {
+  assertEqual(redactText("docker exec -u 0:0 web sh"), "docker exec -u 0:0 web sh", "docker exec -u 0:0")
+  assertEqual(redactText("docker run --user 1000:1000 img"), "docker run --user 1000:1000 img", "--user 1000:1000")
+  assertEqual(redactText("sudo -u 1000:1000 id"), "sudo -u 1000:1000 id", "sudo -u uid:gid")
+  assertEqual(redactText("docker run -u 1000 img"), "docker run -u 1000 img", "uid alone")
+  assertEqual(redactText("curl -u 1000:hunter22x https://x"), "curl -u 1000:[redacted:credentials] https://x", "a numeric user with a real password")
+  assertEqual(redactText("curl --user alice:hunter22x https://x"), "curl --user alice:[redacted:credentials] https://x", "--user user:password")
+  assertEqual(redactText("curl -u 1000:1000hunter https://x"), "curl -u 1000:[redacted:credentials] https://x", "digits then letters is not uid:gid")
+}
+
+test "secret-key plurals are secret names; counters are not" {
+  assertTrue(isSecretKeyName("secrets"), "secrets")
+  assertTrue(isSecretKeyName("db_passwords"), "passwords")
+  assertTrue(isSecretKeyName("api_keys"), "api_keys")
+  assertTrue(isSecretKeyName("GITHUB_TOKEN"), "unchanged")
+  assertFalse(isSecretKeyName("max_tokens"), "a counter")
+  assertFalse(isSecretKeyName("tokens"), "plain tokens stays excluded")
+  assertFalse(isSecretKeyName("secretary"), "a word that merely starts with secret")
+  assertEqual(redactText("secrets: hunter22x"), "secrets: [redacted:secret]", "secrets assignment")
+  assertEqual(redactText("max_tokens: 4096 and secretary: hello"), "max_tokens: 4096 and secretary: hello", "ordinary text untouched")
+}
+
 test "a PEM block cut off before its END line is redacted to the end" {
   val body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7VJTUt9Us8cKjMzEfYyjiWA4R4/M2bS1GB4t7NXp98C3SC6dVMvDuictGeurT8jNbvJZHtCSuYEvuNMoSfm76oqFvAp8Gy0iz5sxjZmSnXyCdPEovGhLa0VzMaQ8s"
   assertEqual(redactText("x -----BEGIN PRIVATE KEY-----\\n" + body), "x [redacted:private-key]", "truncated block")
@@ -82,4 +104,10 @@ test "redactTextHitsNoEntropy skips only the entropy rule" {
   val tok = redactTextHitsNoEntropy("a ghp_abcdefghijklmnopqrstuvwxyz0123 b")
   assertEqual(tok.text, "a [redacted:github-token] b", "other rules apply")
   assertEqualInt(tok.kinds.length.toInt(), 1, "one hit")
+  assertEqual(tok.kinds[0], "github-token", "its kind is reported")
+  assertEqual(redactTextHits(run).text, "x [redacted:high-entropy] end", "the entropy rule fires on the same run in the full API")
+  val mixed = redactTextHitsNoEntropy("tok ghp_abcdefghijklmnopqrstuvwxyz0123 run Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae pw=hunter22x")
+  assertEqual(mixed.text, "tok [redacted:github-token] run Zk9QmT3vLp7Rw2Xy5Bn8Cd1Fg4Hj6Ks0Ae pw=hunter22x", "the run stays; pw is not a secret name")
+  assertEqualInt(mixed.kinds.length.toInt(), 1, "only the token reported")
+  assertEqual(redactTextHitsNoEntropy("GITHUB_TOKEN=abcd1234efgh").kinds[0], "secret", "an assignment still fires")
 }

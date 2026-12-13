@@ -7,16 +7,17 @@
 //! text, and only a string that CHANGED is re-encoded and spliced back, so every
 //! other byte of the line (and every clean line, whole) stays exactly as written.
 //!
-//! Decoding is deliberately partial: `\"`, `\n`, `\t`, `\r` and `\/` are decoded;
-//! `\\` and `\uXXXX` (and `\b`, `\f`) stay as written. That keeps the pass total (a
-//! lone surrogate or `\u0000` is never materialised, so nothing can throw or reach
-//! Postgres as a NUL) and keeps the round trip exact: a backslash in the decoded
+//! Decoding is deliberately partial: `\"`, `\n`, `\t`, `\r`, `\/` and a `\u00XX` escape of
+//! printable ASCII (other than `"` and `\`) are decoded, so a token written with escapes is
+//! still seen; `\\`, every other `\uXXXX` (and `\b`, `\f`) stay as written. That keeps the pass
+//! total (a lone surrogate, a control character or `\u0000` is never materialised, so nothing
+//! can throw or reach Postgres as a NUL) and keeps the round trip exact: a backslash in the decoded
 //! text always begins a preserved escape, so re-encoding copies it with its next
 //! character untouched.
 //!
 //! Key awareness: when an object key is a secret name (`isSecretKeyName`), its
 //! string value is replaced whole; `{"name":"DB_PASSWORD","value":"..."}` pairs
-//! (a secret-named `name`/`key` followed by a `value`) are covered the same way.
+//! (a secret-named `name`/`key` and a `value`, in either order) are covered the same way.
 //! Values under structural keys (`signature`, `data`, ids) skip the high-entropy
 //! rule only.
 //!
@@ -37,7 +38,7 @@ pub record RedactedLine {
 
 /// Bumped with any change to what a rule redacts (docs/capture-redaction.md §3).
 pub func redactionVersion(): Int {
-  return 1
+  return 2
 }
 
 /// Lines longer than this are not scanned (docs/capture-redaction.md §2.1 item 7).
@@ -108,7 +109,7 @@ func isSpaceCode(c: in Int): Bool {
 }
 
 // ─── Partial decode / encode of one string's content ─────────────────────────
-/// `\"` `\n` `\t` `\r` `\/` and `\u00XX` for printable ASCII decoded; every other escape (`\\`, other `\uXXXX`, `\b`, `\f`) kept as written.
+/// `\"` `\n` `\t` `\r` `\/` and `\u00XX` for printable ASCII (except `"` and `\`) decoded; every other escape (`\\`, other `\uXXXX`, `\b`, `\f`) kept as written.
 func decodeLight(content: in String): String {
   if not content.contains("\\") {
     return content
@@ -172,8 +173,15 @@ func hexValue(c: in Int): Int {
   return -1
 }
 
-/// The character of a `\u00XX` escape at `i` when it is a letter, digit, space or one of `_-.=:`, else "".
-/// A token written with such escapes would otherwise hide from every rule (docs/capture-redaction.md §7).
+/// The printable ASCII characters U+0020 to U+007E in code order, with `?` standing in for the two that are never decoded (`"` at 34 and `\` at 92).
+func asciiTable(): String {
+  return " !?#$%&'()*+,-./" + digitChars + ":;<=>?@" + upperChars + "[?]^_`" + lowerChars + "{|}~"
+}
+
+/// The character of a `\u00XX` escape at `i` when it is printable ASCII other than `"` and `\`, else "".
+/// `"` and `\` stay escaped so the structure and the round trip are exact; everything else is safe to
+/// materialise, and a token written with such escapes would otherwise hide from every rule
+/// (docs/capture-redaction.md §7). Control characters and non-ASCII escapes are never decoded.
 func printableEscape(content: in String, i: in Int): String {
   if i + 6 > content.length.toInt() or content.codeUnitAt(i + 2) != 48 or content.codeUnitAt(i + 3) != 48 {
     return ""
@@ -187,34 +195,7 @@ func printableEscape(content: in String, i: in Int): String {
   if code < 32 or code > 126 or code == 34 or code == 92 {
     return ""
   }
-  if code >= 48 and code <= 57 {
-    return digitChars.substring(code - 48, 1)
-  }
-  if code >= 65 and code <= 90 {
-    return upperChars.substring(code - 65, 1)
-  }
-  if code >= 97 and code <= 122 {
-    return lowerChars.substring(code - 97, 1)
-  }
-  if code == 95 {
-    return "_"
-  }
-  if code == 45 {
-    return "-"
-  }
-  if code == 46 {
-    return "."
-  }
-  if code == 61 {
-    return "="
-  }
-  if code == 58 {
-    return ":"
-  }
-  if code == 32 {
-    return " "
-  }
-  return ""
+  return asciiTable().substring(code - 32, 1)
 }
 
 /// The inverse of `decodeLight` on its own output: `"`, newline, tab and carriage
@@ -266,6 +247,72 @@ func namesVariable(key: in String): Bool {
   return key == "name" or key == "key" or key == "variable" or key == "env_name"
 }
 
+/// What `secretNameAhead` found, and how many characters it read.
+record Lookahead {
+  pub found: Bool
+  pub cost: Int
+}
+
+/// Whether the object that holds the string value ending just before `from` also has a secret-named
+/// `name`/`key`/`variable` entry later on (`{"value":"x","name":"DB_PASSWORD"}`). It reads to the end of
+/// that object, at most `limit` characters; a longer read gives up and reports `found = true`, so a
+/// pathological line redacts too much, never too little, and the whole pass stays linear.
+func secretNameAhead(line: in String, from: in Int, limit: in Int): Lookahead {
+  val n = line.length.toInt()
+  var depth = 0
+  var i = from
+  var pendingName = false
+  var lastKeyAhead = ""
+  while i < n {
+    if i - from > limit {
+      return Lookahead(found = true, cost = i - from)
+    }
+    val c = line.codeUnitAt(i)
+    if c == 34 {
+      var j = i + 1
+      while j < n and line.codeUnitAt(j) != 34 {
+        if line.codeUnitAt(j) == 92 {
+          j = j + 2
+        } else {
+          j = j + 1
+        }
+      }
+      if j >= n {
+        return Lookahead(found = false, cost = n - from)
+      }
+      if depth == 0 {
+        var k = j + 1
+        while k < n and isSpaceCode(line.codeUnitAt(k)) {
+          k = k + 1
+        }
+        val content = line.substring(i + 1, j - i - 1)
+        if k < n and line.codeUnitAt(k) == 58 {
+          lastKeyAhead = decodeLight(content)
+        } else {
+          if namesVariable(lastKeyAhead) and isSecretKeyName(decodeLight(content)) {
+            return Lookahead(found = true, cost = j - from)
+          }
+          lastKeyAhead = ""
+        }
+      }
+      i = j + 1
+    } else {
+      if c == 123 or c == 91 {
+        depth = depth + 1
+      } else if c == 125 or c == 93 {
+        if depth == 0 {
+          return Lookahead(found = false, cost = i - from)
+        }
+        depth = depth - 1
+      } else if c == 44 and depth == 0 {
+        lastKeyAhead = ""
+      }
+      i = i + 1
+    }
+  }
+  return Lookahead(found = false, cost = n - from)
+}
+
 func redactJson(line: in String): JsonPass {
   val n = line.length.toInt()
   var acc = ""
@@ -276,6 +323,8 @@ func redactJson(line: in String): JsonPass {
   var secretNamePending = false
   // Depth inside an object or array that is the value of a secret-named key: every string in it is redacted whole.
   var secretDepth = 0
+  // Characters the `value`-before-`name` lookahead may read in total on this line.
+  var lookBudget = n * 2 + 4096
   var i = 0
   while i < n {
     val c = line.codeUnitAt(i)
@@ -309,7 +358,17 @@ func redactJson(line: in String): JsonPass {
         lastKey = decoded
         keyIsSecret = isSecretKeyName(decoded)
       } else {
-        val wholeValue = keyIsSecret or secretDepth > 0 or (secretNamePending and lastKey == "value")
+        var nameAhead = false
+        if lastKey == "value" and not keyIsSecret and secretDepth == 0 and not secretNamePending and decoded.length.toInt() >= 4 and not isPlaceholder(decoded) {
+          // `{"value":"...","name":"DB_PASSWORD"}`: the name may come after the value.
+          val look = secretNameAhead(line, j + 1, lookBudget)
+          lookBudget = lookBudget - look.cost
+          if lookBudget < 0 {
+            lookBudget = 0
+          }
+          nameAhead = look.found
+        }
+        val wholeValue = keyIsSecret or secretDepth > 0 or (secretNamePending and lastKey == "value") or nameAhead
         if wholeValue and decoded.length.toInt() >= 4 and not isPlaceholder(decoded) {
           replaced = "[redacted:secret]"
           kinds = kinds.append("secret")

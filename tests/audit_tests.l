@@ -56,6 +56,15 @@ test "the action set is closed, named uniquely and round-trips through parseActi
   }
 }
 
+test "secret_detected is a named, parseable, non-reserved action" {
+  assertEqual(actionName(ActSecretDetected), "secret_detected", "name")
+  match parseAction("secret_detected") {
+    case Some(a) -> assertEqual(actionName(a), "secret_detected", "parses back")
+    case None -> assertTrue(false, "secret_detected must parse")
+  }
+  assertFalse(isReservedAction(ActSecretDetected), "it is written by the capture path")
+}
+
 test "no action is reserved now that the kill switch writes freeze and unfreeze" {
   assertFalse(isReservedAction(ActFreeze), "freeze is written by the kill switch")
   assertFalse(isReservedAction(ActUnfreeze), "unfreeze is written by the kill switch")
