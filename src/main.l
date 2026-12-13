@@ -28,6 +28,7 @@ import CloudAgents.PgStore.HandoffTokens
 import CloudAgents.Handoff
 import CloudAgents.HandoffHandlers
 import CloudAgents.OrgModelCredentialHandlers
+import CloudAgents.OrgProxyStart
 import CloudAgents.ModelAuth
 import CloudAgents.ModelProxy
 import CloudAgents.HandoffSummaryHandlers
@@ -3505,6 +3506,9 @@ pub func main(): Unit {
   println(CloudAgents.NetworkPolicy.dockerTransportBannerNow())
   println(CloudAgents.NetworkPolicy.fullNetworkBanner())
   println(CloudAgents.RunnerEnv.repoMcpTrustBannerNow())
+  for line in CloudAgents.OrgProxyStart.modelProxyBannersNow() {
+    println(line)
+  }
   for line in CloudAgents.RunnerBroker.startupBanners() {
     println(line)
   }

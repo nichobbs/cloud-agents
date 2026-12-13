@@ -736,3 +736,23 @@ test "the hand-off 401 and 403 refusals carry a code, and an unknown route keeps
   assertEqualInt(statusOf(revoked), 401, "401 once revoked")
   assertTrue(bodyOf(revoked).contains("\"code\":\"handoff_token_revoked\""), "coded: " + bodyOf(revoked))
 }
+
+// ─── The startup lines (#1474) ───────────────────────────────────────────────
+test "the startup line says what is configured, never the whole URL, and warns about a malformed one" {
+  val ok = modelProxyBanners("http://model-proxy:8081", "https://models.example.com", false)
+  assertEqualInt(ok.length.toInt(), 1, "one line")
+  assertTrue(ok[0].startsWith("NOTE: org model proxy: "), "a note when well formed")
+  assertTrue(ok[0].contains("anthropic route http://model-proxy configured"), "the Anthropic route, host only")
+  assertTrue(ok[0].contains("google route https://models.example.com configured"), "the Google route")
+  assertTrue(ok[0].contains("antigravity route off"), "the switch")
+  assertTrue(ok[0].contains("not a live check"), "it does not claim verification")
+  assertFalse(ok[0].contains("8081"), "the port is not echoed")
+  val off = modelProxyBanners("", "", true)
+  assertTrue(off[0].contains("anthropic route off (CLOUD_AGENTS_MODEL_PROXY_ANTHROPIC_URL is not set)"), "an unset route is off")
+  assertTrue(off[0].contains("antigravity route on"), "the switch on")
+  assertTrue(off[0].startsWith("NOTE: "), "an unset route is not a warning")
+  val bad = modelProxyBanners("http://:8081", "ftp://x", false)
+  assertTrue(bad[0].startsWith("WARNING: "), "a malformed URL is a warning")
+  assertTrue(bad[0].contains("anthropic route UNUSABLE (has no host)"), "and says why")
+  assertTrue(bad[0].contains("google route UNUSABLE (not an http:// or https:// URL)"), "for each route")
+}

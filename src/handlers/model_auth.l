@@ -19,11 +19,14 @@
 //!     token was minted for (`RunModelTokens.decide`), the kill switch not engaged, and the hand-off token that
 //!     owns the session still standing (not revoked, not expired, the minter still an owner or admin);
 //!  5. the key: the token's scope allows the provider's key name, the organisation has one stored, it decrypts;
-//!  6. the caps (`CloudAgents.PgStore.ModelCaps`, exactly as its header documents): `claimFirstUse`, and for the
-//!     one caller that wins it `checkRunCaps(.., true)` (revoking with `run_cap` on a verdict or an error), then
-//!     `takeRequestSlot` on every request; anything but `taken` is a refusal, and so is an `Err`;
-//!  7. answer 200 with the key; the first accepted request of a token also writes the one `model_proxy_first_use`
-//!     row, the audit proof that the organisation's key was used by that run.
+//!  6. the caps (`CloudAgents.PgStore.ModelCaps`, exactly as its header documents): while the token has no first use
+//!     recorded, `checkRunCaps(.., true)` on every request (revoking with `run_cap` on a verdict or an error), then
+//!     `takeRequestSlot` on every request; anything but `taken` is a refusal, and so is an `Err`. Only AFTER the
+//!     slot is taken is the first use claimed (`claimFirstUse`, one winner), so a request refused at the slot step
+//!     claims nothing and a caller that dies before the re-check leaves the token unclaimed, to be re-checked by
+//!     the next request (#1467, #1470);
+//!  7. answer 200 with the key; the first accepted request of a token (the one that wins the claim) also writes the
+//!     one `model_proxy_first_use` row, the audit proof that the organisation's key was used by that run.
 //!
 //! Step 5 comes BEFORE step 6 on purpose (the design lists them the other way round): a request that cannot be
 //! given a key never claims the token's first use or takes a request slot, so `model_proxy_first_use` is the
@@ -353,12 +356,13 @@ pub func decideWith(input: in AuthInput, configuredSecret: in String): ModelAuth
   if upstreamKey.length.toInt() == 0 or not Web.isSafeHeaderValue(upstreamKey) {
     return refuse("model_credential_unreadable", provider, seen)
   }
-  // 6. The caps, as docs of CloudAgents.PgStore.ModelCaps describe.
-  val firstUse = match CloudAgents.PgStore.ModelCaps.claimFirstUse(token) {
-    case Ok(b) -> b
-    case Err(e) -> return unavailable("first use could not be recorded: " + errText(e), provider, seen)
-  }
-  if firstUse {
+  // 6. The caps, as docs of CloudAgents.PgStore.ModelCaps describe. The token is "used" once a request has been
+  // ACCEPTED, so the order is: re-check the daily run caps for as long as the token is unused (every request until
+  // one is accepted), take the request slot, and only then claim the first use and write its audit row. A claim that
+  // is consumed before the slot step (the old order) could be lost to a slot failure, leaving no first-use row
+  // (#1470); a claim consumed before the re-check could be lost to a crash, leaving the run uncapped (#1467).
+  val unused = not info.firstUsed
+  if unused {
     val capsRefusal = match CloudAgents.PgStore.ModelCaps.checkRunCaps(info.tenantId, info.userId, true) {
       case Ok(c) -> c.verdict
       case Err(e) -> {
@@ -381,12 +385,24 @@ pub func decideWith(input: in AuthInput, configuredSecret: in String): ModelAuth
   if slot.outcome != CloudAgents.PgStore.ModelCaps.slotTaken {
     return refuse(slotRefusalCode(slot.outcome), provider, seen)
   }
+  // The request is accepted. The claim is the proof of the first accepted request: exactly one concurrent caller wins it
+  // and writes the audit row. A claim that fails is logged and the request goes ahead (its slot is counted, and the
+  // caps were re-checked above); the token stays unclaimed, so the next accepted request claims it and writes the row.
+  var wonFirstUse = false
+  if unused {
+    match CloudAgents.PgStore.ModelCaps.claimFirstUse(token) {
+      case Ok(b) -> {
+        wonFirstUse = b
+      }
+      case Err(e) -> println("ERROR: model-auth: first use could not be recorded, the next request will retry: " + errText(e))
+    }
+  }
   // 7. Allowed.
   println(
     "AUDIT model_proxy decision=\"allow\" provider=\"" + clean(provider) + "\" " + tokenSeen(info) + " name=\"" + clean(keyName) +
       "\" count=\"" + toString(slot.requestCount) + "\""
   )
-  if firstUse {
+  if wonFirstUse {
     CloudAgents.SecurityEvents.recordWithMechanism(
       info.tenantId,
       info.userId,

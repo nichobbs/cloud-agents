@@ -181,6 +181,41 @@ func firstUseClaim(token: in String): Bool {
 }
 
 // ─── The migration ───────────────────────────────────────────────────────────
+func migrationText(version: in String): String {
+  var acc = ""
+  for m in CloudAgents.Pg.Schema.migrations() {
+    if m.version == version {
+      for stmt in m.statements {
+        acc = acc + stmt + "\n"
+      }
+    }
+  }
+  return acc
+}
+
+test "the run_model_tokens guard function of 0027 and 0028 differ only by the database-clock clauses (#1468)" {
+  val v27 = CloudAgents.Pg.Schema.runModelTokenGuardFn("CREATE", false)
+  val v28 = CloudAgents.Pg.Schema.runModelTokenGuardFn("CREATE OR REPLACE", true)
+  val clock = CloudAgents.Pg.Schema.runModelTokenGuardClockClauses()
+  assertTrue(clock.length.toInt() > 100, "the clock clauses are the real text")
+  assertTrue(v28.contains(clock), "0028 holds the clock clauses")
+  assertFalse(v27.contains(clock), "0027 holds none of them")
+  assertFalse(v27.contains("first_used_at := pg_catalog.now()"), "0027 never stamped first_used_at")
+  // Strip the one difference from 0028 and it must be 0027 exactly: the shared part cannot drift.
+  val stripped = v28.replace(clock, "").replace("CREATE OR REPLACE FUNCTION", "CREATE FUNCTION")
+  assertEqual(stripped, v27, "0028 minus the clock clauses is 0027")
+  // And the shipped migrations carry exactly these two variants (a migration that has run is never edited).
+  assertTrue(migrationText("0027_run_model_tokens").contains(v27), "0027 creates the function without the clock")
+  assertTrue(migrationText("0028_model_caps").contains(v28), "0028 replaces it with the clock")
+  assertFalse(migrationText("0027_run_model_tokens").contains(clock), "0027's text has no clock clauses")
+}
+
+test "no migration builds an index CONCURRENTLY: the runner applies each migration in one transaction (#1468)" {
+  for m in CloudAgents.Pg.Schema.migrations() {
+    assertFalse(migrationText(m.version).contains("CONCURRENTLY"), m.version + " must not use CONCURRENTLY: Postgres refuses it inside the migrator's transaction")
+  }
+}
+
 test "migration 0028 is recorded once, 0029 has since become the latest; its two partial indexes exist" {
   if not live() {
     return

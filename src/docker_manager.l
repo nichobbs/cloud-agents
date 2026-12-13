@@ -424,7 +424,12 @@ pub async func createRunnerContainer(
   // allowed is CloudAgents.RunnerCredentials.credentialAllowed (pure, tested), the
   // fetches are tested in tests/profile_tests.l, and what's tested here, via
   // CloudAgents.RunnerEnv, is the NAME=VALUE formatting/ordering (#221).
-  val fetched = if isObserver or credMode != "default" {
+  val fetched = if orgPlan.applies and credMode != "default" {
+    // An org-proxy run in profile or all mode: the profile's credentials as usual, but never the vault's model keys. They
+    // are removed from the environment afterwards (`withModelProxy`), so decrypting them would only expose them in memory,
+    // and they must not be recorded as delivered (#1473).
+    CloudAgents.Repository.decryptedCredentialsForProfileWithout(credScope, profileId, CloudAgents.OrgModelSelection.modelEnvNames())
+  } else if isObserver or credMode != "default" {
     CloudAgents.Repository.decryptedCredentialsForProfile(credScope, profileId)
   } else {
     // An org-proxy run asks the vault for no model key at all (its model access is the proxy token alone).

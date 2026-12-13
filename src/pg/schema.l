@@ -1665,10 +1665,24 @@ func runModelTokenStatements(): slice[String] {
   ]
 }
 
+/// The clauses 0028 adds to the guard function: `first_used_at` and `last_used_at` are the database's clock whenever
+/// they change. They are the ONLY difference between the 0027 and the 0028 function bodies, and a test pins that
+/// (`tests/pgstore_model_caps_tests.l`): removing exactly this text from the 0028 function and changing its verb must
+/// give the 0027 function, byte for byte.
+pub func runModelTokenGuardClockClauses(): String {
+  return "IF NEW.first_used_at IS DISTINCT FROM OLD.first_used_at THEN NEW.first_used_at := pg_catalog.now(); END IF; " +
+    "IF NEW.last_used_at IS DISTINCT FROM OLD.last_used_at THEN NEW.last_used_at := pg_catalog.now(); END IF; "
+}
+
 /// What an UPDATE of a `run_model_tokens` row may do, enforced where it cannot be bypassed. Every
 /// column the service role cannot update is also refused here, so the owner role's mistakes are caught
 /// too (the table is never rewritten, only used and revoked).
-func runModelTokenGuardFn(createVerb: in String, useClock: in Bool): String {
+///
+/// Two variants exist and BOTH are shipped: migration 0027 creates the function with `useClock = false` and 0028
+/// replaces it with `useClock = true`. A migration that has run is never edited, so 0027's text stays as it is
+/// forever and a future change to the guard goes in a NEW migration that replaces the function again; when that
+/// happens, add the new variant to the equality test beside the existing ones so the shared part cannot drift.
+pub func runModelTokenGuardFn(createVerb: in String, useClock: in Bool): String {
   return createVerb + " FUNCTION public.run_model_tokens_guard() RETURNS trigger LANGUAGE plpgsql " +
     "SET search_path = pg_catalog, public AS $fn$ BEGIN " +
     "IF NEW.token_hash IS DISTINCT FROM OLD.token_hash OR NEW.session_id IS DISTINCT FROM OLD.session_id OR " +
@@ -1691,8 +1705,7 @@ func runModelTokenGuardFn(createVerb: in String, useClock: in Bool): String {
     "RAISE EXCEPTION 'run_model_tokens: last_used_at is not cleared' USING ERRCODE = 'check_violation'; END IF; " +
     "IF NEW.revoked_at IS NOT NULL THEN NEW.revoked_at := pg_catalog.now(); END IF; " +
     (if useClock {
-      "IF NEW.first_used_at IS DISTINCT FROM OLD.first_used_at THEN NEW.first_used_at := pg_catalog.now(); END IF; " +
-        "IF NEW.last_used_at IS DISTINCT FROM OLD.last_used_at THEN NEW.last_used_at := pg_catalog.now(); END IF; "
+      runModelTokenGuardClockClauses()
     } else {
       ""
     }) +
@@ -1708,6 +1721,17 @@ func runModelTokenGuardFn(createVerb: in String, useClock: in Bool): String {
 /// It also replaces the `run_model_tokens` guard trigger function so that `first_used_at` and `last_used_at`
 /// are the DATABASE's clock whenever they change, as `revoked_at` already was (a service role with a skewed or
 /// hostile clock can no longer write a backdated or future use time; the audit-oriented columns are DB-timed).
+///
+/// Why the indexes are NOT `CREATE INDEX CONCURRENTLY` (#1468): Postgres refuses `CONCURRENTLY` inside a transaction
+/// block, and `CloudAgents.Pg.Migrate` applies each migration's statements and its `schema_migrations` row in ONE
+/// transaction (that atomicity, under an advisory lock, is what lets a failed migration leave the previous version
+/// intact). So the plain `CREATE INDEX` is what the runner can run. It takes a SHARE lock on `run_credential_grants`
+/// for the build, which blocks the INSERT of a run's grant row (a run start) until it finishes, but not reads. The
+/// partial predicate does not avoid the scan of the table, only the size of the index; the scan is one sequential pass
+/// over a table that holds one small row per run and is append-only, so the build is short in practice (seconds for a
+/// million rows). The one-shot `migrate` service (deploy/COOLIFY.md) runs before the API starts, when no run is starting
+/// from this deployment; an operator with a very large grants table and several instances running should drain runs or
+/// run the migration in a quiet window. 0028 has already been applied wherever it has run, and is not edited.
 func modelCapStatements(): slice[String] {
   return [
     "CREATE INDEX run_credential_grants_org_proxy_user ON public.run_credential_grants (tenant_id, user_id, occurred_at) " +

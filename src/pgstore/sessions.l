@@ -417,9 +417,12 @@ pub func endRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result
   val n = updateOwnedWhen(sc, "status = 'IDLE', last_message_at = " + CloudAgents.Pg.msIn(2), " AND (status <> 'RUNNING' OR run_instance = @p3)", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
   if n > 0 {
     invalidateCallbackToken(sessionId, sc)?
-    // So does the run's model proxy token, if it had one (docs/org-model-credentials.md 2.11.4).
-    CloudAgents.PgStore.RunModelTokens.revokeForSession(sc.tenantId, sessionId, CloudAgents.RunModelTokens.reasonRunEnd)?
   }
+  // The run's model proxy token dies with it (docs/org-model-credentials.md 2.11.4). Done WHETHER OR NOT this call changed the
+  // session, so an `endRun` repeated after a failed revoke (the session already IDLE, `n == 0`) revokes what is left; it
+  // spares the token of the session's running run, so it can never end a newer run (#1465). The callback token is not
+  // treated this way: clearing it unconditionally could kill the newer run's.
+  CloudAgents.PgStore.RunModelTokens.revokeEndedRunsOfSession(sc, sessionId, CloudAgents.RunModelTokens.reasonRunEnd)?
   return Ok(value = ())
 }
 
@@ -571,8 +574,10 @@ pub func releaseStrandedRun(r: in CloudAgents.SessionStore.StrandedRun): Result[
   if n > 0 {
     // The run is over (its container is gone): so is its callback token.
     invalidateCallbackToken(r.sessionId, r.tenantScope)?
-    CloudAgents.PgStore.RunModelTokens.revokeForSession(r.tenantScope.tenantId, r.sessionId, CloudAgents.RunModelTokens.reasonTakeover)?
   }
+  // And its model proxy token, whether or not this call changed the session (a repeat after a failed revoke finds
+  // `n == 0`); only tokens of runs that are no longer the running run are touched (#1465).
+  CloudAgents.PgStore.RunModelTokens.revokeEndedRunsOfSession(r.tenantScope, r.sessionId, CloudAgents.RunModelTokens.reasonTakeover)?
   return Ok(value = n > 0)
 }
 

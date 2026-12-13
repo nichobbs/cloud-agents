@@ -18,7 +18,8 @@
 //! The revocation entry points are the ones the design lists (docs/org-model-credentials.md 2.11.4):
 //! `revokeForSession` (run end, takeover, cancel), `revokeInScope` (the freeze sweep),
 //! `revokeForUser` (revoking a hand-off token: its sessions' user is `handoff:<id>`), `revokeForTenant`,
-//! `revokeForRun` and `revokeToken` (a start that fails after the row exists).
+//! `revokeForRun` and `revokeToken` (a start that fails after the row exists), and `revokeEndedRunsOfSession`
+//! (the retry-safe run-end and takeover revoke: every live token whose run is no longer the session's running run).
 @runtime_checked
 package CloudAgents.PgStore.RunModelTokens
 
@@ -230,6 +231,43 @@ pub func revokeForRun(
 pub func revokeForSession(tenantId: in String, sessionId: in String, reason: in String): Result[Int, CloudAgents.Db.DbError] {
   val params: slice[String] = [tenantId, sessionId]
   return revokeOne("tenant_id = @p1 AND session_id = @p2", params, reason)
+}
+
+/// Revoke every live token of `sessionId` that does NOT belong to the run the session is RUNNING right now: the tokens of
+/// runs that have ended (or been taken over), and nothing else. This is the revoke the run-end and takeover paths use
+/// (`CloudAgents.PgStore.Sessions.endRun`, `releaseStrandedRun`), for two reasons (#1465):
+///
+///  - it is safe to REPEAT whatever happened before. The run-end revoke used to run only when the session update
+///    changed a row, so once that update had gone through (and the callback token been cleared) a failed revoke
+///    could never be retried: a second `endRun` saw no change and skipped it. This one is called every time and finds
+///    whatever is still live;
+///  - it cannot touch a NEWER run's token. A session starts its next run the moment it is IDLE, so a revoke of "every live
+///    token of the session" that lands after the next `tryBeginRun` and its mint would kill the new run. This one spares
+///    the token whose run is the session's running run, in the same statement.
+///
+/// It runs in the session owner's scope (`sc`, the scope of the `sessions` row) because `sessions` is under row-level
+/// security. A session that scope cannot see revokes NOTHING (the `EXISTS` guard): an invisible session must never read as
+/// "not running". The proxy independently refuses a token whose run is not the session's running run
+/// (`CloudAgents.RunModelTokens.decide`: `not_running`, `wrong_run`), so this keeps the stored state honest rather than
+/// being what stops a stale token. Returns how many rows changed.
+pub func revokeEndedRunsOfSession(
+  sc: in CloudAgents.Pg.TenantScope, sessionId: in String, reason: in String
+): Result[Int, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val n = CloudAgents.PgStore.ex(
+    u,
+    "UPDATE run_model_tokens SET revoked_at = now(), revoked_reason = @p0 WHERE revoked_at IS NULL AND tenant_id = @p1 " +
+      "AND session_id = @p2 " +
+      "AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = run_model_tokens.session_id AND s.tenant_id = run_model_tokens.tenant_id) " +
+      "AND NOT EXISTS (SELECT 1 FROM sessions s WHERE s.id = run_model_tokens.session_id AND s.tenant_id = run_model_tokens.tenant_id " +
+      "AND s.status = 'RUNNING' AND s.run_seq = run_model_tokens.run_seq)",
+    [CloudAgents.RunModelTokens.reasonOrUnknown(reason), sc.tenantId, sessionId]
+  )?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = n)
 }
 
 /// Revoke every live token of one user in one tenant. Revoking a hand-off token calls it with the

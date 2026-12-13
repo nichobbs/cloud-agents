@@ -668,9 +668,13 @@ All reads fail closed. One request, in order; the first failure answers and stop
    allowed; and the hand-off token that owns the session still resolves (not revoked, not expired, minter still an
    active owner or admin: the same single-read resolution admission uses, `docs/handoff-token.md` "When the minter
    leaves"). Otherwise 403 (`frozen`, `revoked`, or `not_allowed`).
-6. **Caps.** On the first request of a token (`first_used_at` is null, set atomically in the same statement) the two
-   daily run caps are recounted from `run_credential_grants` and refuse the run if over (2.11.8). Every request then
-   increments `request_count` only while below the per-run cap (one `UPDATE ... WHERE request_count < cap`).
+6. **Caps.** While a token has no first use recorded (`first_used_at` is null) every request recounts the two daily run
+   caps from `run_credential_grants` and refuses the run if over (2.11.8). Every request then increments `request_count`
+   only while below the per-run cap (one `UPDATE ... WHERE request_count < cap`). Only after that slot is taken is the
+   first use CLAIMED (one `UPDATE ... WHERE first_used_at IS NULL`, one winner), and the winner writes the
+   `model_proxy_first_use` audit row. The claim comes last on purpose: a request refused at the slot step claims nothing, and a
+   caller that dies before the recount leaves the token unclaimed, so the next request recounts (the run cannot slip past
+   the daily caps).
 7. **The key.** Choose the name from the token's scope by provider (`ANTHROPIC_API_KEY`; `GEMINI_API_KEY`), read that one
    row under the organisation's scope (forced row-level security), and decrypt it. No row: 503 `no_model_credential`.
    Cannot decrypt: 503 `model_credential_unreadable`.
@@ -1050,10 +1054,22 @@ new migrations are `0025` or later); take the next free number if another lands 
     ended from throttling its own container's address.
   - **Header probing.** Caddy cannot list header names and the web library hands over a header by name, so `model-auth`
     probes a fixed list (`probeHeaderNames`: the credential headers, `cookie`, `upgrade`, the method override and the
-    `x-amz-*` names Bedrock clients send). An unlisted header is not refused by `model-auth`; it is not a credential
-    either, since the upstream request carries only the injected key and Caddy deletes `Authorization`, `Cookie`,
-    `Proxy-Authorization` and the forwarding headers. A repeated header collapses to one value in the web library, which
-    is harmless for the same reason.
+    `x-amz-*` names Bedrock clients send). An unlisted header is not refused by `model-auth`. It is not a credential
+    either, since the upstream request carries only the injected key; but a header such as a billing project or a quota
+    user could still change how the organisation's account is used (#1471), so **Caddy now enforces a header
+    allowlist** (`deploy/model-proxy/Caddyfile`, "Header ALLOWLIST"): after `forward_auth` it saves the allowed
+    headers' values in request variables, deletes every header (`request_header -*`) and puts the saved ones back, only
+    those the runner sent. The Anthropic route passes `Accept`, `Accept-Encoding`, `Accept-Language`, `Content-Type`,
+    `User-Agent`, `Anthropic-Version`, `Anthropic-Beta` and the injected `x-api-key`; the Google route the first five,
+    `X-Goog-Api-Client` and the injected `x-goog-api-key`. **Design calls:** `Anthropic-Beta` is allowed because Claude Code
+    needs it for its own features, and it is the one allowed header that can enable behaviour on the organisation's
+    account (an operator who wants it closed removes its two lines and accepts a harness that runs without them); the
+    SDKs' telemetry headers (`X-App`, `X-Stainless-*`, `X-Client-Request-Id`, trace headers) are dropped, since no API needs
+    them. **Not verified live:** that a real Claude Code, Gemini CLI or Antigravity run needs no header outside these
+    lists; a header a harness turns out to need is added to BOTH snippets of its list (the Caddyfile says how) and to
+    the `UNLISTED`/allowed arrays of `scripts/check-model-proxy.sh`, which now sends each allowed header and a set of
+    unlisted ones and fails if any unlisted one reaches the stub upstream. A repeated header collapses to one value in
+    the web library, which is harmless for the same reason.
   - **The front secret is not given to the API.** The API gets only the two base URLs, set (with `${VAR:+...}`) when the
     secret is set. `model-auth` and `model-proxy` get the secret and the API's `ENCRYPTION_KEY` goes to `model-auth` only.
   - **Checked by hand, not in CI:** the real `--model-auth` server (a host process on a scratch Postgres 16) behind the real Caddyfile
@@ -1141,6 +1157,45 @@ Ordering rules, and why:
 - **The proxy before the opt-in flag.** PR 5 lands before PR 6, and PR 6 is the first change that points a run at the
   proxy. There is therefore no build in which an opted-in run could receive a key in its environment: the "key in the
   environment" path of the first draft is never built.
+- **Review follow-ups to PRs 3 to 6 (#1465, #1467, #1468, #1470, #1471, #1473, #1474).** No migration (the latest stays
+  `0029`). What changed and what did not:
+  - **#1467 and #1470, first use and the caps recount.** `model-auth` now recounts the daily run caps on every request of an
+    UNCLAIMED token, takes the slot, and only then claims the first use and writes the audit row (see step 6 above and the
+    header of `CloudAgents.PgStore.ModelCaps`). A request refused at the slot step no longer consumes the claim (#1470), and a
+    caller that dies between the claim and the recount can no longer leave a run unchecked (#1467), because the claim is no
+    longer made before the recount. The cost is one cap recount per request until the first accepted request, which is one
+    request in the normal case. Pinned by two live tests in `tests/model_auth_live_tests.l`.
+  - **#1468, migration 0028.** `CREATE INDEX CONCURRENTLY` cannot run here: Postgres refuses it inside a transaction block and
+    `CloudAgents.Pg.Migrate` applies each migration in one transaction. The plain index build takes a SHARE lock on
+    `run_credential_grants` (it blocks a run's grant INSERT, not reads) for one pass over the table; the one-shot `migrate`
+    service runs before the API, so this is documented (in `modelCapStatements`) rather than changed, and 0028 is not edited.
+    The guard function's two variants are now pinned equal by a test: 0028's body minus the clock clauses, with the verb
+    changed, is 0027's body byte for byte, and no migration may use `CONCURRENTLY`.
+  - **#1465, revoke after the callback token is cleared.** The proxy already refuses a token whose session is not RUNNING on the
+    token's run (`decide`: `not_running`, `wrong_run`), so a missed revoke was never a usable token, only a row that stayed
+    `live` until its 35-minute expiry. The run-end and takeover paths now call `revokeEndedRunsOfSession`, which revokes every
+    live token of the session whose run is NOT the session's running run, in one statement, whether or not the session update
+    changed a row. **Design choice, and why:** a sweep of "all live tokens of the session" (or revoking when `n == 0`) could end a
+    NEWER run's token, since a session starts its next run the moment it is IDLE; this revoke spares the running run's token in
+    the same statement, so it is safe to repeat. It runs in the session owner's scope, and revokes nothing for a session its
+    scope cannot see. It also runs before a new org-proxy token is minted, as a second chance. Not built: a sweep on a
+    maintenance route (it would need a `SECURITY DEFINER` function and a migration, for a token the proxy refuses anyway).
+    The cancel path still revokes by session (it ends the current run on purpose).
+  - **#1473, vault model keys on an org-proxy run.** In `profile` and `all` mode the vault fetch now skips the names
+    `withModelProxy` removes (`modelEnvNames`), so those keys are never decrypted for the run, and the recorded grant lists only
+    what was delivered plus the proxy token's scope (it already did, through `grantNames`; the finding's "names a credential that
+    never reached the container" was the scope, which the row's `model_source` explains).
+  - **#1474, start glue and plain http.** What is feasible offline is built: the configured base URLs are validated for scheme,
+    host and port (`proxyUrlProblem`, so `http://:8081` or a bad port is `model_proxy_not_configured` instead of a base URL
+    handed to a harness) and the API logs one startup line saying which routes are configured and whether a URL is malformed
+    (`CloudAgents.OrgProxyStart.modelProxyBanners`, a `WARNING` when one is). It says in its own words that it is a settings check,
+    not a live one. `docker/delegate-task.sh` now passes the proxy variables to a same-family worker (#1476, merged). **Still not
+    verified, and not claimed:** a real harness image sending its first request through the proxy, and whether the Claude CLI
+    accepts a plain `http://` base URL; the `docker_manager` glue needs a Docker host. A smoke check of the real image needs
+    Docker and the images, which this environment did not have, so none was added.
+  - **#1471, header allowlist.** In the Caddyfile (see "Header probing" above), checked by `scripts/check-model-proxy.sh`. Validated
+    here by running the real Caddyfile (Caddy 2.11.9, from caddyserver.com) against the same two stubs without Docker; the CI job
+    `model-proxy` runs the full script.
 - **Follow-ups, not in the first release:** a "your key was rejected" notice on the organisation page (needs something
   that records upstream statuses, 2.11.9); more providers and harnesses (each is a new `storableNames` entry, a proxy
   listener and a live check); token and cost accounting at the proxy; a narrower database role for `model-auth`.

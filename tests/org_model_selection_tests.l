@@ -110,6 +110,36 @@ test "proxyUrlUsable accepts a plain http(s) URL and nothing else" {
   assertFalse(proxyUrlUsable("http://"), "no host")
 }
 
+test "proxyUrlUsable also checks the host and the port, and proxyUrlProblem says why (#1474)" {
+  assertEqual(proxyUrlProblem("http://model-proxy:8081"), "", "a service name and port")
+  assertEqual(proxyUrlProblem("http://127.0.0.1:8082"), "", "an IPv4 literal")
+  assertEqual(proxyUrlProblem("http://[::1]:8081"), "", "a bracketed IPv6 literal")
+  assertEqual(proxyUrlProblem("https://models.example.com"), "", "no port")
+  assertEqual(proxyUrlProblem("https://models.example.com/"), "", "a trailing slash")
+  assertEqual(proxyUrlProblem(""), "not set", "empty")
+  assertTrue(proxyUrlProblem("ftp://x.example.com").contains("http"), "scheme")
+  assertEqual(proxyUrlProblem("http://:8081"), "has no host", "a port with no host")
+  assertEqual(proxyUrlProblem("http:///v1"), "has no host", "a path with no host")
+  assertTrue(proxyUrlProblem("http://mo del:8081").contains("space"), "a space")
+  assertTrue(proxyUrlProblem("http://model_proxy!:8081").contains("host"), "a bad host character")
+  assertTrue(proxyUrlProblem("http://model-proxy:").contains("port"), "an empty port")
+  assertTrue(proxyUrlProblem("http://model-proxy:80a1").contains("port"), "a non-numeric port")
+  assertTrue(proxyUrlProblem("http://model-proxy:0").contains("port"), "port zero")
+  assertTrue(proxyUrlProblem("http://model-proxy:65536").contains("port"), "a port past 65535")
+  assertEqual(proxyUrlProblem("http://model-proxy:65535"), "", "the last port")
+  assertFalse(proxyUrlUsable("http://:8081"), "usable agrees with the problem")
+  var long = "http://"
+  var i = 0
+  while i < 200 {
+    long = long + "a"
+    i = i + 1
+  }
+  assertTrue(proxyUrlProblem(long).contains("200"), "too long")
+  // A malformed URL is a refusal at decide, never a base URL handed to a harness.
+  val d = decide("claude", ["ANTHROPIC_API_KEY"], "http://:8081", googleBase, false)
+  assertEqual(d.code, "model_proxy_not_configured", "an unusable URL reads as not configured")
+}
+
 // ─── The decision matrix ─────────────────────────────────────────────────────
 test "an opted-in claude run with a stored Anthropic key is routed to the Anthropic proxy" {
   val d = decide("claude", ["ANTHROPIC_API_KEY"], anthropicBase, googleBase, false)

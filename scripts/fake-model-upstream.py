@@ -3,12 +3,14 @@
 
 Usage: fake-model-upstream.py PORT CONTROL_PORT EXPECTED_KEY
 
-PORT serves the "provider API": every request is recorded (method, path, the headers a model proxy must
-control, body length) and answered by path/headers:
-  POST /v1/messages, /v1beta/models/*   200 JSON, or, with `x-stub-stream: N:D`, N server-sent events D seconds apart
+PORT serves the "provider API": every request is recorded (method, path, EVERY header it received, body length)
+and answered by path and behaviour. A behaviour is the query parameter `stub=<behaviour>` (the model proxy under test
+forwards only an allowlist of headers, so a test control cannot ride in a header) or, when talking to the stub
+directly, the header of the same meaning:
+  POST /v1/messages, /v1beta/models/*   200 JSON, or, with `stub=stream:N:D`, N server-sent events D seconds apart
                                          (each flushed at once, so a buffering proxy shows up as one late burst)
-  header `x-stub-behaviour: redirect`    302 to http://redirect-target.invalid/ (a proxy must not follow it)
-  header `x-stub-behaviour: echo-key`    200 with the headers it received in the body
+  `stub=redirect`                        302 to http://redirect-target.invalid/ (a proxy must not follow it)
+  `stub=echo-key`                        200 with the headers it received in the body
   anything else                          404
 CONTROL_PORT serves GET /log (JSON list of the recorded requests) and POST /reset. It is on a different port so the
 proxy under test cannot reach it, and nothing here holds a real credential: EXPECTED_KEY is a throwaway canary,
@@ -18,14 +20,12 @@ import json
 import sys
 import threading
 import time
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 port, control_port, expected_key = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
 lock = threading.Lock()
 log = []
-WATCH = ("authorization", "x-api-key", "x-goog-api-key", "host", "x-forwarded-for", "x-forwarded-host",
-         "x-forwarded-proto", "x-real-ip", "forwarded", "x-model-upstream-key", "cookie", "proxy-authorization",
-         "anthropic-version", "content-type", "x-stub-stream", "x-stub-behaviour")
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -38,7 +38,7 @@ class Provider(BaseHTTPRequestHandler):
         h = {k.lower(): v for k, v in self.headers.items()}
         with lock:
             log.append({"method": self.command, "path": self.path, "bodyLength": len(body),
-                        "headers": {k: h[k] for k in WATCH if k in h}, "at": time.time()})
+                        "headers": h, "at": time.time()})
 
     def _json(self, status, obj):
         data = json.dumps(obj).encode()
@@ -56,7 +56,9 @@ class Provider(BaseHTTPRequestHandler):
         got = self.headers.get("x-api-key") or self.headers.get("x-goog-api-key") or ""
         if got != expected_key:
             return self._json(401, {"type": "error", "error": {"type": "authentication_error", "message": "stub: bad key"}})
-        behaviour = self.headers.get("x-stub-behaviour", "")
+        query = urllib.parse.parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+        control = (query.get("stub") or [""])[0]
+        behaviour = control or self.headers.get("x-stub-behaviour", "")
         if behaviour == "redirect":
             self.send_response(302)
             self.send_header("location", "http://redirect-target.invalid/")
@@ -67,7 +69,7 @@ class Provider(BaseHTTPRequestHandler):
             return self._json(200, {"received": {k.lower(): v for k, v in self.headers.items()}})
         if not (path == "/v1/messages" or path.startswith("/v1beta/models/") or path == "/v1/models"):
             return self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": "stub: no route"}})
-        spec = self.headers.get("x-stub-stream", "")
+        spec = self.headers.get("x-stub-stream", "") or (behaviour[len("stream:"):] if behaviour.startswith("stream:") else "")
         if spec:
             count, delay = spec.split(":")
             self.send_response(200)
