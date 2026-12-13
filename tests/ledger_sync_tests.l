@@ -554,12 +554,31 @@ test "GitHub response bodies are read as recorded" {
     case Ok(_) -> assertTrue(false, "a redirect body must not parse as a PR")
     case Err(_) -> ()
   }
+  val marker = "<!-- agent-ledger:session=s1;item=x -->"
   val page = commentWithMarker(
-    "[{\"id\":11,\"body\":\"lgtm\"},{\"id\":12345678901,\"body\":\"<!-- agent-ledger:session=s1;item=x -->\\n**Blocked:** y\"}]",
-    "<!-- agent-ledger:session=s1;item=x -->"
+    "[{\"id\":11,\"body\":\"lgtm\",\"user\":{\"login\":\"mallory\"}},{\"id\":12345678901,\"body\":\"<!-- agent-ledger:session=s1;item=x -->\\n**Blocked:** y\",\"user\":{\"login\":\"Owner\"}}]",
+    marker,
+    "owner"
   )
-  assertEqual(page.id, "12345678901", "large comment ids survive as text")
+  assertEqual(page.id, "12345678901", "large comment ids survive as text; login compares case-insensitively")
   assertEqualInt(page.count, 2, "page size")
+  // A forged marker from another account, a marker not at the start, a missing
+  // author and an unknown own login are never the ledger's comment.
+  val forged = "[{\"id\":5,\"body\":\"<!-- agent-ledger:session=s1;item=x -->\\nhi\",\"user\":{\"login\":\"mallory\"}}]"
+  assertEqual(commentWithMarker(forged, marker, "owner").id, "", "another author's marker is ignored")
+  val buried = "[{\"id\":6,\"body\":\"quote <!-- agent-ledger:session=s1;item=x -->\",\"user\":{\"login\":\"owner\"}}]"
+  assertEqual(commentWithMarker(buried, marker, "owner").id, "", "the marker must start the comment")
+  val anon = "[{\"id\":7,\"body\":\"<!-- agent-ledger:session=s1;item=x -->\"}]"
+  assertEqual(commentWithMarker(anon, marker, "owner").id, "", "a comment with no author is ignored")
+  assertEqual(commentWithMarker(forged, marker, "").id, "", "an unknown own login matches nothing")
+  match parseUserLogin("{\"login\":\"octo\",\"id\":1}") {
+    case Ok(l) -> assertEqual(l, "octo", "login")
+    case Err(e) -> assertTrue(false, e)
+  }
+  match parseUserLogin("{\"message\":\"Bad credentials\"}") {
+    case Ok(_) -> assertTrue(false, "an error body has no login")
+    case Err(_) -> ()
+  }
   match idOf("{\"id\":987654321012,\"body\":\"x\"}") {
     case Ok(id) -> assertEqual(id, "987654321012", "created id")
     case Err(e) -> assertTrue(false, e)
