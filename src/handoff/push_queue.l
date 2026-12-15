@@ -59,7 +59,7 @@ pub val supersededWaitingCode: String = "superseded_waiting"
 /// What an older run's push does when a NEWER run of the session exists (#1449). `covered`: the newer run has
 /// its own queue row (it succeeded), and that push covers the one branch both runs share, so this one is
 /// refused as superseded. `wait`: the newer run has no row yet and is still going (`RUNNING`, or being
-/// created or cloned), so its workspace is mid-change and its own end may still queue a push: retry later.
+/// created or cloned) or is in a status this does not recognise, so its workspace is mid-change and its own end may still queue a push: retry later.
 /// `push`: the newer run has ended with no push queued (it failed, was cancelled, or the queueing failed), so
 /// nothing else will ever push the branch and the older run's push goes ahead with the shared workspace as it
 /// stands (committed work only; the push script never sends anything else).
@@ -71,10 +71,13 @@ pub func supersededAction(newerRunHasRow: in Bool, sessionStatus: in String): St
   if newerRunHasRow {
     return supersededCovered
   }
-  if sessionStatus == "RUNNING" or sessionStatus == "CREATED" or sessionStatus == "CLONING" {
-    return supersededWait
+  // An allowlist of the statuses in which a run has ended (`sessions.status`'s check constraint lists
+  // CREATED, CLONING, IDLE, RUNNING, WARM and DESTROYED): anything else, including a status added later,
+  // waits, which is bounded by the attempt cap, rather than pushing a workspace a newer run may still change.
+  if sessionStatus == "IDLE" or sessionStatus == "WARM" or sessionStatus == "DESTROYED" {
+    return supersededPush
   }
-  return supersededPush
+  return supersededWait
 }
 
 /// The code of a refusal because the token could not be minted for a reason a later try could cure

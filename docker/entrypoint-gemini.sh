@@ -231,8 +231,19 @@ cloud_agents_gemini_restore /workspace
 cloud_agents_gemini_quarantine_or_refuse /workspace || exit 70
 gemini_pid=""
 gemini_cleanup() { cloud_agents_gemini_restore /workspace || true; }
+# After a TERM or INT has been passed on, wait for the child to finish (bounded: KILL after
+# CLOUD_AGENTS_TERM_GRACE_SECONDS, default 10) before `exit` runs the EXIT handler, so the restore of the repository
+# config never races a CLI that is still writing .gemini/settings.json (#1484).
+gemini_wait_after_term() {
+    [ -n "$gemini_pid" ] || return 0
+    local killer
+    ( sleep "${CLOUD_AGENTS_TERM_GRACE_SECONDS:-10}"; kill -KILL "$gemini_pid" 2>/dev/null ) >/dev/null 2>&1 &
+    killer=$!
+    wait "$gemini_pid" 2>/dev/null || true
+    kill "$killer" 2>/dev/null || true
+}
 trap gemini_cleanup EXIT
-trap '[ -z "$gemini_pid" ] || kill -TERM "$gemini_pid" 2>/dev/null; exit 143' TERM INT
+trap '[ -z "$gemini_pid" ] || kill -TERM "$gemini_pid" 2>/dev/null; gemini_wait_after_term; exit 143' TERM INT
 
 # Render the session's profile-granted skills/subagents/MCP servers into
 # Gemini CLI's own native config (docker/inject-library.sh). Reconciled every

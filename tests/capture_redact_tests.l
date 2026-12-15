@@ -300,6 +300,11 @@ test "the value-before-name lookahead stays bounded and does not touch ordinary 
   }
   val dr = redactLine(deep)
   assertFalse(dr.failed, "returns without failing closed")
+  // Fail closed once the budget is spent (#1488): an early value is read in full and left alone, a late one is
+  // redacted because the lookahead gave up (`found = true`). If that fallback regressed, no value would be redacted.
+  assertTrue(dr.line.startsWith("{\"type\":\"system\",\"value\":\"abcdefgh\",\"x\":{"), "an early value is left alone")
+  assertTrue(dr.line.contains("\"value\":\"[redacted:secret]\""), "a late value is redacted once the lookahead budget is gone")
+  assertTrue(dr.line.length.toInt() < deep.length.toInt() + 10000, "and the line does not grow without bound")
 }
 
 test "signal aggregation: one target per batch with kinds in first-seen order and summed counts" {

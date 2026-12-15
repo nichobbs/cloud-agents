@@ -274,8 +274,7 @@ policy changed to add it.
 - Only an ALLOWLIST of the runner's headers goes upstream (#1471): Caddy saves the allowed ones, deletes every header and puts
   the saved ones back, so a header outside the list (a billing project, a quota user, any other `x-goog-*` or custom header) is
   dropped, and the runner's token and the forwarding headers with them. The upstream's own `Host` is set. The lists are in the
-  Caddyfile and `docs/org-model-credentials.md` (Build status, "Header probing");
-- The runner's token never goes upstream (it is not on the list; Caddy also sets the upstream's own `Host`); the key is returned to Caddy in one response header, `X-Model-Upstream-Key` with `Cache-Control: no-store`, and put
+  Caddyfile and `docs/org-model-credentials.md` (Build status, "Header probing"). The key is returned to Caddy in one response header, `X-Model-Upstream-Key` with `Cache-Control: no-store`, and put
   on the upstream request as `x-api-key` or `x-goog-api-key`. The Caddy access log holds no header and no query.
 - `scripts/check-compose-paths.sh` asserts the topology (member lists of `agent_egress`, `runner_full` and `model_control`,
   `model-auth` on no runner network, no published port, no capabilities, no Docker socket, the front secret on the two services

@@ -125,6 +125,18 @@ pub func proxyUrlProblem(url: in String): String {
     if colon >= 0 and not portOk(rest.substring(colon + 1, rest.length.toInt() - colon - 1)) {
       return "has a port that is not a number from 1 to 65535"
     }
+  } else {
+    // After the closing `]` there is nothing, or `:<port>` with a good port (#1490).
+    val close = rest.indexOf("]")
+    if close < 0 {
+      return "has an IPv6 host with no closing bracket"
+    }
+    val after = rest.substring(close + 1, rest.length.toInt() - close - 1)
+    if after.length.toInt() > 0 {
+      if not after.startsWith(":") or not portOk(after.substring(1, after.length.toInt() - 1)) {
+        return "has a port that is not a number from 1 to 65535"
+      }
+    }
   }
   return ""
 }
@@ -403,6 +415,35 @@ pub func grantNames(delivered: in slice[String], keyScope: in slice[String]): sl
     }
   }
   return CloudAgents.RunnerCredentials.sortedNames(acc)
+}
+
+/// How `createRunnerContainer` fetches the vault credentials of a run (#1473, #1492). `fetchProfileWithoutModel`: an
+/// org-proxy run in profile or all mode (the profile's credentials, never the vault's model keys). `fetchProfile`: the
+/// profile's credentials as usual (an observer, or any profile or all mode run that is not an org-proxy run).
+/// `fetchByNameWithoutModel`: an org-proxy run in `default` mode (at most the repository credential). `fetchByName`:
+/// the ordinary default-mode run (its harness's model credentials and the repository credential).
+pub val fetchProfileWithoutModel: String = "profile_without_model"
+pub val fetchProfile: String = "profile"
+pub val fetchByNameWithoutModel: String = "by_name_without_model"
+pub val fetchByName: String = "by_name"
+
+/// Which vault fetch a run makes. An observer is never an org-proxy run (the start path plans none for it), so
+/// `orgProxyApplies` is false for it already; this still keeps an observer on the plain profile fetch if it were
+/// ever true, so the choice does not depend on the order of the checks.
+pub func vaultFetchChoice(orgProxyApplies: in Bool, credMode: in String, isObserver: in Bool): String {
+  if isObserver {
+    return fetchProfile
+  }
+  if orgProxyApplies {
+    if credMode != "default" {
+      return fetchProfileWithoutModel
+    }
+    return fetchByNameWithoutModel
+  }
+  if credMode != "default" {
+    return fetchProfile
+  }
+  return fetchByName
 }
 
 /// The vault credential names an org-proxy run asks the store for in `default` mode: at most the repository credential

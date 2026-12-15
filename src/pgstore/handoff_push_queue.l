@@ -255,8 +255,9 @@ pub func finish(
   return Ok(value = true)
 }
 
-/// Whether run `runSeq` of the session has a queue row in any state (its successful end queued a push, which
-/// is open, done or given up). A run that failed, was cancelled, or whose queueing failed has none. The push
+/// Whether run `runSeq` of the session has a queue row that still stands for the branch: `pending`, `pushing`
+/// or `done`. A `given_up` row does not (its push never reached GitHub, so nothing else covers the branch, #1487),
+/// and neither does a run that failed, was cancelled, or whose queueing failed (no row at all). The push
 /// flow asks it about a NEWER run before it lets that run's push stand in for an older one (#1449).
 pub func hasRowForRun(
   sessionId: in String, runSeq: in Int, sc: in CloudAgents.Pg.TenantScope
@@ -267,7 +268,7 @@ pub func hasRowForRun(
   }
   val params: slice[String] = [sessionId, toString(runSeq)]
   val rows = CloudAgents.PgStore.q(
-    u, "SELECT 1 AS one FROM handoff_push_queue WHERE session_id = @p0 AND run_seq = @p1::integer LIMIT 1", params
+    u, "SELECT 1 AS one FROM handoff_push_queue WHERE session_id = @p0 AND run_seq = @p1::integer AND state <> 'given_up' LIMIT 1", params
   )?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = rows.length > 0)
