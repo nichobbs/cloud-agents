@@ -273,8 +273,19 @@ agy_cleanup() {
     rm -f "$agy_out"
     cloud_agents_agy_restore /workspace || true
 }
+# After a TERM or INT has been passed on, wait for the child to finish (bounded: KILL after
+# CLOUD_AGENTS_TERM_GRACE_SECONDS, default 10) before `exit` runs the EXIT handler, so agy has written its last bytes
+# before the output file is flushed and the repository config is restored (#1484).
+agy_wait_after_term() {
+    [ -n "$agy_pid" ] || return 0
+    local killer
+    ( sleep "${CLOUD_AGENTS_TERM_GRACE_SECONDS:-10}"; kill -KILL "$agy_pid" 2>/dev/null ) >/dev/null 2>&1 &
+    killer=$!
+    wait "$agy_pid" 2>/dev/null || true
+    kill "$killer" 2>/dev/null || true
+}
 trap agy_cleanup EXIT
-trap '[ -z "$agy_pid" ] || kill -TERM "$agy_pid" 2>/dev/null; exit 143' TERM INT
+trap '[ -z "$agy_pid" ] || kill -TERM "$agy_pid" 2>/dev/null; agy_wait_after_term; exit 143' TERM INT
 agy "${agy_args[@]}" --print "${PROMPT}" > "$agy_out" &
 agy_pid=$!
 rc=0

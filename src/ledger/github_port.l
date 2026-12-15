@@ -51,6 +51,14 @@ val api = "https://api.github.com/repos/"
 /// GitHub REST over the session owner's token.
 pub record HttpGitHubPort {
   pub token: String
+  /// The token owner's GitHub login, resolved once per sync pass by `resolveLogin` (#1480). "" means not resolved:
+  /// `findComment` then resolves it itself and fails closed if it cannot.
+  pub login: String
+}
+
+/// The GitHub login of the account `token` belongs to (`GET /user`).
+pub func resolveLogin(token: in String): Result[String, String] {
+  return parseUserLogin(call(token, "GET", "https://api.github.com/user", "")?)
 }
 
 impl GitHubPort for HttpGitHubPort {
@@ -93,7 +101,10 @@ impl GitHubPort for HttpGitHubPort {
     // few pages of 100 cover any real issue.
     // The comment is the token owner's own; resolve who that is so a forged
     // marker from another account is not matched. Unknown -> fail closed.
-    val me = parseUserLogin(call(self.token, "GET", "https://api.github.com/user", "")?)?
+    var me = self.login
+    if me.length.toInt() == 0 {
+      me = resolveLogin(self.token)?
+    }
     var page = 1
     while page <= 5 {
       val url = api + ownerRepo + "/issues/" + number + "/comments?per_page=100&page=" + toString(page)

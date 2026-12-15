@@ -154,6 +154,7 @@ check "entrypoint: quarantine before callbacks registration" [ "$(line '^cloud_a
 check "entrypoint: marked after registration, before launch" bash -c '[ "$1" -lt "$2" ] && [ "$2" -lt "$3" ]' _ "$(line 'register_callbacks_mcp "gemini"')" "$(line '^cloud_agents_gemini_mark_ours')" "$(line '^gemini --model')"
 check "entrypoint: restores on exit"                 grep -q '^trap gemini_cleanup EXIT' "$EP"
 check "entrypoint: passes TERM on to gemini"         grep -q "kill -TERM \"\$gemini_pid\"" "$EP"
+check "entrypoint: waits for gemini after the TERM, before the restore runs (#1484)" bash -c 'grep -q "kill -TERM \"\$gemini_pid\" 2>/dev/null; gemini_wait_after_term; exit 143" "$0" && grep -q "wait \"\$gemini_pid\" 2>/dev/null || true" "$0"' "$EP"
 check "entrypoint: gemini is not exec'd any more"    bash -c '! grep -qE "^[[:space:]]*exec gemini" "$0"' "$EP"
 check "image ships both helpers"                     grep -qxF 'COPY docker/repo-agy-trust.sh docker/repo-gemini-trust.sh /usr/local/bin/' "$REPO_ROOT/docker/Dockerfile.gemini"
 

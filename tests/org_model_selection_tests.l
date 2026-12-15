@@ -122,6 +122,12 @@ test "proxyUrlUsable also checks the host and the port, and proxyUrlProblem says
   assertEqual(proxyUrlProblem("http:///v1"), "has no host", "a path with no host")
   assertTrue(proxyUrlProblem("http://mo del:8081").contains("space"), "a space")
   assertTrue(proxyUrlProblem("http://model_proxy!:8081").contains("host"), "a bad host character")
+  assertTrue(proxyUrlProblem("http://[::1]:99999").contains("port"), "an IPv6 port past 65535 (#1490)")
+  assertTrue(proxyUrlProblem("http://[::1]:0").contains("port"), "an IPv6 port zero")
+  assertTrue(proxyUrlProblem("http://[::1]:").contains("port"), "an IPv6 empty port")
+  assertTrue(proxyUrlProblem("http://[::1]x").contains("port"), "junk after the IPv6 bracket")
+  assertEqual(proxyUrlProblem("http://[::1]/v1"), "", "an IPv6 literal with a path and no port")
+  assertEqual(proxyUrlProblem("http://[::1]:65535"), "", "an IPv6 literal with the last port")
   assertTrue(proxyUrlProblem("http://model-proxy:").contains("port"), "an empty port")
   assertTrue(proxyUrlProblem("http://model-proxy:80a1").contains("port"), "a non-numeric port")
   assertTrue(proxyUrlProblem("http://model-proxy:0").contains("port"), "port zero")
@@ -138,6 +144,17 @@ test "proxyUrlUsable also checks the host and the port, and proxyUrlProblem says
   // A malformed URL is a refusal at decide, never a base URL handed to a harness.
   val d = decide("claude", ["ANTHROPIC_API_KEY"], "http://:8081", googleBase, false)
   assertEqual(d.code, "model_proxy_not_configured", "an unusable URL reads as not configured")
+}
+
+test "the vault fetch choice: org-proxy runs never fetch the vault's model keys, an observer keeps the profile fetch (#1473, #1492)" {
+  assertEqual(vaultFetchChoice(true, "selected", false), fetchProfileWithoutModel, "org proxy, profile mode")
+  assertEqual(vaultFetchChoice(true, "all", false), fetchProfileWithoutModel, "org proxy, all mode")
+  assertEqual(vaultFetchChoice(true, "default", false), fetchByNameWithoutModel, "org proxy, default mode")
+  assertEqual(vaultFetchChoice(false, "default", false), fetchByName, "an ordinary default run")
+  assertEqual(vaultFetchChoice(false, "selected", false), fetchProfile, "an ordinary profile run")
+  assertEqual(vaultFetchChoice(false, "default", true), fetchProfile, "an observer")
+  assertEqual(vaultFetchChoice(true, "default", true), fetchProfile, "an observer is never an org-proxy run, whatever else is set")
+  assertEqual(vaultFetchChoice(true, "selected", true), fetchProfile, "an observer in profile mode")
 }
 
 // ─── The decision matrix ─────────────────────────────────────────────────────

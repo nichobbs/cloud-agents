@@ -66,6 +66,9 @@ test "an older run's push waits for a newer run that is going, and runs when the
   for status in ["RUNNING", "CREATED", "CLONING"] {
     assertEqual(supersededAction(false, status), supersededWait, status + ": the newer run may still queue a push")
   }
+  for status in ["STOPPING", "AWAITING", ""] {
+    assertEqual(supersededAction(false, status), supersededWait, "'" + status + "': an unknown status waits, never pushes")
+  }
   for status in ["IDLE", "WARM", "DESTROYED"] {
     assertEqual(supersededAction(false, status), supersededPush, status + ": nothing else will push the branch")
   }

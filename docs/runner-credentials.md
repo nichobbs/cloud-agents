@@ -536,16 +536,18 @@ container (180 s cap) delayed the run's result by up to that. Now the run end on
   summary already understands.
 - **A newer run (#1449).** Every run of a session shares one workspace and one branch, and only a SUCCESSFUL run
   queues a push. If a follow-up message starts run N+1 before run N's push is made, the flow looks at run N+1
-  (`CloudAgents.HandoffPushQueue.supersededAction`): it has a queue row of its own (any state), so its push
+  (`CloudAgents.HandoffPushQueue.supersededAction`): it has a queue row of its own that is not `given_up`, so its push
   covers the branch and run N's is refused `superseded`; it is still going (`RUNNING`, `CREATED`, `CLONING`), so
   run N's push is refused `superseded_waiting`, which is retryable and mints nothing, and is decided again on
   the next attempt; it has ended with no row (it failed, was cancelled, or its queueing failed), so nothing else
-  will ever push the branch and run N's push goes ahead, with the shared workspace as it stands (committed work
+  will ever push the branch (a newer row that was `given_up` counts as no row) and run N's push goes ahead, with the shared workspace as it stands (committed work
   only, which may include commits a failed run made). A push that succeeded is never repeated: the run's
   outcome row and the attempt cap still apply, and a waiting attempt mints no token and writes no grant row.
   Limit: the wait is bounded by the four attempts (60 s, 300 s, 900 s apart, about 21 minutes). If the newer run
   is still going after that, the older run's push ends as `superseded_waiting` (gave up), and the branch is
-  pushed only if the newer run itself succeeds.
+  pushed only if the newer run itself succeeds. A small race remains: a newer run that has just ended but not
+  yet inserted its row reads as "no row", so run N's push may go ahead and the newer run's push is then a
+  second push of the same branch (harmless, the branch is the same).
 - **A success is never retried**, so a retry never mints a second token for a push that reached GitHub:
   `draft_opened`, `draft_exists`, `pushed_no_pr` and `nothing_to_push` close the row as `done`. The flow itself
   also refuses when the run's outcome already shows an ended push, and when four grant rows exist for the run.

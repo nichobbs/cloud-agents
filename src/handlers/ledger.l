@@ -452,7 +452,13 @@ func syncOne(sessionId: in String, budget: in Int): Result[SyncOutcome, String] 
     }
   }
   noteAttempt(ctx, "")
-  return Ok(value = syncSession(ctx, HttpGitHubPort(token = token), budget))
+  // The token owner's login is constant for the token, so it is looked up once per pass, not once per comment lookup
+  // (#1480). A failed lookup leaves it empty: the comment search then retries it and fails closed.
+  val login = match resolveLogin(token) {
+    case Ok(l) -> l
+    case Err(_) -> ""
+  }
+  return Ok(value = syncSession(ctx, HttpGitHubPort(token = token, login = login), budget))
 }
 
 // Best-effort: a failure here only affects which session goes first next run.

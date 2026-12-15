@@ -158,6 +158,27 @@ check "TERM: exits 143"                               [ "$rc" = 143 ]
 check "TERM: what agy had written is flushed"         grep -q 'written before the kill' "$WORK/term.out"
 check "TERM: the temp file is removed"                [ -z "$(ls -A "$WORK/tmp")" ]
 check "TERM: agy is not left running"                 bash -c '! kill -0 "$(cat "$0")" 2>/dev/null' "$WORK/args.started"
+# The TERM trap waits for agy to finish its own shutdown before the flush and the restore (#1484): a stub that
+# needs a moment after TERM and then writes its last bytes must still have them flushed.
+mkdir -p "$WORK/gracebin"
+cat > "$WORK/gracebin/agy" <<'STUB'
+#!/usr/bin/env bash
+trap 'sleep 1; printf "{\"late\":\"written during shutdown\"}\n"; exit 0' TERM
+echo $$ > "$AGY_STUB_OUT.started"
+while :; do sleep 0.2; done
+STUB
+chmod +x "$WORK/gracebin/agy"
+rm -f "$WORK/args.started"
+env -i PATH="$WORK/gracebin:$PATH" HOME="$WORK/h8b" TMPDIR="$WORK/tmp" MODEL=m PROMPT=p SESSION_ID=s AGY_STUB_OUT="$WORK/args" \
+  bash -c 'set -euo pipefail; source "$0"' "$TAIL" > "$WORK/grace.out" 2> "$WORK/grace.err" &
+term_pid=$!
+for _ in $(seq 1 50); do [ -e "$WORK/args.started" ] && break; sleep 0.1; done
+kill -TERM "$term_pid"
+rc=0; wait "$term_pid" || rc=$?
+check "TERM, slow shutdown: exits 143"                [ "$rc" = 143 ]
+check "TERM, slow shutdown: the last bytes agy wrote while stopping are flushed" grep -q 'written during shutdown' "$WORK/grace.out"
+check "TERM, slow shutdown: agy is gone when the entrypoint exits" bash -c '! kill -0 "$(cat "$0")" 2>/dev/null' "$WORK/args.started"
+check "TERM, slow shutdown: the temp file is removed" [ -z "$(ls -A "$WORK/tmp")" ]
 check "a normal run leaves no temp file"              [ -z "$(ls -A "$WORK/tmp")" ]
 launch "$WORK/h9" TMPDIR="$WORK/tmp"
 check "a normal run leaves no temp file (after a run)" [ "$rc" = 0 ] && [ -z "$(ls -A "$WORK/tmp")" ]

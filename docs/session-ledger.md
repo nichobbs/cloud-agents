@@ -275,9 +275,12 @@ edited in place as the item changes. Once the item is unstuck the comment is
 rewritten as resolved rather than deleted. A comment deleted on GitHub is
 found again by its marker or posted anew. The marker only counts when it
 starts the comment and the comment was written by the token's own GitHub
-account (`GET /user`, resolved per lookup; if that fails the lookup fails
-closed), so another user pasting the marker cannot make the ledger edit or
-adopt their comment (#1116).
+account (`GET /user`, resolved once per sync pass; if that fails the lookup
+fails closed), so another user pasting the marker cannot make the ledger edit or
+adopt their comment (#1116). One consequence: if the session owner's GitHub
+token later belongs to a different account (reconnected as another user), the
+comments the earlier account wrote are no longer found and the ledger posts a
+new one once (the old one is left as it is).
 
 **Inbound.** Each pass reads the issue before writing:
 

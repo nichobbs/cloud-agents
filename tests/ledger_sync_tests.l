@@ -575,6 +575,14 @@ test "GitHub response bodies are read as recorded" {
     case Ok(l) -> assertEqual(l, "octo", "login")
     case Err(e) -> assertTrue(false, e)
   }
+  match parseUserLogin("{\"login\":\"\"}") {
+    case Ok(_) -> assertTrue(false, "an empty login fails closed, so no comment is matched")
+    case Err(_) -> ()
+  }
+  match parseUserLogin("[]") {
+    case Ok(_) -> assertTrue(false, "a non-object response has no login")
+    case Err(_) -> ()
+  }
   match parseUserLogin("{\"message\":\"Bad credentials\"}") {
     case Ok(_) -> assertTrue(false, "an error body has no login")
     case Err(_) -> ()

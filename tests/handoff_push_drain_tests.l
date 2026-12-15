@@ -220,6 +220,14 @@ func stateOf(sc: in CloudAgents.Pg.TenantScope, sessionId: in String, runSeq: in
   return rowField(sc, sessionId, runSeq, "state")
 }
 
+/// `HandoffPushQueue.hasRowForRun`: whether the run's row stands for the branch (an older run's push is covered by it).
+func hasRow(sc: in CloudAgents.Pg.TenantScope, sessionId: in String, runSeq: in Int): Bool {
+  return match CloudAgents.PgStore.HandoffPushQueue.hasRowForRun(sessionId, runSeq, sc) {
+    case Ok(b) -> b
+    case Err(_) -> false
+  }
+}
+
 func outcomeCount(sc: in CloudAgents.Pg.TenantScope, sessionId: in String): Int {
   return parseInt(ownerScalarIn(sc.tenantId, "SELECT count(*)::text AS v FROM handoff_push_outcomes WHERE session_id = @p0", [sessionId]))
 }
@@ -503,6 +511,7 @@ test "a push that keeps failing ends after its attempts in a failed outcome, and
   val sc = newScope()
   val sid = newSession()
   assertTrue(enqueue(sc, sid, 1), "queued")
+  assertTrue(hasRow(sc, sid, 1), "an open row stands for the branch")
   script(sid, ["failed|push_container|the container did not run"])
   var n = 1
   while n <= CloudAgents.HandoffPushQueue.maxAttempts {
@@ -519,6 +528,7 @@ test "a push that keeps failing ends after its attempts in a failed outcome, and
     n = n + 1
   }
   assertEqual(stateOf(sc, sid, 1), "given_up", "given up")
+  assertFalse(hasRow(sc, sid, 1), "a given-up row no longer covers the branch for an older run (#1487)")
   assertEqual(rowField(sc, sid, 1, "attempts"), toString(CloudAgents.HandoffPushQueue.maxAttempts), "all attempts counted, none beyond")
   assertEqualInt(outcomeCount(sc, sid), 1, "one terminal outcome")
   val kept = keptOutcome(sc, sid, 1)
