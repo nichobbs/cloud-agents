@@ -40,7 +40,7 @@ would also stop the callback gateway being reachable from the runners. The real 
 
 This is accepted while every tenant on the deployment is trusted: `full` is an explicit per-profile opt-in, and
 the API, database and Docker proxy are never on this network. **Do not grant `full` to a tenant you do not trust
-with the other tenants' running sessions** until per-session networks exist (tracked in the follow-up ticket for #1411).
+with the other tenants' running sessions** until per-session networks exist (tracked in #1497).
 
 ## What ships
 
