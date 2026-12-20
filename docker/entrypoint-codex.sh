@@ -120,6 +120,14 @@ if [ -n "${GITHUB_TOKEN:-}" ]; then
     fi
 fi
 
+# Point npm at the tenant's registry proxy when the run has an ingress key (docs/ingress-registry.md);
+# the key then lives only in ~/.npmrc (mode 600), not in the environment the harness inherits. Runs on
+# every start, key or not: the home volume persists, so a cleared key must remove the old block.
+if [ -x /usr/local/bin/ingress-registry-setup ]; then
+    /usr/local/bin/ingress-registry-setup || echo "entrypoint-codex: ingress registry setup failed; package installs will be refused by the proxy" >&2
+fi
+unset CLOUD_AGENTS_INGRESS_KEY
+
 if [ ! -d /workspace/.git ]; then
     if [ "${CLOUD_AGENTS_OBSERVER:-0}" = "1" ]; then
         # A ledger observer (docs/session-ledger.md §10) works from the window

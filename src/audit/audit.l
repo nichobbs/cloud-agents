@@ -49,6 +49,8 @@ pub enum Action {
   case ActOrgInvitationAccept
   case ActGraphIngestTokenSet
   case ActGraphIngestTokenClear
+  case ActIngressKeySet
+  case ActIngressKeyClear
   case ActGithubAppSet
   case ActGithubAppClear
   // An organisation's stored model key set or revoked (docs/org-model-credentials.md section 2.8).
@@ -94,6 +96,8 @@ pub func actionName(a: in Action): String {
     case ActOrgInvitationAccept -> "org_invitation_accept"
     case ActGraphIngestTokenSet -> "graph_ingest_token_set"
     case ActGraphIngestTokenClear -> "graph_ingest_token_clear"
+    case ActIngressKeySet -> "ingress_key_set"
+    case ActIngressKeyClear -> "ingress_key_clear"
     case ActGithubAppSet -> "github_app_set"
     case ActGithubAppClear -> "github_app_clear"
     case ActOrgModelCredentialSet -> "org_model_credential_set"
@@ -136,6 +140,8 @@ pub func allActions(): slice[Action] {
     ActOrgInvitationAccept,
     ActGraphIngestTokenSet,
     ActGraphIngestTokenClear,
+    ActIngressKeySet,
+    ActIngressKeyClear,
     ActGithubAppSet,
     ActGithubAppClear,
     ActOrgModelCredentialSet,

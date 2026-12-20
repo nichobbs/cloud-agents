@@ -19,6 +19,7 @@ import CloudAgents.HandoffPushDrain
 import CloudAgents.HandoffPushFlow
 import CloudAgents.RunnerBroker
 import CloudAgents.OrgProxyStart
+import CloudAgents.IngressRegistry
 import CloudAgents.OrgModelSelection
 import CloudAgents.RunnerCredentials
 import CloudAgents.PgStore.WebSessions
@@ -604,6 +605,28 @@ pub async func createRunnerContainer(
     envs = envs.append(proxyEnv[pi])
     pi = pi + 1
   }
+
+  // The tenant's registry proxy (docs/ingress-registry.md): with CLOUD_AGENTS_INGRESS_URL set and an ingress key
+  // stored, the run's package manager is pointed at the proxy. Like the callback token this is infrastructure,
+  // not a vault credential, so a profile's grants do not govern it, and it is recorded in the run's grant. A stored
+  // key that cannot be read refuses the run: starting it without the proxy would quietly lose the protection the
+  // tenant asked for. An observer runs no package manager and a `none` run cannot reach the proxy.
+  val ingressUrl = CloudAgents.IngressRegistry.configuredUrl()
+  if ingressUrl.length > 0 and not isObserver and CloudAgents.NetworkPolicy.effectivePolicy(policy) != "none" {
+    match CloudAgents.Repository.tenantIngressKey(routeScope) {
+      case Ok(Some(ingressKey)) -> {
+        if CloudAgents.IngressRegistry.isValidKey(ingressKey) {
+          envs = CloudAgents.IngressRegistry.withRegistry(envs, ingressUrl, ingressKey)
+          deliveredNames = deliveredNames.append(CloudAgents.IngressRegistry.keyEnvName)
+        } else {
+          return Err(error = "the organisation's ingress key is not usable, so the run was not started; set it again")
+        }
+      }
+      case Ok(None) -> ()
+      case Err(e) -> return Err(error = "the organisation's ingress key could not be read, so the run was not started: " + CloudAgents.Repository.credentialErrorMessage(e))
+    }
+  }
+
   // Extends "none" to also admit the callback origin when callbacks are
   // enabled AND an operator has provisioned a dedicated callback-only network
   // (CLOUD_AGENTS_CALLBACK_NETWORK) — a no-op, identical to

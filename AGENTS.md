@@ -501,6 +501,14 @@ run-changing routes refuse them. Off unless `CLOUDAGENTS_IMPORTS_ENABLED=1`.
 The importer's guidance on what to report is the observer's own
 (`CloudAgents.Ledger.Observer.whatToLookFor`), so change it in one place.
 
+**Registry proxy for runners** (`docs/ingress-registry.md`): with `CLOUD_AGENTS_INGRESS_URL` set, a run whose tenant has an
+`ingress` key (`/api/orgs/{id}/ingress-key`, table `tenant_ingress_keys`, migration `0030`, encrypted, a `Reencrypt.targets` entry,
+audit `ingress_key_set`/`_clear`, never returned or logged) gets `npm_config_registry` and the key; `docker/ingress-registry.sh`
+(`ingress-registry-setup`, every entrypoint) rewrites a managed `~/.npmrc` block on EVERY run (the home volume persists) and the
+entrypoint unsets the variable. The key is infrastructure like the callback token: recorded in the run's grant by name, not governed
+by a profile; a stored key that cannot be read refuses the run. `registry.npmjs.org` stays on the egress allowlist until the proxy is
+deployed, so until then the proxy is advisory. `CloudAgents.IngressRegistry` is pure; `scripts/test-ingress-registry.sh` is the offline test.
+
 **Hand-off service token** (`docs/handoff-token.md`): an `rf_` organisation credential so Rangefinder can start and read
 sessions without a browser session or the operator token. Minted, listed and revoked by an org owner or admin (or the
 operator) under `/api/orgs/{id}/handoff-tokens` (`CloudAgents.HandoffHandlers`, `CloudAgents.PgStore.HandoffTokens`,

@@ -477,6 +477,14 @@ if [ -n "${GITHUB_TOKEN:-}" ]; then
     git config --global push.autoSetupRemote true
 fi
 
+# Point npm at the tenant's registry proxy when the run has an ingress key (docs/ingress-registry.md);
+# the key then lives only in ~/.npmrc (mode 600), not in the environment the harness inherits. Runs on
+# every start, key or not: the home volume persists, so a cleared key must remove the old block.
+if [ -x /usr/local/bin/ingress-registry-setup ]; then
+    /usr/local/bin/ingress-registry-setup || echo "entrypoint: ingress registry setup failed; package installs will be refused by the proxy" >&2
+fi
+unset CLOUD_AGENTS_INGRESS_KEY
+
 # clone_into_workspace URL BRANCH DIR: `git clone` into DIR, tolerating DIR already holding stray
 # non-git files (#1345: a core dump baked into an earlier image seeded volumes with a lone `core`, and
 # a plain clone refuses "destination path already exists and is not an empty directory"). An empty or

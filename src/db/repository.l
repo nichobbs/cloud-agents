@@ -24,6 +24,7 @@ import extern System.String as DotNetString
 import CloudAgents.PgStore
 import CloudAgents.PgStore.Credentials
 import CloudAgents.PgStore.GraphIngest
+import CloudAgents.PgStore.IngressKeys
 import CloudAgents.PgStore.Interactive
 import CloudAgents.PgStore.Jobs
 import CloudAgents.PgStore.Library
@@ -2635,6 +2636,27 @@ pub func tenantGraphIngestTokenStatus(sc: in CloudAgents.Pg.TenantScope): Result
 /// The tenant's decrypted bearer, server-side use only; `None` when unset.
 pub func tenantGraphIngestToken(sc: in CloudAgents.Pg.TenantScope): Result[Option[String], CredentialError] {
   return CloudAgents.PgStore.GraphIngest.tenantGraphIngestToken(sc)
+}
+
+// ─── Per-tenant ingress-proxy key (docs/ingress-registry.md) ─────────────────
+/// Store (or replace) the tenant's ingress key, encrypted at rest.
+pub func putTenantIngressKey(key: in String, sc: in CloudAgents.Pg.TenantScope): Result[Unit, CredentialError] {
+  return CloudAgents.PgStore.IngressKeys.putTenantIngressKey(key, sc)
+}
+
+/// Remove the tenant's ingress key; rows affected (0 = none stored).
+pub func deleteTenantIngressKey(sc: in CloudAgents.Pg.TenantScope): Result[Int, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.IngressKeys.deleteTenantIngressKey(sc)
+}
+
+/// `Some(updatedAt epoch-ms text)` when a key is stored, else `None`. Never decrypts.
+pub func tenantIngressKeyStatus(sc: in CloudAgents.Pg.TenantScope): Result[Option[String], CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.IngressKeys.tenantIngressKeyStatus(sc)
+}
+
+/// The tenant's decrypted ingress key, for the run start path only; `None` when unset.
+pub func tenantIngressKey(sc: in CloudAgents.Pg.TenantScope): Result[Option[String], CredentialError] {
+  return CloudAgents.PgStore.IngressKeys.tenantIngressKey(sc)
 }
 
 // ─── Per-tenant GitHub App (docs/tenant-github-apps.md) ──────────────────────

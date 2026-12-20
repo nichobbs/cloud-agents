@@ -89,6 +89,8 @@ jobs:
             scripts/test-inspect-tree-fallback.sh \
             scripts/test-entrypoint-session-resume.sh \
             scripts/test-entrypoint-clone.sh \
+            scripts/test-ingress-registry.sh \
+            docker/ingress-registry.sh \
             scripts/test-entrypoint-privsep.sh \
             scripts/test-lyric-version-resolution.sh \
             scripts/write-build-info.sh \
@@ -235,6 +237,9 @@ jobs:
 
       - name: Test entrypoint.sh clone into a workspace with stray files
         run: ./scripts/test-entrypoint-clone.sh
+
+      - name: Test the registry-proxy ~/.npmrc block (docs/ingress-registry.md)
+        run: ./scripts/test-ingress-registry.sh
 
       # The mediating Docker proxy (docs/runner-isolation.md): policy, endpoint allowlist and the proxy end
       # to end against a fake daemon. Standard library only; the live checks against a real dockerd are the
@@ -684,7 +689,7 @@ jobs:
           LYRIC_CONFIG_DB_CONNECTION_URL: postgres://cloudagents_app:app-ci@127.0.0.1:5432/cloudagents
           CLOUD_AGENTS_MIGRATE_DATABASE_URL: postgres://cloudagents_owner:owner-ci@127.0.0.1:5432/cloudagents
         run: |
-          psql "$CLOUD_AGENTS_MIGRATE_DATABASE_URL" -X -q -c "TRUNCATE credentials, github_oauth_refresh, tenant_graph_ingest_tokens, web_sessions"
+          psql "$CLOUD_AGENTS_MIGRATE_DATABASE_URL" -X -q -c "TRUNCATE credentials, github_oauth_refresh, tenant_graph_ingest_tokens, tenant_ingress_keys, web_sessions"
           ./scripts/test-rotation.sh
 
       # LYRIC_CONFIG_* env-var-to-config-block wiring, end to end
