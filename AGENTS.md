@@ -352,8 +352,10 @@ cache, and the key never reaches a print, a record, an error or a body. The key 
 token whose run is over is a 403 and is not. `CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET` (at least 32 characters, shared by the two
 services, never given to the API) unset means `model-auth` refuses everything. Audit: `model_proxy_first_use` and
 `model_proxy_refused` (`docs/security-events.md`). `scripts/check-model-proxy.sh` (CI job `model-proxy`) runs the Caddyfile against
-stubs; `tests/model_auth_live_tests.l` runs the decision against Postgres; a real provider and a real harness image have not
-been run through it.
+stubs; `tests/model_auth_live_tests.l` runs the decision against Postgres. A hand run (2026-12-20) put the real `claude` CLI
+through the unchanged Caddyfile to the real Anthropic API over a plain-http base URL (streaming, header allowlist, no key leak and a
+clean revoke all passed; `docs/org-model-credentials.md` PR 5 notes). Not yet run: the Lyric `model-auth` service with the real
+store, the Gemini and Antigravity routes, and the real harness images.
 
 **Secret rotation** (`docs/secret-rotation.md` is the inventory of every static secret and the runbooks):
 the operator and maintenance tokens each accept a current and a `_PREVIOUS` value (constant-time against
