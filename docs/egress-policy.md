@@ -32,6 +32,16 @@ resolution (`effectivePolicyWith`) is deliberately closed:
   not a bridge. `full` with no usable `CLOUD_AGENTS_FULL_NETWORK` refuses the run with a message
   (it is never silently isolated or placed on the default bridge).
 
+### Known limitation: `full` runners share a network (#1411)
+
+Every `full` runner is on the one `cloud-agents-runner-full` network, so a `full` runner can reach the other
+`full` runners (and the callback gateway) by address. Setting `enable_icc=false` on that network is not a fix: it
+would also stop the callback gateway being reachable from the runners. The real fix is a network per session.
+
+This is accepted while every tenant on the deployment is trusted: `full` is an explicit per-profile opt-in, and
+the API, database and Docker proxy are never on this network. **Do not grant `full` to a tenant you do not trust
+with the other tenants' running sessions** until per-session networks exist (tracked in #1497).
+
 ## What ships
 
 Both compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.coolify.yml`)
