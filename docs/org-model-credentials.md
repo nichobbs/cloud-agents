@@ -1087,6 +1087,26 @@ new migrations are `0025` or later); take the next free number if another lands 
   - **Not run in the build environment:** a real provider, a real harness image (`claude`, `gemini`, `antigravity`) sending
     its first request through the proxy, and the API image build of `model-auth` (the Dockerfile downloads the compiler
     at build time). They are the manual end-to-end step before PR 6 turns the path on.
+  - **Live smoke result (2026-12-20, real `claude` CLI 2.1.353 against the real Anthropic API; the stub `model-auth` was a
+    throwaway, not the Lyric service).** The repo's Caddyfile, unchanged, ran on an internal "agent" network with the real
+    `https://api.anthropic.com` as upstream and a client container running the real `claude` binary with
+    `ANTHROPIC_BASE_URL=http://model-proxy:8081`, a dummy run token as `ANTHROPIC_AUTH_TOKEN`, model `claude-haiku-5-5`
+    and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` (5 runs, 8 requests). **Passed:** (1) a plain `http://` base URL works and
+    the response streams unbuffered (a 60-line reply arrived as 15 delta events over 0.3 s); (2) the Anthropic header
+    allowlist is sufficient: a run that used a tool (two model requests) completed with no error, the CLI sent only
+    `anthropic-version`, `anthropic-beta`, `accept`, `accept-encoding`, `accept-language`, `content-type` and `user-agent` from the
+    allowlist, and Anthropic accepted the request without the headers it drops (`anthropic-dangerous-direct-browser-access`,
+    `sec-fetch-mode`, `x-app`, `x-claude-code-session-id` and the `x-stainless-*` set; inferred from the 200s, the upstream side was not
+    observed); (3) the key appeared in no proxy log, CLI output, client log or `docker inspect`, client environment or CLI transcript, and
+    only the auth container held it; (4) revoking the token mid-run gave a 403 ("the run this model proxy token belongs to is over")
+    on the next model request, the CLI did not retry (`x-should-retry: false` is honoured) and exited with a result event.
+    **Found:** Caddy needs `HTTPS_PROXY` and a CA bundle to reach an HTTPS upstream from a sandbox with its own egress proxy
+    (a normal host with stock `caddy:2` uses the system CA; the CI script only used an http stub, so this path was never run);
+    Caddy logs two harmless "Unnecessary header_up" warnings at start. **Still not tested:** the real Lyric `model-auth` service with
+    Postgres-backed tokens and caps, the Gemini and Antigravity routes, the real harness images and entrypoints, removing
+    `anthropic-beta` (whether the CLI still works without it), a 429 over-cap answer against the real CLI, a request over the body cap, and
+    the CLI without `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` (its telemetry and `/api/hello` calls). So the Claude route is
+    ready for a first real org-key run on a Docker host with the full stack; the remaining unknown is the glue, not the CLI.
 
 - **PR 6 (selection and the opt-in flag): built.** Migration `0029_handoff_token_org_model`: `handoff_tokens.use_org_model_credentials
   boolean NOT NULL DEFAULT false`. **Naming:** the design above calls the column `org_model_credentials`; the build uses
@@ -1133,8 +1153,8 @@ new migrations are `0025` or later); take the next free number if another lands 
   image with `GOOGLE_GEMINI_BASE_URL` pointing at the Google proxy listener and a run token as `GEMINI_API_KEY`, completes a
   prompt, and the proxy's log shows the request arriving with the token (and the key injected upstream). `docs/runner-credentials.md`
   ("Turning the Antigravity route on") has the steps. **Not verified here:** a real Docker host, a real provider and a real
-  harness image sending its first request through the proxy; whether the Claude CLI accepts a plain `http://` base URL
-  (the Caddy listener is plain http on the internal network); `docker/delegate-task.sh` passing the proxy variables on to a
+  harness image sending its first request through the proxy; ~~whether the Claude CLI accepts a plain `http://` base URL~~
+  (it does: see the live smoke result in the PR 5 build notes, 2026-12-20; the Caddy listener is plain http on the internal network); `docker/delegate-task.sh` passing the proxy variables on to a
   delegated Claude run (`pass_env` for `ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`,
   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`; `docker/` was out of this PR's scope). Pinned by `tests/org_model_selection_tests.l`
   (pure) and `tests/org_proxy_start_tests.l` (live Postgres: the flag, its immutability, the plan matrix, mint then record, a
