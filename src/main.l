@@ -1622,6 +1622,37 @@ impl Web.Handler for RouteRevokeOrgInvitation {
   }
 }
 
+record RouteGetIngressKey {
+}
+
+impl Web.Handler for RouteGetIngressKey {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.getIngressKeyHandler(pparam(req, "oid")))
+  }
+}
+
+record RouteSetIngressKey {
+}
+
+impl Web.Handler for RouteSetIngressKey {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Orgs.SetIngressKeyRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Orgs.setIngressKeyHandler(pparam(req, "oid"), decoded))
+  }
+}
+
+record RouteClearIngressKey {
+}
+
+impl Web.Handler for RouteClearIngressKey {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.clearIngressKeyHandler(pparam(req, "oid")))
+  }
+}
+
 record RouteGetGraphIngestToken {
 }
 
@@ -3674,6 +3705,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/orgs/{oid}/graph-ingest-token", RouteGetGraphIngestToken())
   router = Web.addPost(router, "/api/orgs/{oid}/graph-ingest-token", RouteSetGraphIngestToken())
   router = Web.addDelete(router, "/api/orgs/{oid}/graph-ingest-token", RouteClearGraphIngestToken())
+  router = Web.addGet(router, "/api/orgs/{oid}/ingress-key", RouteGetIngressKey())
+  router = Web.addPost(router, "/api/orgs/{oid}/ingress-key", RouteSetIngressKey())
+  router = Web.addDelete(router, "/api/orgs/{oid}/ingress-key", RouteClearIngressKey())
   router = Web.addGet(router, "/api/orgs/{oid}/github-app", RouteGetGithubApp())
   router = Web.addPost(router, "/api/orgs/{oid}/github-app", RouteSetGithubApp())
   router = Web.addDelete(router, "/api/orgs/{oid}/github-app", RouteClearGithubApp())

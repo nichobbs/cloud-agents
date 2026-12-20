@@ -274,6 +274,7 @@ COPY docker/cloud-agents-shim /usr/local/bin/cloud-agents-shim
 
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/github-credential-helper.sh /usr/local/bin/github-credential-helper
+COPY docker/ingress-registry.sh /usr/local/bin/ingress-registry-setup
 COPY docker/handoff-push.sh /usr/local/bin/handoff-push
 COPY docker/restore-claude-credentials.sh /usr/local/bin/restore-claude-credentials.sh
 COPY docker/reconcile-repos.sh /usr/local/bin/reconcile-repos.sh
@@ -298,7 +299,7 @@ COPY docker/settings-callbacks.json.template /etc/claude/settings-callbacks.json
 COPY docker/branch-policy-rules.md /etc/cloud-agents/branch-policy-rules.md
 COPY docker/branch-policy-handoff.md /etc/cloud-agents/branch-policy-handoff.md
 COPY docker/session-tools-guide.md /etc/cloud-agents/session-tools-guide.md
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/github-credential-helper /usr/local/bin/handoff-push /usr/local/bin/reconcile-repos.sh /usr/local/bin/create-fallback-branch.sh /usr/local/bin/inject-library.sh /usr/local/bin/render-branch-policy.sh /usr/local/bin/register-callbacks-mcp.sh /usr/local/bin/repo-mcp-trust.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh /usr/local/bin/cloud-agents-shim /usr/local/bin/delegate-task
+RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/github-credential-helper /usr/local/bin/ingress-registry-setup /usr/local/bin/handoff-push /usr/local/bin/reconcile-repos.sh /usr/local/bin/create-fallback-branch.sh /usr/local/bin/inject-library.sh /usr/local/bin/render-branch-policy.sh /usr/local/bin/register-callbacks-mcp.sh /usr/local/bin/repo-mcp-trust.sh /usr/local/bin/sanitize-empty-node-extra-ca-certs.sh /usr/local/bin/cloud-agents-shim /usr/local/bin/delegate-task
 
 # Build-time shim smoke test (#805/#814, same as the other four runner
 # images): run the shim with no env and expect its own missing-required-env

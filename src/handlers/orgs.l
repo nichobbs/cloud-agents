@@ -19,6 +19,7 @@ import CloudAgents.Db
 import CloudAgents.GitHubApp
 import CloudAgents.PgStore.TenantGithubApps
 import CloudAgents.RunnerCredentials
+import CloudAgents.IngressRegistry
 
 @generate(Json)
 pub record CreateOrgRequest {
@@ -39,6 +40,11 @@ pub record CreateInvitationRequest {
 @generate(Json)
 pub record SetGraphIngestTokenRequest {
   pub token: String
+}
+
+@generate(Json)
+pub record SetIngressKeyRequest {
+  pub key: String
 }
 
 @generate(Json)
@@ -352,6 +358,77 @@ pub func clearGraphIngestTokenHandler(orgId: in String): Result[String, Web.ApiE
     }
     case Err(e) -> {
       println("ERROR: graph ingest token clear: " + CloudAgents.Db.dbErrorMessage(e))
+      Err(Web.internalError("database unavailable"))
+    }
+  }
+}
+
+// ─── The organisation's ingress-proxy key (docs/ingress-registry.md) ─────────
+/// The scope an owner/admin acts under on `orgId`'s ingress key, recording a permission refusal as `action`.
+func ingressKeyScope(orgId: in String, action: in CloudAgents.Audit.Action): Result[CloudAgents.Pg.TenantScope, Web.ApiError] {
+  val userId = CloudAgents.Auth.currentUserId()
+  match CloudAgents.PgStore.Orgs.requireIngressKeyManager(userId, orgId) {
+    case Ok(_) -> ()
+    case Err(f) -> {
+      auditRefusal(orgId, action, "org:" + orgId, f)
+      return Err(apiErrorOf(f))
+    }
+  }
+  return Ok(value = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId))
+}
+
+/// `GET /api/orgs/{id}/ingress-key`: whether a key is set, and whether the deployment points runs at a registry
+/// proxy at all. Owner/admin only. The key itself is never returned.
+pub func getIngressKeyHandler(orgId: in String): Result[String, Web.ApiError] {
+  val userId = CloudAgents.Auth.currentUserId()
+  match CloudAgents.PgStore.Orgs.requireIngressKeyManager(userId, orgId) {
+    case Ok(_) -> ()
+    case Err(f) -> return Err(apiErrorOf(f))
+  }
+  val sc = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId)
+  val active = CloudAgents.IngressRegistry.configuredUrl().length.toInt() > 0
+  return match CloudAgents.Repository.tenantIngressKeyStatus(sc) {
+    case Ok(Some(t)) -> Ok(value = "{\"configured\":true,\"updatedAt\":" + str(t) + ",\"proxyEnabled\":" + boolJson(active) + "}")
+    case Ok(None) -> Ok(value = "{\"configured\":false,\"proxyEnabled\":" + boolJson(active) + "}")
+    case Err(e) -> {
+      println("ERROR: ingress key status: " + CloudAgents.Db.dbErrorMessage(e))
+      Err(Web.internalError("database unavailable"))
+    }
+  }
+}
+
+/// `POST /api/orgs/{id}/ingress-key`: set or replace the key (encrypted at rest). Owner/admin only; the response
+/// never echoes it.
+pub func setIngressKeyHandler(orgId: in String, req: in SetIngressKeyRequest): Result[String, Web.ApiError] {
+  val sc = ingressKeyScope(orgId, CloudAgents.Audit.ActIngressKeySet)?
+  val key = req.key.trim()
+  if key.length == 0 {
+    return Err(Web.badRequest("key is required"))
+  }
+  if not CloudAgents.IngressRegistry.isValidKey(key) {
+    return Err(Web.badRequest("key must be 1 to 4096 printable ASCII characters with no whitespace"))
+  }
+  match CloudAgents.Repository.putTenantIngressKey(key, sc) {
+    case Ok(_) -> ()
+    case Err(e) -> {
+      println("ERROR: ingress key store: " + CloudAgents.Repository.credentialErrorMessage(e))
+      return Err(Web.internalError("failed to store the ingress key"))
+    }
+  }
+  CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActIngressKeySet, "org:" + orgId)
+  return getIngressKeyHandler(orgId)
+}
+
+/// `DELETE /api/orgs/{id}/ingress-key`: clear it. Later runs are not pointed at the registry proxy.
+pub func clearIngressKeyHandler(orgId: in String): Result[String, Web.ApiError] {
+  val sc = ingressKeyScope(orgId, CloudAgents.Audit.ActIngressKeyClear)?
+  return match CloudAgents.Repository.deleteTenantIngressKey(sc) {
+    case Ok(_) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActIngressKeyClear, "org:" + orgId)
+      Ok(value = okJson())
+    }
+    case Err(e) -> {
+      println("ERROR: ingress key clear: " + CloudAgents.Db.dbErrorMessage(e))
       Err(Web.internalError("database unavailable"))
     }
   }

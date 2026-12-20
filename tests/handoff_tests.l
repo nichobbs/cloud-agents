@@ -224,6 +224,7 @@ test "other routes are never on the list: maintenance, admin, organisations, cre
   assertEqual(routeOf("POST", "/api/orgs/o1/handoff-tokens"), "none", "minting a hand-off token")
   assertEqual(routeOf("DELETE", "/api/orgs/o1/handoff-tokens/t1"), "none", "revoking a hand-off token")
   assertEqual(routeOf("GET", "/api/orgs/o1/github-app"), "none", "the organisation's GitHub App")
+  assertEqual(routeOf("GET", "/api/orgs/o1/ingress-key"), "none", "the organisation's ingress key")
   assertEqual(routeOf("GET", "/api/orgs/o1/model-credentials"), "none", "listing the organisation's model keys")
   assertEqual(routeOf("PUT", "/api/orgs/o1/model-credentials/ANTHROPIC_API_KEY"), "none", "storing an organisation model key")
   assertEqual(routeOf("DELETE", "/api/orgs/o1/model-credentials/ANTHROPIC_API_KEY"), "none", "revoking an organisation model key")

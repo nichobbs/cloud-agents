@@ -79,12 +79,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0026_grant_model_source", statements = grantModelSourceStatements()),
     PgMigration(version = "0027_run_model_tokens", statements = runModelTokenStatements()),
     PgMigration(version = "0028_model_caps", statements = modelCapStatements()),
-    PgMigration(version = "0029_handoff_token_org_model", statements = handoffTokenOrgModelStatements())
+    PgMigration(version = "0029_handoff_token_org_model", statements = handoffTokenOrgModelStatements()),
+    PgMigration(version = "0030_tenant_ingress_keys", statements = tenantIngressKeyStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0029_handoff_token_org_model"
+  return "0030_tenant_ingress_keys"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1031,6 +1032,16 @@ func claudeSessionImportStatements(): slice[String] {
 func graphIngestTokenStatements(): slice[String] {
   return tenantTable(
     "tenant_graph_ingest_tokens",
+    "value_encrypted text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), " +
+      "PRIMARY KEY (tenant_id)"
+  )
+}
+
+/// 0030: a per-tenant ingress-proxy key (docs/ingress-registry.md). One row per tenant; the bearer is
+/// encrypted at rest and never read back by an endpoint, only decrypted to start a run.
+func tenantIngressKeyStatements(): slice[String] {
+  return tenantTable(
+    "tenant_ingress_keys",
     "value_encrypted text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), " +
       "PRIMARY KEY (tenant_id)"
   )

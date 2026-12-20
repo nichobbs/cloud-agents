@@ -230,11 +230,11 @@ func grantsOf(r: in Run): slice[CloudAgents.PgStore.CredentialGrants.StoredGrant
 }
 
 // ─── The flag: mint, list, immutability ──────────────────────────────────────
-test "migration 0029 is the latest" {
+test "migration 0030 is the latest" {
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0029_handoff_token_org_model", "latest")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0030_tenant_ingress_keys", "latest")
 }
 
 test "a token is minted without the flag by default and with it when asked, and both show in the list" {

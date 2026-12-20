@@ -820,6 +820,24 @@ pub func connectGitHubOrg(callerId: in String, orgId: in String, orgLogin: in St
   return Ok(value = org)
 }
 
+/// Whether `callerId` may manage the tenant's ingress-proxy key: an owner or admin of the organisation (the
+/// same rule as the graph-ingest token). A non-member sees "not found".
+pub func requireIngressKeyManager(callerId: in String, tenantId: in String): Result[Unit, OrgFailure] {
+  val u = openU()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val role = activeRole(u, tenantId, callerId)?
+  commitO(u)?
+  if role.length == 0 {
+    return Err(error = NotFound(message = "organisation not found"))
+  }
+  if role != "owner" and role != "admin" {
+    return Err(error = Forbidden(message = "only an owner or admin can manage the ingress key"))
+  }
+  return Ok(value = ())
+}
+
 /// Authorise managing a tenant's graph-ingest token: an active owner or admin
 /// of the organisation, or the owner of their own personal tenant. A
 /// non-member sees "not found", as elsewhere in this package.
