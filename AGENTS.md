@@ -599,7 +599,7 @@ Sequenced follow-ups:
   identical visible text to the old `--print` path) is the remaining manual
   end-to-end step, which needs a Docker host.
 - **Persistence — store AND endpoint built.** The `session_events` table
-  (migration `0030`) + `Repository` accessors (`appendSessionEvents` /
+  (created by the SQLite-era migration `0030`, now part of the `0001_baseline` Postgres schema; the live `0030` is `0030_tenant_ingress_keys`) + `Repository` accessors (`appendSessionEvents` /
   `sessionEventsAfterSeq`, over `CaptureEvent`, idempotent batch append and an
   exclusive after-seq cursor) are done and live-Postgres tested
   (`docs/session-events-store.md`, `tests/session_events_tests.l`). The

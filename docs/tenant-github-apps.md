@@ -70,6 +70,12 @@ Owner or admin of the organisation only (a plain member gets 403, a non-member 4
   The id must be a valid App id and the key a PEM RSA key that signs and verifies a test
   JWT (`CloudAgents.GitHubApp.selfCheck`, the same check the startup banner uses); at most
   8 KiB. Replaces any existing App. The response is the status above.
+  **All four fields are required.** `requireTokens` and `strictIsolation` have no default on
+  purpose: a body that omits either is a `400` (the JSON decode fails), so a re-POST can never
+  silently turn isolation or the token requirement off. A client written before
+  `strictIsolation` existed must add it (`false` keeps the old behaviour). Note that
+  `strictIsolation` alone stops the platform App being tried; a tenant still falls back to the
+  vault `GITHUB_TOKEN` unless `requireTokens` is also `true`.
 - `DELETE /api/orgs/{id}/github-app`: removes it (runs then use the platform App or the
   vault token).
 
