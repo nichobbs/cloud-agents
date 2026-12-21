@@ -288,7 +288,17 @@ printf 'install tool=%s sub=%s dur_ms=%s rc=%s dir=%s\n' \
 n="$(wc -l < "$log" 2>/dev/null || echo 0)"
 case "$n" in ''|*[!0-9]*) n=0 ;; esac
 if [ "$n" -gt 2000 ]; then
-    tail -n 1000 "$log" > "$log.$$" 2>/dev/null && mv -f "$log.$$" "$log" 2>/dev/null || rm -f "$log.$$"
+    if tail -n 1000 "$log" > "$log.$$" 2>/dev/null && mv -f "$log.$$" "$log" 2>/dev/null; then
+        # Keep the report's position pointing at the same line: the first
+        # n-1000 lines are gone, so it moves back by that much (not below 0).
+        mark="$(cat "$log.reported" 2>/dev/null || echo 0)"
+        case "$mark" in ''|*[!0-9]*) mark=0 ;; esac
+        mark=$((mark - (n - 1000)))
+        [ "$mark" -ge 0 ] || mark=0
+        echo "$mark" > "$log.reported" 2>/dev/null || true
+    else
+        rm -f "$log.$$"
+    fi
 fi
 exit "$rc"
 WRAPPER

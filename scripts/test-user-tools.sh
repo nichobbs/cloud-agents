@@ -197,11 +197,14 @@ check "wrapper: TERM reaches the real tool"      [ "$alive" -eq 0 ]
 LOG3="$H3/.cache/cloud-agents/timing.log"
 check "wrapper: interrupted run still logged"    grep -q "tool=npm sub=install" "$LOG3"
 for i in $(seq 1 2100); do echo "install tool=npm sub=ci dur_ms=1 rc=0 dir=x" >> "$LOG3"; done
+echo $(( $(wc -l < "$LOG3") - 50 )) > "$LOG3.reported"   # 50 unreported, 51 once the wrapper logs its own run
 printf '#!/bin/sh\nexit 0\n' > "$BIN3/npm"
 env -i PATH="$BIN3:/usr/bin:/bin" HOME="$H3" bash --norc --noprofile -c 'source "$0"; cloud_agents_install_timing_env; npm install' "$HELPER" < /dev/null > /dev/null 2>&1
 check "log: bounded after growth"                [ "$(wc -l < "$LOG3")" -le 1100 ]
+check "log: report position follows the trim"    [ "$(cat "$LOG3.reported")" -le "$(wc -l < "$LOG3")" ]
 rep2="$(env -i PATH="/usr/bin:/bin" HOME="$H3" bash --norc --noprofile -c 'source "$0"; cloud_agents_timing_report t' "$HELPER" 2>&1 < /dev/null)"
-check "report: says when lines were not shown"   grep -q "more install lines not shown" <<< "$rep2"
+check "report: says when lines were not shown"   grep -q "1 more install lines not shown" <<< "$rep2"
+check "report: shows only the unreported lines"  [ "$(grep -c 'previous run: install tool=' <<< "$rep2")" -eq 50 ]
 echo 99999 > "$LOG3.reported"
 rep3="$(env -i PATH="/usr/bin:/bin" HOME="$H3" bash --norc --noprofile -c 'source "$0"; cloud_agents_timing_report t' "$HELPER" 2>&1 < /dev/null)"
 check "report: recovers when the log shrank"     grep -q "previous run: install tool=" <<< "$rep3"
