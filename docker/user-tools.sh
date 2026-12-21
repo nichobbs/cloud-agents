@@ -146,7 +146,8 @@ _cloud_agents_setup_script_body() {
 # stderr style so they land in the container log:
 #
 # 1. cloud_agents_phase LABEL NAME: seconds since the container started (the
-#    age of PID 1, which the entrypoint keeps across its `runuser` re-exec) and
+#    age of PID 1 from its start tick; the entrypoint keeps it across its
+#    `runuser` re-exec) and
 #    since the previous phase, e.g. `entrypoint: phase=repo_ready since_start=9s
 #    since_prev=8s`. Compare repo_ready (clone), tools_ready (setup script) and
 #    agent_start to see how much of a start is the platform's own.
@@ -173,12 +174,34 @@ _cloud_agents_now_ms() {
     esac
 }
 
+# Seconds since process $1 started, from its start tick in /proc/PID/stat and
+# the system uptime (the mtime of /proc/PID is when the inode was first read,
+# not when the process began). Prints nothing when it cannot tell.
+_cloud_agents_process_age() {
+    local pid="${1:-1}" stat rest ticks hz up
+    stat="$(cat "/proc/$pid/stat" 2>/dev/null)" || return 0
+    # The command name is parenthesised and may hold spaces: drop through the
+    # last ")" so the remaining fields count from 3 (state).
+    rest="${stat##*) }"
+    ticks="$(printf '%s' "$rest" | awk '{print $20}')"
+    hz="$(getconf CLK_TCK 2>/dev/null || echo 100)"
+    up="$(awk '{print int($1)}' /proc/uptime 2>/dev/null)"
+    case "$ticks$hz$up" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$hz" -gt 0 ] || return 0
+    echo $((up - ticks / hz))
+}
+
 cloud_agents_phase() {
     [ "${CLOUD_AGENTS_TIMING:-1}" = "0" ] && return 0
-    local label="${1:-entrypoint}" name="${2:-phase}" now start since_start since_prev
+    local label="${1:-entrypoint}" name="${2:-phase}" now age start since_start since_prev
     now="$(date +%s)"
-    start="$(stat -c %Y /proc/1 2>/dev/null || true)"
-    case "$start" in ''|*[!0-9]*) start="${CLOUD_AGENTS_PHASE_FIRST:-$now}" ;; esac
+    # PID 1 is the container's first process (the entrypoint keeps it across
+    # its runuser re-exec). CLOUD_AGENTS_PHASE_PID exists for the tests.
+    age="$(_cloud_agents_process_age "${CLOUD_AGENTS_PHASE_PID:-1}")"
+    case "$age" in
+        ''|*[!0-9]*) start="${CLOUD_AGENTS_PHASE_FIRST:-$now}" ;;
+        *) start=$((now - age)) ;;
+    esac
     CLOUD_AGENTS_PHASE_FIRST="${CLOUD_AGENTS_PHASE_FIRST:-$now}"
     since_start=$((now - start))
     since_prev=$((now - ${CLOUD_AGENTS_PHASE_PREV:-$start}))
@@ -235,8 +258,20 @@ if [ "$timed" = 0 ]; then
 fi
 ns="$(date +%s%N 2>/dev/null || true)"
 case "$ns" in ''|*[!0-9]*) t0=$(( $(date +%s) * 1000 )) ;; *) t0=$(( ns / 1000000 )) ;; esac
+# Run the tool in the background so a TERM/INT/HUP sent to this wrapper (a
+# cancel, a freeze, a timeout) reaches it instead of orphaning it. Stdin is
+# passed on explicitly: without it a background job reads /dev/null.
+"$real" "$@" <&0 &
+child=$!
+trap 'kill -TERM "$child" 2>/dev/null' TERM INT HUP
 rc=0
-"$real" "$@" || rc=$?
+wait "$child" || rc=$?
+# A trapped signal makes the first wait return early; wait for the real exit.
+if kill -0 "$child" 2>/dev/null; then
+    rc=0
+    wait "$child" || rc=$?
+fi
+trap - TERM INT HUP
 ns="$(date +%s%N 2>/dev/null || true)"
 case "$ns" in ''|*[!0-9]*) t1=$(( $(date +%s) * 1000 )) ;; *) t1=$(( ns / 1000000 )) ;; esac
 if [ -d /workspace/.claude ]; then
@@ -248,6 +283,13 @@ fi
 # Names and a duration only: never the arguments, which can carry tokens.
 printf 'install tool=%s sub=%s dur_ms=%s rc=%s dir=%s\n' \
     "$tool" "${sub:-none}" $((t1 - t0)) "$rc" "$(basename "$PWD")" >> "$log" 2>/dev/null || true
+# Bound the log: past 2000 lines keep the newest 1000 (best effort; a racing
+# writer can lose a line, which is fine for statistics).
+n="$(wc -l < "$log" 2>/dev/null || echo 0)"
+case "$n" in ''|*[!0-9]*) n=0 ;; esac
+if [ "$n" -gt 2000 ]; then
+    tail -n 1000 "$log" > "$log.$$" 2>/dev/null && mv -f "$log.$$" "$log" 2>/dev/null || rm -f "$log.$$"
+fi
 exit "$rc"
 WRAPPER
     chmod 755 "$tmp" 2>/dev/null || { rm -f "$tmp"; return 0; }
@@ -276,6 +318,9 @@ cloud_agents_timing_report() {
     case "$seen" in ''|*[!0-9]*) seen=0 ;; esac
     total="$(wc -l < "$log" 2>/dev/null || echo 0)"
     case "$total" in ''|*[!0-9]*) total=0 ;; esac
+    # The log is trimmed when it grows large: a mark past the end means lines
+    # were dropped, so start again from the top.
+    [ "$seen" -le "$total" ] || seen=0
     [ "$total" -gt "$seen" ] || return 0
     lines="$(tail -n +$((seen + 1)) "$log" | head -n 50)"
     printf '%s\n' "$lines" | while IFS= read -r line; do
@@ -284,6 +329,9 @@ cloud_agents_timing_report() {
     printf '%s\n' "$lines" | awk -v l="$label" '
         { for (i = 1; i <= NF; i++) if ($i ~ /^dur_ms=/) { split($i, a, "="); sum += a[2]; n++ } }
         END { if (n > 0) printf "%s: previous run: installs=%d total_dur_ms=%d\n", l, n, sum }' >&2 || true
-    echo $((seen + $(printf '%s\n' "$lines" | wc -l))) > "$mark" 2>/dev/null || true
+    if [ $((total - seen)) -gt 50 ]; then
+        echo "$label: previous run: $((total - seen - 50)) more install lines not shown (see $log)" >&2
+    fi
+    echo "$total" > "$mark" 2>/dev/null || true
     return 0
 }
