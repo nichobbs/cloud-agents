@@ -172,6 +172,43 @@ check "timing: phases report start and delta"    [ "$(grep -c '^t: phase=[ab] si
 H2="$WORK/home-timing-off"; mkdir -p "$H2"
 off="$(env -i PATH="$BIN:/usr/bin:/bin" HOME="$H2" CLOUD_AGENTS_TIMING=0 bash --norc --noprofile -c 'source "$0"; cloud_agents_install_timing_env; cloud_agents_phase t a; command -v npm' "$HELPER" 2>&1 < /dev/null)"
 check "timing: CLOUD_AGENTS_TIMING=0 installs nothing" [ "$off" = "$BIN/npm" ]
+# 9. since_start is the process's age, not an inode time (#1506).
+sleep 60 & old=$!
+sleep 3
+age="$(env -i PATH="/usr/bin:/bin" HOME="$H" CLOUD_AGENTS_PHASE_PID="$old" bash --norc --noprofile -c 'source "$0"; cloud_agents_phase t a' "$HELPER" 2>&1 < /dev/null | sed -n 's/.*since_start=\([0-9]*\)s.*/\1/p')"
+kill "$old" 2>/dev/null || true
+check "timing: since_start is the process age"   [ -n "$age" ] && [ "$age" -ge 3 ] && [ "$age" -le 8 ]
+
+# 10. The wrapper forwards stdin and signals, and its log is bounded (#1507, #1508).
+H3="$WORK/home-timing3"; BIN3="$WORK/fakebin3"; mkdir -p "$H3" "$BIN3"
+printf '#!/bin/sh\ncat\n' > "$BIN3/npm"; chmod +x "$BIN3/npm"
+got="$(printf 'piped-input\n' | env -i PATH="$BIN3:/usr/bin:/bin" HOME="$H3" bash --norc --noprofile -c 'source "$0"; cloud_agents_install_timing_env; npm install' "$HELPER" 2>&1)"
+check "wrapper: stdin reaches the real tool"     [ "$got" = "piped-input" ]
+printf '#!/bin/sh\necho $$ > "$PIDFILE"\nexec sleep 60\n' > "$BIN3/npm"; chmod +x "$BIN3/npm"
+env -i PATH="$BIN3:/usr/bin:/bin" HOME="$H3" PIDFILE="$WORK/npm.pid" "$H3/.cache/cloud-agents/shims/npm" install < /dev/null > /dev/null 2>&1 &
+wpid=$!
+for _ in 1 2 3 4 5 6 7 8 9 10; do [ -s "$WORK/npm.pid" ] && break; sleep 0.3; done
+kill -TERM "$wpid" 2>/dev/null || true
+sleep 1
+real="$(cat "$WORK/npm.pid" 2>/dev/null || echo 0)"
+if kill -0 "$real" 2>/dev/null; then alive=1; else alive=0; fi
+kill "$real" 2>/dev/null || true; wait "$wpid" 2>/dev/null || true
+check "wrapper: TERM reaches the real tool"      [ "$alive" -eq 0 ]
+LOG3="$H3/.cache/cloud-agents/timing.log"
+check "wrapper: interrupted run still logged"    grep -q "tool=npm sub=install" "$LOG3"
+for i in $(seq 1 2100); do echo "install tool=npm sub=ci dur_ms=1 rc=0 dir=x" >> "$LOG3"; done
+echo $(( $(wc -l < "$LOG3") - 50 )) > "$LOG3.reported"   # 50 unreported, 51 once the wrapper logs its own run
+printf '#!/bin/sh\nexit 0\n' > "$BIN3/npm"
+env -i PATH="$BIN3:/usr/bin:/bin" HOME="$H3" bash --norc --noprofile -c 'source "$0"; cloud_agents_install_timing_env; npm install' "$HELPER" < /dev/null > /dev/null 2>&1
+check "log: bounded after growth"                [ "$(wc -l < "$LOG3")" -le 1100 ]
+check "log: report position follows the trim"    [ "$(cat "$LOG3.reported")" -le "$(wc -l < "$LOG3")" ]
+rep2="$(env -i PATH="/usr/bin:/bin" HOME="$H3" bash --norc --noprofile -c 'source "$0"; cloud_agents_timing_report t' "$HELPER" 2>&1 < /dev/null)"
+check "report: says when lines were not shown"   grep -q "1 more install lines not shown" <<< "$rep2"
+check "report: shows only the unreported lines"  [ "$(grep -c 'previous run: install tool=' <<< "$rep2")" -eq 50 ]
+echo 99999 > "$LOG3.reported"
+rep3="$(env -i PATH="/usr/bin:/bin" HOME="$H3" bash --norc --noprofile -c 'source "$0"; cloud_agents_timing_report t' "$HELPER" 2>&1 < /dev/null)"
+check "report: recovers when the log shrank"     grep -q "previous run: install tool=" <<< "$rep3"
+
 for f in entrypoint.sh entrypoint-codex.sh entrypoint-gemini.sh entrypoint-opencode.sh entrypoint-antigravity.sh; do
   check "wired: $f installs the timing env"      grep -qx 'cloud_agents_install_timing_env' "$REPO_ROOT/docker/$f"
   check "wired: $f reports phases"               grep -q '^cloud_agents_phase ".*" tools_ready$' "$REPO_ROOT/docker/$f"
