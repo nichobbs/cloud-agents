@@ -216,8 +216,12 @@ trap '[ -z "$agy_pid" ] || kill -TERM "$agy_pid" 2>/dev/null; exit 143' TERM INT
 # docs/tool-installs.md). Neither can block the prompt run.
 # shellcheck source=user-tools.sh
 source /usr/local/bin/user-tools.sh
+cloud_agents_phase "entrypoint-antigravity" prepared
+cloud_agents_timing_report "entrypoint-antigravity"
 cloud_agents_user_tools_env
+cloud_agents_install_timing_env
 cloud_agents_run_setup_script "entrypoint-antigravity"
+cloud_agents_phase "entrypoint-antigravity" tools_ready
 
 # Register (or strip) the cloud-agents MCP callback shim in
 # ~/.gemini/config/mcp_config.json, the file agy reads MCP servers from.

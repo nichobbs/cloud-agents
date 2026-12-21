@@ -149,6 +149,34 @@ for f in Dockerfile Dockerfile.codex Dockerfile.gemini Dockerfile.opencode Docke
   check "image: $f ships user-tools.sh"         grep -qx 'COPY docker/user-tools.sh /usr/local/bin/user-tools.sh' "$REPO_ROOT/docker/$f"
 done
 
+# 8. Timing: install wrappers and the previous-run report.
+H="$WORK/home-timing"; BIN="$WORK/fakebin"; mkdir -p "$H" "$BIN"
+printf '#!/bin/sh\necho "fake-npm $*"; exit "${FAKE_RC:-0}"\n' > "$BIN/npm"; chmod +x "$BIN/npm"
+tcase() { env -i PATH="$BIN:/usr/bin:/bin" HOME="$H" "$@" bash --norc --noprofile -c "$SCRIPT" "$HELPER" 2>&1 < /dev/null; }
+SCRIPT='set -euo pipefail; source "$0"; cloud_agents_install_timing_env; npm install secret-token-arg; rc=0; FAKE_RC=3 npm ci || rc=$?; echo "rc=$rc"; npm run build; command -v npm'
+out="$(tcase)"
+check "timing: wrapper runs the real tool"       grep -q "fake-npm install secret-token-arg" <<< "$out"
+check "timing: wrapper keeps the exit status"    grep -qx "rc=3" <<< "$out"
+check "timing: wrapper is first on PATH"         grep -qx "$H/.cache/cloud-agents/shims/npm" <<< "$out"
+LOG="$H/.cache/cloud-agents/timing.log"
+check "timing: two installs logged"              [ "$(wc -l < "$LOG")" -eq 2 ]
+check "timing: non-install not logged"           [ "$(grep -c "sub=run" "$LOG")" -eq 0 ]
+check "timing: log has tool, sub, rc"            grep -q "^install tool=npm sub=ci dur_ms=[0-9]* rc=3 " "$LOG"
+check "timing: arguments are never logged"       [ "$(grep -c "secret-token-arg" "$LOG")" -eq 0 ]
+rep="$(env -i PATH="$BIN:/usr/bin:/bin" HOME="$H" bash --norc --noprofile -c 'source "$0"; cloud_agents_timing_report t; cloud_agents_timing_report t' "$HELPER" 2>&1 < /dev/null)"
+check "timing: report lists each install"        [ "$(grep -c 'previous run: install tool=' <<< "$rep")" -eq 2 ]
+check "timing: report totals"                    grep -q "previous run: installs=2 total_dur_ms=" <<< "$rep"
+check "timing: report prints each line once"     [ "$(grep -c 'previous run: installs=' <<< "$rep")" -eq 1 ]
+ph="$(env -i PATH="/usr/bin:/bin" HOME="$H" bash --norc --noprofile -c 'source "$0"; cloud_agents_phase t a; cloud_agents_phase t b' "$HELPER" 2>&1 < /dev/null)"
+check "timing: phases report start and delta"    [ "$(grep -c '^t: phase=[ab] since_start=[0-9]*s since_prev=[0-9]*s$' <<< "$ph")" -eq 2 ]
+H2="$WORK/home-timing-off"; mkdir -p "$H2"
+off="$(env -i PATH="$BIN:/usr/bin:/bin" HOME="$H2" CLOUD_AGENTS_TIMING=0 bash --norc --noprofile -c 'source "$0"; cloud_agents_install_timing_env; cloud_agents_phase t a; command -v npm' "$HELPER" 2>&1 < /dev/null)"
+check "timing: CLOUD_AGENTS_TIMING=0 installs nothing" [ "$off" = "$BIN/npm" ]
+for f in entrypoint.sh entrypoint-codex.sh entrypoint-gemini.sh entrypoint-opencode.sh entrypoint-antigravity.sh; do
+  check "wired: $f installs the timing env"      grep -qx 'cloud_agents_install_timing_env' "$REPO_ROOT/docker/$f"
+  check "wired: $f reports phases"               grep -q '^cloud_agents_phase ".*" tools_ready$' "$REPO_ROOT/docker/$f"
+done
+
 if [ "$fails" -gt 0 ]; then
   echo "test-user-tools: $fails check(s) failed" >&2
   exit 1
