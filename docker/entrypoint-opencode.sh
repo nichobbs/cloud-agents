@@ -211,8 +211,12 @@ create-fallback-branch.sh "entrypoint-opencode" "${HARNESS}" "${BRANCH}" "${SESS
 # docs/tool-installs.md). Neither can block the prompt run.
 # shellcheck source=user-tools.sh
 source /usr/local/bin/user-tools.sh
+cloud_agents_phase "entrypoint-opencode" prepared
+cloud_agents_timing_report "entrypoint-opencode"
 cloud_agents_user_tools_env
+cloud_agents_install_timing_env
 cloud_agents_run_setup_script "entrypoint-opencode"
+cloud_agents_phase "entrypoint-opencode" tools_ready
 
 # Register (or strip) the cloud-agents MCP callback shim in opencode.json,
 # reconciled every message — gives OpenCode the ledger_*/report_progress/...

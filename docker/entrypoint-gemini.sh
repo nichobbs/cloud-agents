@@ -264,8 +264,12 @@ trap '[ -z "$gemini_pid" ] || kill -TERM "$gemini_pid" 2>/dev/null; gemini_wait_
 # docs/tool-installs.md). Neither can block the prompt run.
 # shellcheck source=user-tools.sh
 source /usr/local/bin/user-tools.sh
+cloud_agents_phase "entrypoint-gemini" prepared
+cloud_agents_timing_report "entrypoint-gemini"
 cloud_agents_user_tools_env
+cloud_agents_install_timing_env
 cloud_agents_run_setup_script "entrypoint-gemini"
+cloud_agents_phase "entrypoint-gemini" tools_ready
 
 # Register (or strip) the cloud-agents MCP callback shim in
 # .gemini/settings.json, reconciled every message — gives Gemini CLI the
