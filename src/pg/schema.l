@@ -80,12 +80,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0027_run_model_tokens", statements = runModelTokenStatements()),
     PgMigration(version = "0028_model_caps", statements = modelCapStatements()),
     PgMigration(version = "0029_handoff_token_org_model", statements = handoffTokenOrgModelStatements()),
-    PgMigration(version = "0030_tenant_ingress_keys", statements = tenantIngressKeyStatements())
+    PgMigration(version = "0030_tenant_ingress_keys", statements = tenantIngressKeyStatements()),
+    PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0030_tenant_ingress_keys"
+  return "0031_tenant_platform_mint_keys"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1042,6 +1043,17 @@ func graphIngestTokenStatements(): slice[String] {
 func tenantIngressKeyStatements(): slice[String] {
   return tenantTable(
     "tenant_ingress_keys",
+    "value_encrypted text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), " +
+      "PRIMARY KEY (tenant_id)"
+  )
+}
+
+/// 0031: a per-tenant platform `mint` key (docs/runner-credentials.md "Platform-minted tokens"). One row per
+/// tenant; the bearer is encrypted at rest and never read back by an endpoint, only decrypted to ask the
+/// platform for a run's repository token.
+func tenantPlatformMintKeyStatements(): slice[String] {
+  return tenantTable(
+    "tenant_platform_mint_keys",
     "value_encrypted text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), " +
       "PRIMARY KEY (tenant_id)"
   )

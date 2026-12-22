@@ -185,7 +185,7 @@ test "migration 0025 creates the table with forced row-level security, a composi
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0030_tenant_ingress_keys", "0030 is the latest migration")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0031_tenant_platform_mint_keys", "0031 is the latest migration")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0025_tenant_model_credentials'"), "1", "recorded once")
   assertEqual(
     ownerScalar("SELECT (relrowsecurity AND relforcerowsecurity)::text AS v FROM pg_class WHERE oid = 'public.tenant_model_credentials'::regclass"),
