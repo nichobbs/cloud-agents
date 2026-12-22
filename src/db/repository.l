@@ -25,6 +25,7 @@ import CloudAgents.PgStore
 import CloudAgents.PgStore.Credentials
 import CloudAgents.PgStore.GraphIngest
 import CloudAgents.PgStore.IngressKeys
+import CloudAgents.PgStore.PlatformMintKeys
 import CloudAgents.PgStore.Interactive
 import CloudAgents.PgStore.Jobs
 import CloudAgents.PgStore.Library
@@ -2657,6 +2658,27 @@ pub func tenantIngressKeyStatus(sc: in CloudAgents.Pg.TenantScope): Result[Optio
 /// The tenant's decrypted ingress key, for the run start path only; `None` when unset.
 pub func tenantIngressKey(sc: in CloudAgents.Pg.TenantScope): Result[Option[String], CredentialError] {
   return CloudAgents.PgStore.IngressKeys.tenantIngressKey(sc)
+}
+
+// ─── Per-tenant platform mint key (docs/runner-credentials.md "Platform-minted tokens") ──────────────────
+/// Store (or replace) the tenant's platform mint key, encrypted at rest.
+pub func putTenantPlatformMintKey(key: in String, sc: in CloudAgents.Pg.TenantScope): Result[Unit, CredentialError] {
+  return CloudAgents.PgStore.PlatformMintKeys.putTenantPlatformMintKey(key, sc)
+}
+
+/// Remove the tenant's platform mint key; rows affected (0 = none stored).
+pub func deleteTenantPlatformMintKey(sc: in CloudAgents.Pg.TenantScope): Result[Int, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.PlatformMintKeys.deleteTenantPlatformMintKey(sc)
+}
+
+/// `Some(updatedAt epoch-ms text)` when a key is stored, else `None`. Never decrypts.
+pub func tenantPlatformMintKeyStatus(sc: in CloudAgents.Pg.TenantScope): Result[Option[String], CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.PlatformMintKeys.tenantPlatformMintKeyStatus(sc)
+}
+
+/// The tenant's decrypted platform mint key, for the run start path only; `None` when unset.
+pub func tenantPlatformMintKey(sc: in CloudAgents.Pg.TenantScope): Result[Option[String], CredentialError] {
+  return CloudAgents.PgStore.PlatformMintKeys.tenantPlatformMintKey(sc)
 }
 
 // ─── Per-tenant GitHub App (docs/tenant-github-apps.md) ──────────────────────

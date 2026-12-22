@@ -1653,6 +1653,37 @@ impl Web.Handler for RouteClearIngressKey {
   }
 }
 
+record RouteGetPlatformMintKey {
+}
+
+impl Web.Handler for RouteGetPlatformMintKey {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.getPlatformMintKeyHandler(pparam(req, "oid")))
+  }
+}
+
+record RouteSetPlatformMintKey {
+}
+
+impl Web.Handler for RouteSetPlatformMintKey {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Orgs.SetPlatformMintKeyRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Orgs.setPlatformMintKeyHandler(pparam(req, "oid"), decoded))
+  }
+}
+
+record RouteClearPlatformMintKey {
+}
+
+impl Web.Handler for RouteClearPlatformMintKey {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.clearPlatformMintKeyHandler(pparam(req, "oid")))
+  }
+}
+
 record RouteGetGraphIngestToken {
 }
 
@@ -3708,6 +3739,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/orgs/{oid}/ingress-key", RouteGetIngressKey())
   router = Web.addPost(router, "/api/orgs/{oid}/ingress-key", RouteSetIngressKey())
   router = Web.addDelete(router, "/api/orgs/{oid}/ingress-key", RouteClearIngressKey())
+  router = Web.addGet(router, "/api/orgs/{oid}/platform-mint-key", RouteGetPlatformMintKey())
+  router = Web.addPost(router, "/api/orgs/{oid}/platform-mint-key", RouteSetPlatformMintKey())
+  router = Web.addDelete(router, "/api/orgs/{oid}/platform-mint-key", RouteClearPlatformMintKey())
   router = Web.addGet(router, "/api/orgs/{oid}/github-app", RouteGetGithubApp())
   router = Web.addPost(router, "/api/orgs/{oid}/github-app", RouteSetGithubApp())
   router = Web.addDelete(router, "/api/orgs/{oid}/github-app", RouteClearGithubApp())

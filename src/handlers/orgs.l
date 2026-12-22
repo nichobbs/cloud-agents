@@ -20,6 +20,7 @@ import CloudAgents.GitHubApp
 import CloudAgents.PgStore.TenantGithubApps
 import CloudAgents.RunnerCredentials
 import CloudAgents.IngressRegistry
+import CloudAgents.PlatformMint
 
 @generate(Json)
 pub record CreateOrgRequest {
@@ -44,6 +45,11 @@ pub record SetGraphIngestTokenRequest {
 
 @generate(Json)
 pub record SetIngressKeyRequest {
+  pub key: String
+}
+
+@generate(Json)
+pub record SetPlatformMintKeyRequest {
   pub key: String
 }
 
@@ -429,6 +435,77 @@ pub func clearIngressKeyHandler(orgId: in String): Result[String, Web.ApiError] 
     }
     case Err(e) -> {
       println("ERROR: ingress key clear: " + CloudAgents.Db.dbErrorMessage(e))
+      Err(Web.internalError("database unavailable"))
+    }
+  }
+}
+
+// ─── The organisation's platform mint key (docs/runner-credentials.md "Platform-minted tokens") ──────
+/// The scope an owner/admin acts under on `orgId`'s platform mint key, recording a refusal as `action`.
+func platformMintKeyScope(orgId: in String, action: in CloudAgents.Audit.Action): Result[CloudAgents.Pg.TenantScope, Web.ApiError] {
+  val userId = CloudAgents.Auth.currentUserId()
+  match CloudAgents.PgStore.Orgs.requirePlatformMintKeyManager(userId, orgId) {
+    case Ok(_) -> ()
+    case Err(f) -> {
+      auditRefusal(orgId, action, "org:" + orgId, f)
+      return Err(apiErrorOf(f))
+    }
+  }
+  return Ok(value = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId))
+}
+
+/// `GET /api/orgs/{id}/platform-mint-key`: whether a key is set, and whether the deployment has a platform to
+/// ask at all (`CLOUD_AGENTS_PLATFORM_URL`). Owner/admin only. The key itself is never returned.
+pub func getPlatformMintKeyHandler(orgId: in String): Result[String, Web.ApiError] {
+  val userId = CloudAgents.Auth.currentUserId()
+  match CloudAgents.PgStore.Orgs.requirePlatformMintKeyManager(userId, orgId) {
+    case Ok(_) -> ()
+    case Err(f) -> return Err(apiErrorOf(f))
+  }
+  val sc = CloudAgents.Scope.TenantScope(tenantId = orgId, userId = userId)
+  val active = CloudAgents.PlatformMint.configuredUrl().length.toInt() > 0
+  return match CloudAgents.Repository.tenantPlatformMintKeyStatus(sc) {
+    case Ok(Some(t)) -> Ok(value = "{\"configured\":true,\"updatedAt\":" + str(t) + ",\"platformEnabled\":" + boolJson(active) + "}")
+    case Ok(None) -> Ok(value = "{\"configured\":false,\"platformEnabled\":" + boolJson(active) + "}")
+    case Err(e) -> {
+      println("ERROR: platform mint key status: " + CloudAgents.Db.dbErrorMessage(e))
+      Err(Web.internalError("database unavailable"))
+    }
+  }
+}
+
+/// `POST /api/orgs/{id}/platform-mint-key`: set or replace the key (encrypted at rest). Owner/admin only; the
+/// response never echoes it.
+pub func setPlatformMintKeyHandler(orgId: in String, req: in SetPlatformMintKeyRequest): Result[String, Web.ApiError] {
+  val sc = platformMintKeyScope(orgId, CloudAgents.Audit.ActPlatformMintKeySet)?
+  val key = req.key.trim()
+  if key.length == 0 {
+    return Err(Web.badRequest("key is required"))
+  }
+  if not CloudAgents.PlatformMint.isValidKey(key) {
+    return Err(Web.badRequest("key must be 1 to 4096 printable ASCII characters with no whitespace"))
+  }
+  match CloudAgents.Repository.putTenantPlatformMintKey(key, sc) {
+    case Ok(_) -> ()
+    case Err(e) -> {
+      println("ERROR: platform mint key store: " + CloudAgents.Repository.credentialErrorMessage(e))
+      return Err(Web.internalError("failed to store the platform mint key"))
+    }
+  }
+  CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActPlatformMintKeySet, "org:" + orgId)
+  return getPlatformMintKeyHandler(orgId)
+}
+
+/// `DELETE /api/orgs/{id}/platform-mint-key`: clear it. Later runs skip the platform step.
+pub func clearPlatformMintKeyHandler(orgId: in String): Result[String, Web.ApiError] {
+  val sc = platformMintKeyScope(orgId, CloudAgents.Audit.ActPlatformMintKeyClear)?
+  return match CloudAgents.Repository.deleteTenantPlatformMintKey(sc) {
+    case Ok(_) -> {
+      CloudAgents.SecurityEvents.recordOrgOk(orgId, CloudAgents.Audit.ActPlatformMintKeyClear, "org:" + orgId)
+      Ok(value = okJson())
+    }
+    case Err(e) -> {
+      println("ERROR: platform mint key clear: " + CloudAgents.Db.dbErrorMessage(e))
       Err(Web.internalError("database unavailable"))
     }
   }
