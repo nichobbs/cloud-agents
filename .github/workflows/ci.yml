@@ -76,6 +76,7 @@ jobs:
             scripts/e2e-http.sh \
             scripts/test-rotation.sh \
             scripts/test-lyric-config-env.sh \
+            scripts/test-platform-mint.sh \
             scripts/test-reconcile-repos.sh \
             scripts/test-opencode-entrypoint.sh \
             scripts/test-codex-entrypoint.sh \
@@ -665,6 +666,12 @@ jobs:
       - name: Run cloud-agents-shim tests
         run: lyric test --manifest shim/lyric.toml
 
+      # The platform-mint client's real port against a local fake platform (docs/runner-credentials.md
+      # "Platform-minted tokens"): the bearer header, the status and body of a non-2xx, no redirect-follow,
+      # the timeout, the response cap and an unreachable address. The pure suite runs in the shards.
+      - name: Test the platform-mint real port
+        run: ./scripts/test-platform-mint.sh
+
       # Real end-to-end HTTP check against the built server (nichobbs/cloud-agents#442):
       # starts bin/CloudAgents.dll against the CI Postgres on a local port and curls a multi-param
       # route (/api/sessions/{id}/output/{offset}) plus the proxy routes — the
@@ -689,7 +696,7 @@ jobs:
           LYRIC_CONFIG_DB_CONNECTION_URL: postgres://cloudagents_app:app-ci@127.0.0.1:5432/cloudagents
           CLOUD_AGENTS_MIGRATE_DATABASE_URL: postgres://cloudagents_owner:owner-ci@127.0.0.1:5432/cloudagents
         run: |
-          psql "$CLOUD_AGENTS_MIGRATE_DATABASE_URL" -X -q -c "TRUNCATE credentials, github_oauth_refresh, tenant_graph_ingest_tokens, tenant_ingress_keys, web_sessions"
+          psql "$CLOUD_AGENTS_MIGRATE_DATABASE_URL" -X -q -c "TRUNCATE credentials, github_oauth_refresh, tenant_graph_ingest_tokens, tenant_ingress_keys, tenant_platform_mint_keys, web_sessions"
           ./scripts/test-rotation.sh
 
       # LYRIC_CONFIG_* env-var-to-config-block wiring, end to end

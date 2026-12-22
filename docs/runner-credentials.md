@@ -700,6 +700,32 @@ lives) or calls a minting endpoint on cloud-agents (one place, one more authenti
 route). This change keeps minting a library inside the API process and exposes no
 endpoint for it.
 
+## Platform-minted tokens (testamur#371, second half)
+
+The decision above was settled the other way: the testamur platform holds a separate **runner App** and mints a run's
+repository token on request (`POST /api/runner-tokens`, testamur `docs/specs/runner-tokens.md`, ADR-0044), so cloud-agents
+need not hold any App key. A tenant opts in by storing a platform key of the `mint` scope
+(`/api/orgs/{id}/platform-mint-key`, table `tenant_platform_mint_keys`, migration `0031`, encrypted, a `Reencrypt.targets` entry,
+audit `platform_mint_key_set`/`_clear`, never returned or logged; owner or admin only), and the deployment points at the platform
+with `CLOUD_AGENTS_PLATFORM_URL`.
+
+**Built so far (the client and the key):** `CloudAgents.PlatformMint` asks the route for one token restricted to the session's
+repositories and one of the platform's three fixed profiles (`run`, `read`, `push`, chosen from the permission object the
+broker already computes; any other set has no profile and skips the platform). The answer is decided by the body's `error`
+code, never the bare status: `404` with `not_covered` and `503` with `unavailable` (or a transport failure or timeout) let the
+broker try the next source; a `404` or `503` without that exact body (a wrong address, a proxy) and every other answer
+(`401`/`403` for a revoked or wrong-scope key, `429`, `502 mint_failed`, a reply that does not check out) refuse the run with a
+fixed message. A `2xx` reply is checked (token, an expiry within the hour, digits for the installation, exactly the requested
+repositories) and a token that will not be used is revoked at GitHub with the token itself. The real port is one bounded
+synchronous POST (5 s including the body, a 64 KiB response cap, redirects off) that reports the status and body of any reply.
+
+**Not wired yet:** the broker's selection order (tenant App, then the platform, then cloud-agents' own App, then the vault token
+unless `requireTokens`), the `platform_token` grant source, renewal through the platform, and the run start path. Until they
+land, setting the key or `CLOUD_AGENTS_PLATFORM_URL` changes no run.
+
+**Accepted risk (spec section 7).** Outside `requireTokens`, making the platform unreachable can push a run from a per-run token
+to the vault `GITHUB_TOKEN`; the mitigation is `requireTokens`, which turns the fall-through into a refusal.
+
 ## Where the code is
 
 `CloudAgents.RunnerCredentials` (pure: repositories, permissions, request body, JWT claims,

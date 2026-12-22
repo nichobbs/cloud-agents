@@ -26,7 +26,7 @@ class H(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n).decode()
         if self.path == "/ok":
-            self.reply(200, json.dumps({"echoAuth": self.headers.get("Authorization", ""), "echoBody": body}))
+            self.reply(200, json.dumps({"echoAuth": self.headers.get("Authorization", ""), "echoBody": body}, separators=(",", ":")))
         elif self.path == "/not_covered":
             self.reply(404, '{"error":"not_covered"}')
         elif self.path == "/unavailable":

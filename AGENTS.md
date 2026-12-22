@@ -509,6 +509,15 @@ entrypoint unsets the variable. The key is infrastructure like the callback toke
 by a profile; a stored key that cannot be read refuses the run. `registry.npmjs.org` stays on the egress allowlist until the proxy is
 deployed, so until then the proxy is advisory. `CloudAgents.IngressRegistry` is pure; `scripts/test-ingress-registry.sh` is the offline test.
 
+**Platform-minted runner tokens** (`docs/runner-credentials.md` "Platform-minted tokens", testamur ADR-0044; **inert until the broker and
+start path use it**): a tenant stores a `mint`-scope platform key (`/api/orgs/{id}/platform-mint-key`, table `tenant_platform_mint_keys`,
+migration `0031`, encrypted, a `Reencrypt.targets` entry, audit `platform_mint_key_set`/`_clear`, never returned or logged) and
+`CLOUD_AGENTS_PLATFORM_URL` names the platform. `CloudAgents.PlatformMint` is the client: it decides the outcome by the reply body's
+`error` code (never the bare status), falls through only on `not_covered`/`unavailable`/a transport failure, refuses on anything else,
+checks a 2xx reply against the request and revokes a token it will not use. Its real port is a bounded synchronous `System.Net.Http`
+POST (the status and body of a non-2xx are needed, which `HttpWebRequest` hides); `scripts/test-platform-mint.sh` runs the real-port
+checks against `scripts/platform-mint-fake.py`. A new place that decrypts the key must be the run start path only.
+
 **Hand-off service token** (`docs/handoff-token.md`): an `rf_` organisation credential so Rangefinder can start and read
 sessions without a browser session or the operator token. Minted, listed and revoked by an org owner or admin (or the
 operator) under `/api/orgs/{id}/handoff-tokens` (`CloudAgents.HandoffHandlers`, `CloudAgents.PgStore.HandoffTokens`,
