@@ -48,6 +48,23 @@ impl PushAttempter for DockerPushAttempter {
         return unavailable(CloudAgents.HandoffPushQueue.appUnavailableCode, "the organisation's GitHub App could not be read, so nothing was pushed")
       }
     }
+    // A strict organisation never asks the platform, so its key is not read.
+    val strict = match tenantApp {
+      case Some(t) -> t.strictIsolation
+      case None -> false
+    }
+    var platform: Option[CloudAgents.RunnerBroker.PlatformAccess] = None
+    if not strict {
+      match CloudAgents.RunnerBroker.loadPlatformAccess(job.tenant) {
+        case Ok(x) -> {
+          platform = x
+        }
+        case Err(msg) -> {
+          println("WARNING: hand-off push of session " + job.sessionId + ": " + msg)
+          return unavailable(CloudAgents.HandoffPushQueue.appUnavailableCode, msg + ", so nothing was pushed")
+        }
+      }
+    }
     val appConfig = match CloudAgents.GitHubApp.configFromEnv() {
       case Ok(c) -> c
       case Err(msg) -> {
@@ -58,8 +75,8 @@ impl PushAttempter for DockerPushAttempter {
     val runner = CloudAgents.Docker.DockerPushRunner(
       sessionId = job.sessionId, harness = job.harness, userId = job.tenant.userId, profileId = job.profileId
     )
-    val result = CloudAgents.HandoffPushFlow.pushAndOpenDraftPr(
-      CloudAgents.GitHubApp.RealGitHubPort(), runner, tenantApp, appConfig, job.tenant, job.sessionId, job.runSeq, job.repoUrl, job.branch,
+    val result = CloudAgents.HandoffPushFlow.pushAndOpenDraftPrFrom(
+      CloudAgents.GitHubApp.RealGitHubPort(), runner, tenantApp, platform, appConfig, job.tenant, job.sessionId, job.runSeq, job.repoUrl, job.branch,
       CloudAgents.Repository.nowMillisLong() / 1000.toLong()
     )
     println(

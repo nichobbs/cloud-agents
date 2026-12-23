@@ -278,7 +278,7 @@ test "migration 0024 creates the queue with forced row-level security, state-col
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0031_tenant_platform_mint_keys", "0031 is the latest migration")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0032_platform_token_grants", "0031 is the latest migration")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0024_handoff_push_queue'", []), "1", "recorded once")
   assertEqual(
     ownerScalar("SELECT (relrowsecurity AND relforcerowsecurity)::text AS v FROM pg_class WHERE oid = 'public.handoff_push_queue'::regclass", []),

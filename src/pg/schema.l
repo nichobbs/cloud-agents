@@ -81,12 +81,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0028_model_caps", statements = modelCapStatements()),
     PgMigration(version = "0029_handoff_token_org_model", statements = handoffTokenOrgModelStatements()),
     PgMigration(version = "0030_tenant_ingress_keys", statements = tenantIngressKeyStatements()),
-    PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements())
+    PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements()),
+    PgMigration(version = "0032_platform_token_grants", statements = platformTokenGrantStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0031_tenant_platform_mint_keys"
+  return "0032_platform_token_grants"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1353,6 +1354,20 @@ func handoffPushGrantStatements(): slice[String] {
     "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_repo_source_check",
     "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
       "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret', 'app_token_renewal', 'handoff_push'))"
+  ]
+}
+
+/// Migration 0032: a grant row can record a token the platform minted (source `platform_token`) and a
+/// run that fell back to the vault token because the platform could not be reached
+/// (`app_fallback = 'platform_unavailable'`). Privileges are unchanged: INSERT and SELECT only.
+func platformTokenGrantStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_repo_source_check",
+    "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
+      "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret', 'app_token_renewal', 'handoff_push', 'platform_token'))",
+    "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_app_fallback_check",
+    "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_app_fallback_check " +
+      "CHECK (app_fallback IN ('', 'not_configured', 'no_installation', 'repos_not_covered', 'platform_unavailable'))"
   ]
 }
 

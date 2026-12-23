@@ -123,7 +123,7 @@ pub func pushDecision(
   if problem.length > 0 {
     return refused("bad_branch", "the session's branch is not a hand-off branch, so it is not pushed: " + problem)
   }
-  if baseRepoSource != "app_token" {
+  if not CloudAgents.RunnerCredentials.isAppTokenSource(baseRepoSource) {
     return refused(
       "no_app_token",
       "the run did not use a GitHub App token (it used the vault GITHUB_TOKEN, or none), so no push token is minted: the user's own token is never used to push"
