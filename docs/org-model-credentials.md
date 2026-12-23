@@ -482,6 +482,11 @@ reasoning from the above, not observed. **not verified** = said plainly.
 
 ##### Genuine Antigravity CLI (`agy`), investigated against 1.5.29
 
+The table records that investigation. The pin has since moved to **1.6.2**, and the vendor no longer publishes the musl
+builds it mentions (their manifests answer 404). Rechecked on 1.6.2 against a local stub: the entrypoint flags, the JSON
+output, resume by conversation id, `GEMINI_API_KEY` only, the single `:streamGenerateContent` request and what a cloned
+repository can run. Not rechecked against Google's real API.
+
 | # | Question | Finding | Level |
 |---|---|---|---|
 | 1 | Name and relation to the Gemini CLI | Product "Antigravity CLI", command `agy`. A separate Google product from the Gemini CLI (`@google/gemini-cli`, Apache-2.0, npm); Google's docs have a "Migrate from Gemini CLI" page and the Gemini CLI README says users were moved to it. The binary reports its own usage name `antigravity` and version `1.5.29`. | source, run |
@@ -543,16 +548,16 @@ token ends the run with a clear error.
 The author confirmed Google's terms for a build-time download. Built, with `gemini` and `antigravity` as separate
 images; the proxy itself (section 2.11.1 onwards) and the Lyric-side `pass_env`/variables are still to do.
 
-- **Pin and install.** `docker/antigravity-cli.pin` holds `version` and, per platform (`linux_amd64`, `linux_arm64`,
-  `linux_amd64_musl`, `linux_arm64_musl`), the SHA-512 and URL, taken from the vendor manifests. `install-harness-cli.sh
+- **Pin and install.** `docker/antigravity-cli.pin` holds `version` and, per platform (`linux_amd64`, `linux_arm64`;
+  glibc only, the vendor dropped its musl builds), the SHA-512 and URL, taken from the vendor manifests. `install-harness-cli.sh
   antigravity` reads the vendor manifest only as advice (a newer version is a warning; the same version with a different
   hash or URL is refused; an unreachable manifest falls back to the pin), downloads the pinned URL, verifies the SHA-512,
   requires the archive to hold exactly one member, installs `agy` to `/usr/local/bin`, and runs the flag check. The vendor
   `install.sh` was read, not run. There is no manifest date, so `HARNESS_CLI_MIN_AGE_DAYS` does not apply to it. A bump is
   deliberate: `install-harness-cli.sh --print-pin antigravity` prints the new pin lines to review and commit.
   `--fallback antigravity` prints the pinned version. The npm package named `antigravity-cli` is never used.
-  `AGY_CLI_DISABLE_AUTO_UPDATE=true` is set in the image and the entrypoint. All four pins (including both musl ones) were downloaded and their SHA-512 compared with the pin on
-  2026-12-13; `install-harness-cli.sh --verify-pin antigravity` repeats that for every platform without a build, and CI runs it
+  `AGY_CLI_DISABLE_AUTO_UPDATE=true` is set in the image and the entrypoint. Both pins were downloaded and their SHA-512 compared with the pin on
+  2026-12-23; `install-harness-cli.sh --verify-pin antigravity` repeats that for every platform without a build, and CI runs it
   (`antigravity-pin-verify`).
 - **Checker.** `check-harness-cli.sh antigravity` requires `--model --dangerously-skip-permissions --print
   --output-format --conversation --settings` (and the value `json`) in `agy --help`; the gemini list is unchanged.
@@ -569,7 +574,7 @@ images; the proxy itself (section 2.11.1 onwards) and the Lyric-side `pass_env`/
 - **Registration.** `register-callbacks-mcp.sh` and `inject-library.sh` write `~/.gemini/config/mcp_config.json`; skills
   go to `.agents/skills`, subagents to `.agents/agents` (without a `model` line). `agy mcp list` shows only the global
   file.
-- **Repository config.** Checked on 1.5.29 (`scripts/test-agy-repo-config.sh`): workspace settings and `.env` files do not
+- **Repository config.** Checked on 1.6.2 (`scripts/test-agy-repo-config.sh`): workspace settings and `.env` files do not
   change the provider or endpoint; workspace MCP, hooks and plugins run commands unprompted. `docker/repo-agy-trust.sh`
   moves them aside (`docs/runner-isolation.md`).
 - **Gemini CLI.** `entrypoint-gemini.sh` sets `GEMINI_CLI_TRUST_WORKSPACE=true`, pins
