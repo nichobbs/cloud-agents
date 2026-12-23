@@ -19,7 +19,7 @@
 #   --package / --fallback  print TOOL's package name / known-good version.
 #   --print-pin antigravity  print a new docker/antigravity-cli.pin from the
 #                  vendor's current manifests (the review step of a bump).
-#   --verify-pin antigravity  download EVERY archive the pin names (all four
+#   --verify-pin antigravity  download EVERY archive the pin names (both
 #                  platforms, not only this host's), check each SHA-512 and
 #                  that it holds exactly one member named antigravity, and,
 #                  where the vendor manifest still names the pinned version,
@@ -93,7 +93,7 @@ case "$tool" in
   --fallback) fallback "${2:-}"; exit ;;
 esac
 AGY_MANIFEST_BASE_URL="${AGY_MANIFEST_BASE_URL:-https://antigravity-cli-auto-updater-974169037036.us-central1.run.app}"
-AGY_PLATFORMS="linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl"
+AGY_PLATFORMS="linux_amd64 linux_arm64"
 
 agy_platform() {
   if [ -n "${AGY_PLATFORM:-}" ]; then echo "$AGY_PLATFORM"; return; fi

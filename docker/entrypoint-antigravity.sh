@@ -127,7 +127,7 @@ if [ -z "${PROMPT:-}" ]; then
     exit 64
 fi
 
-# agy reads GEMINI_API_KEY and nothing else (checked against 1.5.29: with only
+# agy reads GEMINI_API_KEY and nothing else (checked against 1.6.2: with only
 # GOOGLE_API_KEY it exits). No alias is accepted and no other binary is tried.
 if [ -z "${GEMINI_API_KEY:-}" ]; then
     echo "entrypoint-antigravity: GEMINI_API_KEY is required (GOOGLE_API_KEY and ANTIGRAVITY_API_KEY are not accepted by agy)" >&2
@@ -193,7 +193,7 @@ cd /workspace
 create-fallback-branch.sh "entrypoint-antigravity" "${HARNESS}" "${BRANCH}" "${SESSION_ID:-}"
 
 # The repository's own agy config can start MCP servers and run hooks with this
-# run's environment (checked against 1.5.29: .agents/mcp_config.json,
+# run's environment (checked against 1.6.2: .agents/mcp_config.json,
 # .agents/hooks.json, .agents/plugins/*). Set it aside for this run unless the
 # session trusts it (docker/repo-agy-trust.sh), and put it back when we exit. It
 # must come before the library injection, which writes its own files.
@@ -233,7 +233,7 @@ fi
 
 # --- launch ---------------------------------------------------------------
 # agy runs as a child (not exec'd) so the conversation id can be captured and
-# the repository config put back afterwards. Flags (checked against 1.5.29):
+# the repository config put back afterwards. Flags (checked against 1.6.2):
 #   --settings '{"modelProvider":"gemini"}'  API-key mode for this run only. Without
 #                       it agy starts an OAuth login. It is inline, never a file a
 #                       cloned repository could supply (agy reads settings only from
@@ -268,7 +268,7 @@ if [ -n "$conversation_id" ]; then
     agy_args+=(--conversation "${conversation_id}")
 fi
 
-# `--output-format json` is one object written when the run ends (checked against 1.5.29), so
+# `--output-format json` is one object written when the run ends (checked against 1.6.2), so
 # there is nothing to stream; agy's `stream-json` events are not the shape the capture layer parses
 # (docs/org-model-credentials.md 2.11.3, row 9). The output goes to a temp file so the conversation id
 # and status can be read from it, and is flushed to stdout and removed on EVERY exit path, so a
