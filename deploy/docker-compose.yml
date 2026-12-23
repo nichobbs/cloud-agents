@@ -28,6 +28,7 @@ services:
       # run a token limited to the session's repositories; REQUIRE_APP_TOKENS=1 (exactly) closes
       # the fallback to the user's own token; LEGACY_CREDENTIAL_INJECTION=1 (exactly) restores
       # "every vault credential for a run with no profile" while you migrate.
+      - CLOUD_AGENTS_PLATFORM_URL=${CLOUD_AGENTS_PLATFORM_URL:-}
       - CLOUD_AGENTS_GITHUB_APP_ID=${CLOUD_AGENTS_GITHUB_APP_ID:-}
       - CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY=${CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY:-}
       - CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY_B64=${CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY_B64:-}

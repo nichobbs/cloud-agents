@@ -28,13 +28,27 @@ import extern System.String as DotNetString
 
 /// The deployment's platform base URL, `CLOUD_AGENTS_PLATFORM_URL`; "" when unset or unusable (the
 /// platform step is then skipped, never an error). Normalised like the ingress URL: http or https, a host,
-/// no user-info, query or fragment.
+/// no user-info, query or fragment. Plain http is used only for loopback: the request carries the `mint` key
+/// and the reply a repository token.
 pub func configuredUrl(): String {
   val raw = Env.GetEnvironmentVariable("CLOUD_AGENTS_PLATFORM_URL")
   if DotNetString.IsNullOrEmpty(raw) {
     return ""
   }
-  return CloudAgents.IngressRegistry.normalizeUrl(raw)
+  return usableUrl(raw)
+}
+
+func usableUrl(raw: in String): String {
+  val url = CloudAgents.IngressRegistry.normalizeUrl(raw)
+  if url.startsWith("https://") {
+    return url
+  }
+  for host in ["http://127.0.0.1", "http://localhost"] {
+    if url == host or url.startsWith(host + ":") or url.startsWith(host + "/") {
+      return url
+    }
+  }
+  return ""
 }
 
 /// Whether `CLOUD_AGENTS_PLATFORM_URL` is set to something unusable, so the startup banner can say so.
@@ -43,7 +57,7 @@ pub func urlSettingInvalid(): Bool {
   if DotNetString.IsNullOrEmpty(raw) {
     return false
   }
-  return CloudAgents.IngressRegistry.normalizeUrl(raw).length.toInt() == 0
+  return usableUrl(raw).length.toInt() == 0
 }
 
 /// Whether `key` may be stored and sent: an opaque bearer, 1 to 4096 printable ASCII characters, no
@@ -61,8 +75,12 @@ pub record PlatformSource {
   pub key: String
 }
 
+/// The status of a reply that was cut off for exceeding the size cap: something answered, so it is a
+/// refusal and never "the platform could not be reached".
+pub val oversizedStatus: Int = -1
+
 /// One platform reply, whatever its status. Status 0: the request never completed (not reachable, a
-/// timeout, a response over the cap). `body` is the response text, "" when there is none.
+/// timeout). `body` is the response text, "" when there is none.
 pub record PlatformReply {
   pub status: Int
   pub body: String
@@ -248,6 +266,9 @@ pub func mapReply(
   if reply.status == 0 {
     return PlatformUnavailable(reason = "the platform could not be reached")
   }
+  if reply.status == oversizedStatus {
+    return refused("the reply was larger than the platform ever sends")
+  }
   if reply.status == 200 {
     return checkMinted(reply.body, askedRefs, permissions, nowSeconds)
   }
@@ -407,12 +428,24 @@ func tokenOfCts(c: in NetCts): NetToken = ()
 @externTarget("System.IDisposable.Dispose")
 func disposeReply(r: in NetReply): Unit = ()
 
+@externInstance
+@externTarget("System.IDisposable.Dispose")
+func disposeClient(c: in NetClient): Unit = ()
+
+@externInstance
+@externTarget("System.IDisposable.Dispose")
+func disposeMessage(m: in NetMessage): Unit = ()
+
+@externInstance
+@externTarget("System.IDisposable.Dispose")
+func disposeCts(c: in NetCts): Unit = ()
+
 val maxResponseBytes = 65536
 val callTimeoutMillis = 5000
 val userAgent = "cloud-agents-platform-mint"
 
 /// The real port: one POST to the configured platform, bounded as the module doc says. A transport
-/// failure, a timeout or an oversized response is status 0. The key is sent only in the Authorization
+/// failure or a timeout is status 0 and an oversized response `oversizedStatus`. The key is sent only in the Authorization
 /// header and appears in no error.
 pub record RealPlatformPort {
 }
@@ -423,12 +456,22 @@ impl PlatformPort for RealPlatformPort {
       val handler = newHandler()
       setNoRedirect(handler, false)
       val client = newClient(handler)
+      defer {
+        // Disposes the handler too.
+        disposeClient(client)
+      }
       setMaxBuffer(client, maxResponseBytes.toLong())
       val message = newMessage(methodPost(), url)
+      defer {
+        disposeMessage(message)
+      }
       val _h1 = addHeader(headersOf(message), "Authorization", "Bearer " + key)
       val _h2 = addHeader(headersOf(message), "User-Agent", userAgent)
       setContent(message, newStringContent(body, utf8Encoding(), "application/json"))
       val cts = newCts(callTimeoutMillis)
+      defer {
+        disposeCts(cts)
+      }
       val reply = sendWith(client, message, tokenOfCts(cts))
       defer {
         disposeReply(reply)
@@ -436,8 +479,9 @@ impl PlatformPort for RealPlatformPort {
       val status = statusOf(reply)
       val text = readAll(newReader(streamOf(contentOf(reply))))
       PlatformReply(status = status, body = text)
-    } catch Bug as _b {
-      PlatformReply(status = 0, body = "")
+    } catch Bug as b {
+      // HttpClient reports the buffer cap only through its message.
+      PlatformReply(status = if b.message.contains("maximum buffer size") { oversizedStatus } else { 0 }, body = "")
     }
   }
 }

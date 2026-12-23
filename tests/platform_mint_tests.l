@@ -283,7 +283,24 @@ test "the real port reports the status and body of any reply, and status 0 when 
   val slow = port.post(base + "/slow", keyText, "{}")
   assertEqualInt(slow.status, 0, "a reply slower than the bound is status 0")
   val big = port.post(base + "/big", keyText, "{}")
-  assertEqualInt(big.status, 0, "a response over the cap is status 0")
+  assertEqualInt(big.status, oversizedStatus, "a response over the cap is told apart from an unreachable platform")
   val gone = port.post("http://127.0.0.1:1/x", keyText, "{}")
   assertEqualInt(gone.status, 0, "an unreachable address is status 0")
+}
+
+test "the platform URL must be https, so the key and the token are never sent in clear off this host" {
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_PLATFORM_URL", "http://platform.example")
+  assertEqual(configuredUrl(), "", "plain http is not used")
+  assertTrue(urlSettingInvalid(), "and it is reported")
+  for url in ["https://platform.example", "http://127.0.0.1:8080", "http://localhost:8080"] {
+    Env.SetEnvironmentVariable("CLOUD_AGENTS_PLATFORM_URL", url)
+    assertEqual(configuredUrl(), url, "allowed")
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_PLATFORM_URL", "http://127.0.0.1.example.com")
+  assertEqual(configuredUrl(), "", "a look-alike of loopback is not loopback")
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_PLATFORM_URL", "")
+}
+
+test "a reply over the size cap is a refusal, not an unreachable platform" {
+  assertEqual(label(map(PlatformReply(status = oversizedStatus, body = ""))), "refused", "no downgrade")
 }

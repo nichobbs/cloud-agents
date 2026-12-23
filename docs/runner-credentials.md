@@ -215,7 +215,7 @@ or remove a row, like `freeze_history` and `security_events`). One row per run:
 credential environment variable delivered, including `GITHUB_TOKEN` whichever way it was
 sourced and the per-run `CLOUD_AGENTS_CALLBACK_TOKEN`; `repo_source` says where
 `GITHUB_TOKEN` came from),
-`repo_credential_source` (`app_token`/`vault`/`none`, or `request_secret` for the row recording
+`repo_credential_source` (`app_token`/`platform_token`/`vault`/`none`, or `request_secret` for the row recording
 a credential released through `request_secret`), `app_fallback` (why a configured App did not
 give the run its token: `not_configured`, `no_installation`, `repos_not_covered`, else empty), `app_repos` (`owner/repo` list),
 `app_permissions` (the requested set), `app_token_expires_at`, `installation_id`,
@@ -317,7 +317,7 @@ simultaneous requests are serialised:
 2. `Freezes.startRefusal`: the kill-switch gate and the cancel marker (`403`; recorded as a failed
    `runner_credentials` security event with reason `frozen`).
 3. The session must have a **running** run (`409 no_run` otherwise).
-4. Reads the run's base grant row. If its source is not `app_token` (the vault `GITHUB_TOKEN`
+4. Reads the run's base grant row. If its source is not `app_token` or `platform_token` (the vault `GITHUB_TOKEN`
    fallback, or none) the answer is `409 not_renewable` whose body says the run uses the vault
    token: there is nothing to renew, the helper keeps the token in its environment.
 5. `RunnerCredentials.renewalDecision`: the run's mode and grants must still permit `GITHUB_TOKEN`
@@ -451,7 +451,7 @@ push at all (`docs/rangefinder-handoff.md`, decision 1). Two things make that so
    |---|---|
    | Kill switch and cancel marker, before any token exists and again once the token is minted and recorded | `Freezes.startRefusal` (which asks `Freezes.gate`, failing closed), twice |
    | The credential policy decides | `HandoffPush.pushDecision` offers `GITHUB_TOKEN` through `RunnerCredentials.selectCredentials` against the run's own base grant (mode, harness, granted names); a `selected` profile that does not grant it is refused (`not_permitted`) |
-   | An App token or nothing | the run's own base grant must be `app_token`, and the push token is minted with `RunnerBroker.resolveRepoCredentialWith(..., requireApp = true, ...)`: the organisation's own App, then the platform App (never when the organisation is `strictIsolation`), with the same coverage rules as a run. No App, no installation, an uncovered repository or any GitHub error refuses (`no_app_token`); the vault token is never used to push |
+   | An App token or nothing | the run's own base grant must be `app_token` or `platform_token`, and the push token is minted with `RunnerBroker.resolveRepoCredentialWith(..., requireApp = true, ...)`: the organisation's own App, then the platform, then cloud-agents' own App (only the first when the organisation is `strictIsolation`), with the same coverage rules as a run. No App, no installation, an uncovered repository or any GitHub error refuses (`no_app_token`); the vault token is never used to push |
    | Scoped to the session's repository | the plan is the session's own repository only (`planRepos(repoUrl, "")`), which must be one the run's own token covered; GitHub is asked for `selected` repositories and the response is checked |
    | Minimum permissions | `HandoffPush.pushPermissionsJson()`: `contents: write`, `pull_requests: write`, `metadata: read`. No workflows, no administration |
    | Its own grant row, BEFORE the token is used | `CredentialGrants.record` with source **`handoff_push`** (migration `0022`, which widens the `repo_source` check): the name `GITHUB_TOKEN`, the one repository, the push permissions, the expiry and the digest, against the run. If the row cannot be written nothing is pushed and the token is revoked (`grant_not_recorded`) |
@@ -719,12 +719,24 @@ fixed message. A `2xx` reply is checked (token, an expiry within the hour, digit
 repositories) and a token that will not be used is revoked at GitHub with the token itself. The real port is one bounded
 synchronous POST (5 s including the body, a 64 KiB response cap, redirects off) that reports the status and body of any reply.
 
-**Not wired yet:** the broker's selection order (tenant App, then the platform, then cloud-agents' own App, then the vault token
-unless `requireTokens`), the `platform_token` grant source, renewal through the platform, and the run start path. Until they
-land, setting the key or `CLOUD_AGENTS_PLATFORM_URL` changes no run.
+**Selection order** (`RunnerBroker.resolveRepoCredentialFrom`): the organisation's own App, then the platform (when the
+URL is set and the organisation has a key; `https`, or `http` for loopback only), then cloud-agents' own App, then the vault token unless `requireTokens`.
+An organisation with `strictIsolation` asks only its own App. A session with more than ten repositories skips the
+platform, which serves no more in one token. A vault fallback that happened because the platform could not be reached is
+recorded as `app_fallback = platform_unavailable`; a key that cannot be read refuses the run.
 
-**Accepted risk (spec section 7).** Outside `requireTokens`, making the platform unreachable can push a run from a per-run token
-to the vault `GITHUB_TOKEN`; the mitigation is `requireTokens`, which turns the fall-through into a refusal.
+**Records and renewal.** A platform token's base grant has source `platform_token` (migration `0032`); everything that
+treats `app_token` as "this run holds a per-run token" (renewal, `request_secret`, the hand-off push) treats it the same.
+A platform run renews only through the platform and an App run only through an App: a renewal never changes where a
+credential comes from, and one that cannot be served leaves the run its current token. The end-of-run push mints its
+token in the same order as a run.
+
+**Operating it.** `CLOUD_AGENTS_PLATFORM_URL` is read by the API only (runners never reach the platform). The startup
+log says whether the platform is enabled and what happens when no source covers a run; an unusable URL is a warning.
+With `requireTokens` an unreachable platform refuses the run.
+
+**Accepted risk (spec section 7).** Outside `requireTokens`, making the platform unreachable can push a run from a per-run
+token to the vault `GITHUB_TOKEN`; the mitigation is `requireTokens`, which turns the fall-through into a refusal.
 
 ## Where the code is
 

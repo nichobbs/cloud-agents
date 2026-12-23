@@ -385,15 +385,30 @@ pub async func createRunnerContainer(
   // The agent of a hand-off session (an `rf_` token's synthetic owner) never holds a write token:
   // its repository token is read-only, and cloud-agents pushes the branch itself after the run, from a
   // queue (CloudAgents.HandoffPushDrain, docs/runner-credentials.md "Hand-off runs").
-  val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredentialWith(
-    CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
+  // The platform key is read only for a run that may ask the platform; one that cannot be read
+  // refuses the run, like the organisation's own App.
+  var platform: Option[CloudAgents.RunnerBroker.PlatformAccess] = None
+  val strict = match tenantApp {
+    case Some(t) -> t.strictIsolation
+    case None -> false
+  }
+  if needsRepoCredential and not strict {
+    match CloudAgents.RunnerBroker.loadPlatformAccess(routeScope) {
+      case Ok(x) -> {
+        platform = x
+      }
+      case Err(msg) -> return Err(error = "Failed to read the organisation's platform key: " + msg)
+    }
+  }
+  val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredentialFrom(
+    CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, platform, appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
     CloudAgents.HandoffPush.runPermissionsJson(routeScope.userId), CloudAgents.Repository.nowMillisLong() / 1000.toLong()
   )
   var appTokenInUse = false
   var vaultRepoCredential = false
   match repoCredential {
     case RepoRefused(message) -> return Err(error = message)
-    case AppToken(token, expiresAt, _, _, _) -> {
+    case AppToken(token, expiresAt, _, _, _, _) -> {
       appTokenInUse = true
       envs = CloudAgents.RunnerEnv.withRepoToken(envs, token)
       envs = CloudAgents.RunnerEnv.withRepoTokenExpiry(envs, CloudAgents.RunnerCredentials.parseRfc3339Utc(expiresAt))

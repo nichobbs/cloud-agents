@@ -16,9 +16,12 @@ For a session in tenant T that needs a repository credential:
 
 1. **Tenant App**, if T has one: look up the installation of each of the session's
    repositories and mint, exactly as D1 does for the platform App.
-2. **Platform App**, if configured and the tenant App did not give a token for a
+2. **The platform** (testamur), if `CLOUD_AGENTS_PLATFORM_URL` is set and T stored a platform key
+   (docs/runner-credentials.md "Platform-minted tokens"), and the tenant App did not give a token for a
    coverage reason (`no_installation`, `not_covered`).
-3. **Vault `GITHUB_TOKEN`**, unless a requirement below refuses the run.
+3. **Platform App** (cloud-agents' own), if configured and the sources above did not cover the session or the
+   platform could not be reached.
+4. **Vault `GITHUB_TOKEN`**, unless a requirement below refuses the run.
 
 A tenant App that fails for any other reason (rejected key, GitHub unreachable, an
 unusable mint response) does **not** fall through to the platform App or the vault: the run
@@ -33,12 +36,12 @@ for the same reason. It never degrades to the vault token.
 `require_tokens` (set with the App; the request must state it, `false` for no requirement) behaves like
 `CLOUD_AGENTS_REQUIRE_APP_TOKENS=1` for that tenant only: no fallback to the vault token.
 The effective requirement is the deployment switch OR the tenant's flag. With the flag on,
-step 2 still applies (the platform App is an App token) but step 3 does not.
+steps 2 and 3 still apply (both give per-run tokens) but step 4 does not.
 
 ## Strict isolation
 
 `strict_isolation` (migration `0020`, set with the App; the request must state it) removes
-step 2: the platform App is never tried for this tenant. Its runs use the tenant App, then
+steps 2 and 3: neither the platform nor the platform App is tried for this tenant. Its runs use the tenant App, then
 the vault token (unless `require_tokens` forbids it). Use it for an organisation that must
 never have its repositories reached by the platform's App. The run-token renewal path
 applies the same candidate list as the start of the run.

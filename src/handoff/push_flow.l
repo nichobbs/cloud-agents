@@ -221,6 +221,7 @@ func pushStep(
   port: in CloudAgents.GitHubApp.GitHubPort,
   runner: in PushRunner,
   tenantApp: in Option[CloudAgents.RunnerBroker.TenantApp],
+  platform: in Option[CloudAgents.RunnerBroker.PlatformAccess],
   app: in Option[CloudAgents.GitHubApp.AppConfig],
   sc: in CloudAgents.Pg.TenantScope,
   sessionId: in String,
@@ -338,11 +339,11 @@ func pushStep(
     return refuseRecorded(sc, sessionId, runSeq, decision.code, decision.message)
   }
   // 3. The token: an App token or nothing. `requireApp` is true so a vault fallback cannot happen.
-  val credential = CloudAgents.RunnerBroker.resolveRepoCredentialWith(
-    port, tenantApp, app, true, true, repoUrl, "", CloudAgents.HandoffPush.pushPermissionsJson(), nowSeconds
+  val credential = CloudAgents.RunnerBroker.resolveRepoCredentialFrom(
+    port, tenantApp, platform, app, true, true, repoUrl, "", CloudAgents.HandoffPush.pushPermissionsJson(), nowSeconds
   )
   match credential {
-    case AppToken(token, expiresAt, installationId, _, _) -> {
+    case AppToken(token, expiresAt, installationId, _, _, _) -> {
       val result = withToken(
         port, runner, sc, sessionId, runSeq, branch, base, repoRef, plan.owner, token, expiresAt, installationId
       )
@@ -390,5 +391,23 @@ pub func pushAndOpenDraftPr(
   branch: in String,
   nowSeconds: in Long
 ): PushOutcome {
-  return pushStep(port, runner, tenantApp, app, sc, sessionId, runSeq, repoUrl, branch, nowSeconds)
+  val noPlatform: Option[CloudAgents.RunnerBroker.PlatformAccess] = None
+  return pushStep(port, runner, tenantApp, noPlatform, app, sc, sessionId, runSeq, repoUrl, branch, nowSeconds)
+}
+
+/// `pushAndOpenDraftPr` with the platform as a token source too.
+pub func pushAndOpenDraftPrFrom(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  runner: in PushRunner,
+  tenantApp: in Option[CloudAgents.RunnerBroker.TenantApp],
+  platform: in Option[CloudAgents.RunnerBroker.PlatformAccess],
+  app: in Option[CloudAgents.GitHubApp.AppConfig],
+  sc: in CloudAgents.Pg.TenantScope,
+  sessionId: in String,
+  runSeq: in Int,
+  repoUrl: in String,
+  branch: in String,
+  nowSeconds: in Long
+): PushOutcome {
+  return pushStep(port, runner, tenantApp, platform, app, sc, sessionId, runSeq, repoUrl, branch, nowSeconds)
 }
