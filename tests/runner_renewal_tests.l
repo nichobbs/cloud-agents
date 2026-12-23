@@ -891,6 +891,7 @@ test "an unreadable platform key does not stop the renewal answers of runs that 
   if not live() {
     return
   }
+  Env.SetEnvironmentVariable("ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
   val w = world("vault", true)
   match CloudAgents.Repository.putTenantPlatformMintKey("tmk_test_key", w.sc) {
     case Ok(_) -> ()
