@@ -4,7 +4,7 @@
 # the "--- launch ---" marker), each run for real against temp homes with a stub `agy` that records its
 # arguments and environment. Needs jq; no Docker, no network.
 #
-# Behaviour of agy (1.5.29), checked against the real binary (docs/org-model-credentials.md 2.11.3):
+# Behaviour of agy (1.6.2), checked against the real binary (docs/org-model-credentials.md 2.11.3):
 #   - there is no --yolo; --dangerously-skip-permissions is its equivalent, and without it a tool that
 #     needs approval is soft-denied;
 #   - --model takes a slug from `agy models` (gemini-3.1-pro, gemini-4-neon-high, ...) and rejects
