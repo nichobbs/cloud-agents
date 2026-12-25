@@ -45,7 +45,7 @@ val provisioned = ProvisionedUsers()
 
 /// An expiry far enough ahead to mean "for the life of the process".
 func forever(): Long {
-  return CloudAgents.KeyCache.nowMillis() + 3153600000000.toLong()
+  return CloudAgents.KeyCache.nowMillis() + 3153600000000
 }
 
 /// Make sure `userId` has a `users` row, a personal tenant and an owner

@@ -20,8 +20,10 @@ import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.RunModelTokens
 import CloudAgents.RunModelTokens
 import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Ledger.Service
 import CloudAgents.SessionStore
+import CloudAgents.SessionStore.Types
 import CloudAgents.Db
 import CloudAgents.Streaming
 import CloudAgents.Capture.Render
@@ -521,7 +523,7 @@ pub record AttachmentListResponse {
   pub attachments: slice[AttachmentSummary]
 }
 
-func attachmentSummaryOf(a: in CloudAgents.Repository.Attachment): AttachmentSummary {
+func attachmentSummaryOf(a: in CloudAgents.Repository.Types.Attachment): AttachmentSummary {
   return AttachmentSummary(
     id = a.id,
     sessionId = a.sessionId,
@@ -540,7 +542,7 @@ func attachmentSummaryOf(a: in CloudAgents.Repository.Attachment): AttachmentSum
 /// common case, so a plain text-only send never touches the filesystem or
 /// gains an extra bind).
 pub record StoredAttachments {
-  pub attachments: slice[CloudAgents.Repository.Attachment]
+  pub attachments: slice[CloudAgents.Repository.Types.Attachment]
   pub hostDir: String
 }
 
@@ -1142,7 +1144,7 @@ pub func storeAttachments(
       )
     )
   }
-  var stored: slice[CloudAgents.Repository.Attachment] = []
+  var stored: slice[CloudAgents.Repository.Types.Attachment] = []
   var writtenPaths: slice[String] = []
   var j = 0
   while j < validated.length {
@@ -1196,7 +1198,7 @@ pub func storeAttachments(
 /// force a genuine mid-batch I/O/DB failure the way validation failures can
 /// be forced, the same reason promptExceedsMaxLength above is pub+pure.
 pub func cleanupPartialAttachmentBatch(
-  stored: in slice[CloudAgents.Repository.Attachment],
+  stored: in slice[CloudAgents.Repository.Types.Attachment],
   writtenPaths: in slice[String],
 ): Unit {
   var i = 0
@@ -1221,7 +1223,7 @@ pub func cleanupPartialAttachmentBatch(
 /// The ORIGINAL `text` (not this augmented version) is what streamSendMessage
 /// persists to the transcript — only the container-bound prompt carries the
 /// manifest, so the UI shows what the user actually typed.
-pub func promptWithAttachments(text: in String, attachments: in slice[CloudAgents.Repository.Attachment]): String {
+pub func promptWithAttachments(text: in String, attachments: in slice[CloudAgents.Repository.Types.Attachment]): String {
   if attachments.length == 0 {
     return text
   }
@@ -1737,7 +1739,7 @@ val maxStrandedRunsPerSweep = 25
 func sweepStrandedRun(r: in CloudAgents.SessionStore.StrandedRun): Bool {
   println(
     "stranded run: session " + r.sessionId + " had no heartbeat from instance '" + r.previousInstance + "' for " +
-      toString(CloudAgents.SessionStore.strandedRunAfterMs / 1000) +
+      toString(CloudAgents.SessionStore.Types.strandedRunAfterMs / 1000) +
       "s; stopping it"
   )
   if r.containerId.length > 0 {
