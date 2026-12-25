@@ -41,20 +41,20 @@ import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 import CloudAgents.Ledger.Model
 import CloudAgents.Ledger.Schema
 import CloudAgents.Ledger.Summary
 import CloudAgents.Ledger.ObserverPolicy
-import CloudAgents.Ledger.Store as LedgerStore
+import CloudAgents.Ledger.Store.Types as LedgerStore
 
 func newId(): String {
   return Std.Uuid.uuidToString(Std.Uuid.newUuid())
 }
 
 func now(): String {
-  return CloudAgents.Repository.nowMillis()
+  return CloudAgents.Repository.Types.nowMillis()
 }
 
 func c(r: in DbRow, name: in String): String {
@@ -103,7 +103,7 @@ func firstCount(rows: in slice[DbRow]): Int {
   if rows.length == 0 {
     return 0
   }
-  return CloudAgents.Repository.parseNatString(c(rows[0], "n"))
+  return CloudAgents.Repository.Types.parseNatString(c(rows[0], "n"))
 }
 
 // ── Cursor ────────────────────────────────────────────────────────────────────
@@ -186,7 +186,7 @@ func toItems(rows: in slice[DbRow]): slice[WorkItem] {
 pub func listItems(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[slice[WorkItem], CloudAgents.Db.DbError] {
-  val rows = query(sc, "SELECT " + itemCols() + " FROM ledger_items WHERE session_id = @p0" + itemOrder + " LIMIT " + toString(LedgerStore.itemRowCap), [sessionId])?
+  val rows = query(sc, "SELECT " + itemCols() + " FROM ledger_items WHERE session_id = @p0" + itemOrder + " LIMIT " + toString(CloudAgents.Ledger.Store.Types.itemRowCap), [sessionId])?
   return Ok(value = toItems(rows))
 }
 
@@ -194,7 +194,7 @@ pub func listItems(
 pub func itemsChangedAfter(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, after: in String
 ): Result[slice[WorkItem], CloudAgents.Db.DbError] {
-  val rows = query(sc, "SELECT " + itemCols() + " FROM ledger_items WHERE session_id = @p0 AND updated_seq > @p1::bigint" + itemOrder + " LIMIT " + toString(LedgerStore.itemRowCap), [sessionId, after])?
+  val rows = query(sc, "SELECT " + itemCols() + " FROM ledger_items WHERE session_id = @p0 AND updated_seq > @p1::bigint" + itemOrder + " LIMIT " + toString(CloudAgents.Ledger.Store.Types.itemRowCap), [sessionId, after])?
   return Ok(value = toItems(rows))
 }
 
@@ -271,7 +271,7 @@ pub func applyItemUpdate(
   stateChanged: in Bool,
   actor: in String,
   reason: in String,
-  auto: in LedgerStore.AutoEntry,
+  auto: in CloudAgents.Ledger.Store.Types.AutoEntry,
   resolveBlockers: in Bool,
 ): Result[Bool, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
@@ -532,7 +532,7 @@ pub func listEntries(
 ): Result[slice[LedgerEntry], CloudAgents.Db.DbError] {
   val newest = "SELECT * FROM ledger_entries WHERE session_id = @p0 " +
     "ORDER BY created_seq DESC, created_at DESC, id COLLATE \"C\" DESC LIMIT " +
-    toString(LedgerStore.entryRowCap)
+    toString(CloudAgents.Ledger.Store.Types.entryRowCap)
   val rows = query(sc, "SELECT " + entryCols("e") + " FROM (" + newest + ") e" + entryOrder("e"), [sessionId])?
   return Ok(value = toEntries(rows))
 }
@@ -554,7 +554,7 @@ pub func supersedingEntryIds(
 pub func entriesChangedAfter(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, after: in String
 ): Result[slice[LedgerEntry], CloudAgents.Db.DbError] {
-  val rows = query(sc, "SELECT " + entryCols("e") + " FROM ledger_entries e WHERE e.session_id = @p0 AND e.updated_seq > @p1::bigint" + entryOrder("e") + " LIMIT " + toString(LedgerStore.entryRowCap), [sessionId, after])?
+  val rows = query(sc, "SELECT " + entryCols("e") + " FROM ledger_entries e WHERE e.session_id = @p0 AND e.updated_seq > @p1::bigint" + entryOrder("e") + " LIMIT " + toString(CloudAgents.Ledger.Store.Types.entryRowCap), [sessionId, after])?
   return Ok(value = toEntries(rows))
 }
 
@@ -705,7 +705,7 @@ pub func listFeedback(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[slice[Feedback], CloudAgents.Db.DbError] {
   val newest = "SELECT * FROM ledger_feedback WHERE session_id = @p0 ORDER BY created_at DESC, id COLLATE \"C\" DESC LIMIT " +
-    toString(LedgerStore.feedbackRowCap)
+    toString(CloudAgents.Ledger.Store.Types.feedbackRowCap)
   val rows = query(sc, "SELECT " + feedbackCols("f") + " FROM (" + newest + ") f" + feedbackOrder("f"), [sessionId])?
   return Ok(value = toFeedbackList(rows))
 }
@@ -721,7 +721,7 @@ pub func feedbackForEntry(
 pub func feedbackChangedAfter(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, after: in String
 ): Result[slice[Feedback], CloudAgents.Db.DbError] {
-  val rows = query(sc, "SELECT " + feedbackCols("f") + " FROM ledger_feedback f WHERE f.session_id = @p0 AND f.updated_seq > @p1::bigint" + feedbackOrder("f") + " LIMIT " + toString(LedgerStore.feedbackRowCap), [sessionId, after])?
+  val rows = query(sc, "SELECT " + feedbackCols("f") + " FROM ledger_feedback f WHERE f.session_id = @p0 AND f.updated_seq > @p1::bigint" + feedbackOrder("f") + " LIMIT " + toString(CloudAgents.Ledger.Store.Types.feedbackRowCap), [sessionId, after])?
   return Ok(value = toFeedbackList(rows))
 }
 
@@ -826,7 +826,7 @@ pub func collectFeedback(
 /// rolled back, so nothing is ever marked delivered unseen.
 pub func claimFeedback(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, via: in String
-): Result[slice[LedgerStore.ClaimedFeedback], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Ledger.Store.Types.ClaimedFeedback], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -836,11 +836,11 @@ pub func claimFeedback(
   val seq = bump(u, sessionId, ts)?
   CloudAgents.PgStore.ex(u, "UPDATE ledger_feedback SET delivered_at = " + CloudAgents.Pg.msIn(1) + ", delivered_via = @p2, delivery_batch = @p3, " + "updated_seq = @p4::bigint WHERE session_id = @p0 AND delivered_at IS NULL", [sessionId, ts, via, batch, seq])?
   val rows = CloudAgents.PgStore.q(u, "SELECT " + feedbackCols("f") + ", COALESCE(e.summary, '') AS entry_summary FROM ledger_feedback f " + "LEFT JOIN ledger_entries e ON e.session_id = f.session_id AND e.id = f.entry_id " + "WHERE f.session_id = @p0 AND f.delivery_batch = @p1" + feedbackOrder("f"), [sessionId, batch])?
-  var acc: slice[LedgerStore.ClaimedFeedback] = []
+  var acc: slice[CloudAgents.Ledger.Store.Types.ClaimedFeedback] = []
   var i = 0
   while i < rows.length.toInt() {
     acc = acc.append(
-      LedgerStore.ClaimedFeedback(feedback = toFeedback(rows[i]), entrySummary = c(rows[i], "entry_summary"))
+      CloudAgents.Ledger.Store.Types.ClaimedFeedback(feedback = toFeedback(rows[i]), entrySummary = c(rows[i], "entry_summary"))
     )
     i = i + 1
   }
@@ -877,14 +877,14 @@ func releaseBatch(
 /// Every item's sync row for a session (items never synced have none).
 pub func syncRows(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[LedgerStore.SyncRow], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Ledger.Store.Types.SyncRow], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT item_id, synced_label, comment_id, comment_hash, last_error, " + ms("synced_at", "synced_at") + ", " + ms("attempted_at", "attempted_at") + " FROM ledger_github_sync WHERE session_id = @p0 ORDER BY item_id COLLATE \"C\"", [sessionId])?
-  var acc: slice[LedgerStore.SyncRow] = []
+  var acc: slice[CloudAgents.Ledger.Store.Types.SyncRow] = []
   var i = 0
   while i < rows.length.toInt() {
     val r = rows[i]
     acc = acc.append(
-      LedgerStore.SyncRow(
+      CloudAgents.Ledger.Store.Types.SyncRow(
         itemId = c(r, "item_id"),
         syncedLabel = c(r, "synced_label"),
         commentId = c(r, "comment_id"),
@@ -900,7 +900,7 @@ pub func syncRows(
 }
 
 pub func saveSyncRow(
-  sessionId: in String, sc: in CloudAgents.Pg.TenantScope, row: in LedgerStore.SyncRow
+  sessionId: in String, sc: in CloudAgents.Pg.TenantScope, row: in CloudAgents.Ledger.Store.Types.SyncRow
 ): Result[Unit, CloudAgents.Db.DbError] {
   exec(sc, "INSERT INTO ledger_github_sync (session_id, item_id, synced_label, comment_id, comment_hash, last_error, synced_at, attempted_at) " + "VALUES (@p0, @p1, @p2, @p3, @p4, @p5, " + msOpt(6) + ", " + msOpt(7) + ") ON CONFLICT (tenant_id, session_id, item_id) DO UPDATE SET " + "synced_label = excluded.synced_label, comment_id = excluded.comment_id, comment_hash = excluded.comment_hash, " + "last_error = excluded.last_error, synced_at = excluded.synced_at, attempted_at = excluded.attempted_at", [sessionId, row.itemId, row.syncedLabel, row.commentId, row.commentHash, row.lastError, row.syncedAt, row.attemptedAt])?
   return Ok(value = ())
@@ -948,7 +948,7 @@ pub func acquireSyncLease(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val t = CloudAgents.Repository.nowMillisLong()
+  val t = CloudAgents.Repository.Types.nowMillisLong()
   val until = toString(t + leaseMillis)
   CloudAgents.PgStore.ex(u, "INSERT INTO ledger_github_sync_runs (session_id) VALUES (@p0) ON CONFLICT (tenant_id, session_id) DO NOTHING", [sessionId])?
   val changed = CloudAgents.PgStore.ex(u, "UPDATE ledger_github_sync_runs SET lease_until = " + CloudAgents.Pg.msIn(1) + " WHERE session_id = @p0 AND (lease_until IS NULL OR lease_until <= " + CloudAgents.Pg.msIn(2) + ")", [sessionId, until, toString(t)])?
@@ -1020,14 +1020,14 @@ pub func entriesForReconcile(
 // ── Repo policy cache ─────────────────────────────────────────────────────────
 pub func getPolicyCache(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[LedgerStore.PolicyCache, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Ledger.Store.Types.PolicyCache, CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT policy_status, policy_json, policy_error FROM ledger_sessions WHERE session_id = @p0", [sessionId])?
   if rows.length == 0 {
-    return Ok(value = LedgerStore.PolicyCache(status = "", json = "", error = ""))
+    return Ok(value = CloudAgents.Ledger.Store.Types.PolicyCache(status = "", json = "", error = ""))
   }
   val r = rows[0]
   return Ok(
-    value = LedgerStore.PolicyCache(
+    value = CloudAgents.Ledger.Store.Types.PolicyCache(
       status = c(r, "policy_status"),
       json = c(r, "policy_json"),
       error = c(r, "policy_error")
@@ -1055,13 +1055,13 @@ pub func setPolicyCache(
 // ── Cross-session inbox ───────────────────────────────────────────────────────
 /// Every pending review / blocking entry across the caller's sessions in the
 /// tenant, blocking first, then oldest first (bounded).
-pub func inboxForUser(sc: in CloudAgents.Pg.TenantScope): Result[slice[LedgerStore.InboxEntry], CloudAgents.Db.DbError] {
+pub func inboxForUser(sc: in CloudAgents.Pg.TenantScope): Result[slice[CloudAgents.Ledger.Store.Types.InboxEntry], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + entryCols("e") + ", s.repo_url AS repo_url, s.branch AS branch FROM ledger_entries e " + "JOIN sessions s ON s.id = e.session_id WHERE s.user_id = @p0 AND e.review_state = 'pending' " + "AND e.severity IN ('review', 'blocking') ORDER BY CASE e.severity WHEN 'blocking' THEN 0 ELSE 1 END, e.created_at, e.id COLLATE \"C\" LIMIT 500", [sc.userId])?
-  var acc: slice[LedgerStore.InboxEntry] = []
+  var acc: slice[CloudAgents.Ledger.Store.Types.InboxEntry] = []
   var i = 0
   while i < rows.length.toInt() {
     acc = acc.append(
-      LedgerStore.InboxEntry(
+      CloudAgents.Ledger.Store.Types.InboxEntry(
         ledgerEntry = toEntry(rows[i]),
         repoUrl = c(rows[i], "repo_url"),
         branch = c(rows[i], "branch")
@@ -1080,13 +1080,13 @@ pub func inboxForUser(sc: in CloudAgents.Pg.TenantScope): Result[slice[LedgerSto
 /// ordering and bound.
 pub func inboxForSpace(
   spaceId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[LedgerStore.InboxEntry], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Ledger.Store.Types.InboxEntry], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + entryCols("e") + ", s.repo_url AS repo_url, s.branch AS branch FROM ledger_entries e " + "JOIN sessions s ON s.tenant_id = e.tenant_id AND s.id = e.session_id " + "JOIN space_sessions ss ON ss.tenant_id = e.tenant_id AND ss.session_id = e.session_id AND ss.space_id = @p0 " + "WHERE EXISTS (SELECT 1 FROM space_members me WHERE me.tenant_id = ss.tenant_id AND me.space_id = ss.space_id AND me.user_id = @p1) " + "AND e.review_state = 'pending' AND e.severity IN ('review', 'blocking') " + "ORDER BY CASE e.severity WHEN 'blocking' THEN 0 ELSE 1 END, e.created_at, e.id COLLATE \"C\" LIMIT 500", [spaceId, sc.userId])?
-  var acc: slice[LedgerStore.InboxEntry] = []
+  var acc: slice[CloudAgents.Ledger.Store.Types.InboxEntry] = []
   var i = 0
   while i < rows.length.toInt() {
     acc = acc.append(
-      LedgerStore.InboxEntry(
+      CloudAgents.Ledger.Store.Types.InboxEntry(
         ledgerEntry = toEntry(rows[i]),
         repoUrl = c(rows[i], "repo_url"),
         branch = c(rows[i], "branch")
@@ -1141,8 +1141,8 @@ func observerCols(): String {
     ", config_key, last_error"
 }
 
-func toObserverState(r: in DbRow): LedgerStore.ObserverState {
-  return LedgerStore.ObserverState(
+func toObserverState(r: in DbRow): CloudAgents.Ledger.Store.Types.ObserverState {
+  return CloudAgents.Ledger.Store.Types.ObserverState(
     sessionId = c(r, "session_id"),
     observerSessionId = c(r, "observer_session_id"),
     cursorSeq = c(r, "cursor_seq"),
@@ -1160,10 +1160,10 @@ func toObserverState(r: in DbRow): LedgerStore.ObserverState {
 /// never been observed).
 pub func observerState(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[LedgerStore.ObserverState, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Ledger.Store.Types.ObserverState, CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + observerCols() + " FROM ledger_observer WHERE session_id = @p0", [sessionId])?
   if rows.length == 0 {
-    return Ok(value = LedgerStore.emptyObserverState(sessionId))
+    return Ok(value = CloudAgents.Ledger.Store.Types.emptyObserverState(sessionId))
   }
   return Ok(value = toObserverState(rows[0]))
 }
@@ -1184,7 +1184,7 @@ pub func observedSessionOf(
 }
 
 pub func saveObserverState(
-  sc: in CloudAgents.Pg.TenantScope, st: in LedgerStore.ObserverState
+  sc: in CloudAgents.Pg.TenantScope, st: in CloudAgents.Ledger.Store.Types.ObserverState
 ): Result[Unit, CloudAgents.Db.DbError] {
   exec(sc, "INSERT INTO ledger_observer (session_id, observer_session_id, cursor_seq, window_end, pending, pass_day, passes_today, last_pass_at, config_key, last_error) " + "VALUES (@p0, @p1, " + numOpt(2, "bigint") + ", " + numOpt(3, "bigint") + ", @p4 = '1', " + numOpt(5, "integer") + ", COALESCE(" + numOpt(6, "integer") + ", 0), " + msOpt(7) + ", @p8, @p9) " + "ON CONFLICT (tenant_id, session_id) DO UPDATE SET observer_session_id = excluded.observer_session_id, cursor_seq = excluded.cursor_seq, " + "window_end = excluded.window_end, pending = excluded.pending, pass_day = excluded.pass_day, passes_today = excluded.passes_today, " + "last_pass_at = excluded.last_pass_at, config_key = excluded.config_key, last_error = excluded.last_error", [st.sessionId, st.observerSessionId, st.cursorSeq, st.windowEnd, st.pending, st.passDay, st.passesToday, st.lastPassAt, st.configHash, st.lastError])?
   return Ok(value = ())
@@ -1194,14 +1194,14 @@ pub func saveObserverState(
 /// that isn't an observer.
 pub func observerRunInfo(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[LedgerStore.ObserverRunInfo], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Ledger.Store.Types.ObserverRunInfo], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT o.session_id, COALESCE(st.repo_access, 'none') AS repo_access FROM ledger_observer o " + "JOIN sessions t ON t.id = o.session_id LEFT JOIN ledger_observer_settings st ON st.profile_id = t.profile_id " + "AND st.profile_id IN (SELECT id FROM profiles) WHERE o.observer_session_id = @p0 AND o.observer_session_id <> ''", [sessionId])?
   if rows.length == 0 {
     return Ok(value = None)
   }
   return Ok(
     value = Some(
-      value = LedgerStore.ObserverRunInfo(
+      value = CloudAgents.Ledger.Store.Types.ObserverRunInfo(
         observedSessionId = c(rows[0], "session_id"),
         repoAccess = c(rows[0], "repo_access")
       )
@@ -1214,7 +1214,7 @@ pub func observerRunInfo(
 /// callback, a run hook on the session's own request, or a maintenance pass).
 pub func sessionRunFacts(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[LedgerStore.SessionRunFacts], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Ledger.Store.Types.SessionRunFacts], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT id, user_id, repo_url, branch, harness, status, profile_id, CASE WHEN is_archived THEN '1' ELSE '0' END AS is_archived, " + "observes_session_id, container_id FROM sessions WHERE id = @p0", [sessionId])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -1222,7 +1222,7 @@ pub func sessionRunFacts(
   val r = rows[0]
   return Ok(
     value = Some(
-      value = LedgerStore.SessionRunFacts(
+      value = CloudAgents.Ledger.Store.Types.SessionRunFacts(
         sessionId = c(r, "id"),
         userId = c(r, "user_id"),
         repoUrl = c(r, "repo_url"),

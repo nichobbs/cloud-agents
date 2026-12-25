@@ -28,7 +28,7 @@ import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Spaces.Model
 import CloudAgents.Db
 
@@ -70,7 +70,7 @@ pub func createSpace(
   name: in String, sourceRef: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[CloudAgents.Spaces.Model.Space, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -359,7 +359,7 @@ pub func resolveSessionSpace(
 pub func setSpaceStatus(
   spaceId: in String, status: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[Unit, CloudAgents.Db.DbError] {
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -400,7 +400,7 @@ pub func setMemberRole(
 pub func moveSpaceStatus(
   spaceId: in String, from: in String, to: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[Bool, CloudAgents.Db.DbError] {
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -530,7 +530,7 @@ func memberOfRow(t: in String, userParam: in String): String {
 pub func savePlanDraft(
   spaceId: in String, body: in String, createdBy: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[CloudAgents.Spaces.Model.PlanVersion, CloudAgents.Db.DbError] {
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -553,7 +553,7 @@ pub func savePlanDraft(
 pub func approvePlan(
   spaceId: in String, version: in String, approvedBy: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[Bool, CloudAgents.Db.DbError] {
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -644,7 +644,7 @@ pub func raiseProposal(
   p: in CloudAgents.Spaces.Model.Proposal, sc: in CloudAgents.Pg.TenantScope
 ): Result[CloudAgents.Spaces.Model.Proposal, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -728,7 +728,7 @@ pub func decideProposal(
   if not CloudAgents.Spaces.Model.validDecision(decision) {
     return Err(error = CloudAgents.Db.ValidationFailed(message = "decision must be approved or rejected"))
   }
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)

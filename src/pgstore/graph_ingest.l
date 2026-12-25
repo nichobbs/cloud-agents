@@ -28,7 +28,7 @@ import CloudAgents.GraphIngestOutbox
 import CloudAgents.Pg
 import CloudAgents.Scope.{TenantScope}
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 func newId(): String {
@@ -63,8 +63,8 @@ func rowCols(): String {
     " AS delivered_at"
 }
 
-func toRow(r: in DbRow): CloudAgents.Repository.GraphIngestOutboxRow {
-  return CloudAgents.Repository.GraphIngestOutboxRow(
+func toRow(r: in DbRow): CloudAgents.Repository.Types.GraphIngestOutboxRow {
+  return CloudAgents.Repository.Types.GraphIngestOutboxRow(
     id = c(r, "id"),
     sessionId = c(r, "session_id"),
     body = c(r, "body"),
@@ -82,7 +82,7 @@ func toRow(r: in DbRow): CloudAgents.Repository.GraphIngestOutboxRow {
 /// A new row is due at once.
 pub func enqueueGraphIngest(
   sessionId: in String, body: in String, url: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[CloudAgents.Repository.GraphIngestOutboxRow, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.GraphIngestOutboxRow, CloudAgents.Db.DbError] {
   val bodyHash = CloudAgents.Crypto.sha256Base64(body)
   val u = CloudAgents.PgStore.open(sc)?
   defer {
@@ -100,7 +100,7 @@ pub func enqueueGraphIngest(
 /// One row by id, or None.
 pub func getGraphIngest(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.GraphIngestOutboxRow], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.GraphIngestOutboxRow], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -124,21 +124,21 @@ pub func claimGraphIngest(id: in String, sc: in CloudAgents.Pg.TenantScope): Res
 /// each back under its owner's scope.
 pub func claimDueGraphIngest(
   limit: in Int, leaseSeconds: in Int
-): Result[slice[CloudAgents.Repository.ClaimedGraphIngest], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.ClaimedGraphIngest], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val keys = CloudAgents.PgStore.q(u, "SELECT tenant_id, id, user_id FROM public.claim_graph_ingest_outbox(@p0::integer, @p1::integer)", [toString(limit), toString(leaseSeconds)])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.ClaimedGraphIngest] = []
+  var acc: slice[CloudAgents.Repository.Types.ClaimedGraphIngest] = []
   for k in keys {
     val sc = CloudAgents.Scope.TenantScope(tenantId = c(k, "tenant_id"), userId = c(k, "user_id"))
     // The lease has committed: a failed read-back leaves the row for a
     // later drain once the lease runs out.
     match getGraphIngest(c(k, "id"), sc) {
       case Ok(Some(row)) -> {
-        acc = acc.append(CloudAgents.Repository.ClaimedGraphIngest(tenantScope = sc, row = row))
+        acc = acc.append(CloudAgents.Repository.Types.ClaimedGraphIngest(tenantScope = sc, row = row))
       }
       case Ok(None) -> println("WARNING: claimed graph-ingest row " + c(k, "id") + " vanished before delivery")
       case Err(e) -> println(
@@ -211,21 +211,21 @@ pub func pruneDeliveredGraphIngest(retentionDays: in Int): Result[Int, CloudAgen
   if rows.length == 0 {
     return Ok(value = 0)
   }
-  return Ok(value = CloudAgents.Repository.parseNatString(c(rows[0], "n")))
+  return Ok(value = CloudAgents.Repository.Types.parseNatString(c(rows[0], "n")))
 }
 
-func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Crypto(error = e)
+func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Crypto(error = e)
 }
 
-func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Db(error = e)
+func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Db(error = e)
 }
 
 /// Store (or replace) the tenant's graph-ingest bearer, encrypted at rest.
 pub func putTenantGraphIngestToken(
   token: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Unit, CloudAgents.Repository.CredentialError] {
+): Result[Unit, CloudAgents.Repository.Types.CredentialError] {
   val encrypted = match CloudAgents.Crypto.encrypt(token) {
     case Ok(blob) -> blob
     case Err(e) -> return Err(error = cryptoErr(e))
@@ -261,7 +261,7 @@ pub func tenantGraphIngestTokenStatus(sc: in CloudAgents.Pg.TenantScope): Result
 /// is an error.
 pub func tenantGraphIngestToken(
   sc: in CloudAgents.Pg.TenantScope
-): Result[Option[String], CloudAgents.Repository.CredentialError] {
+): Result[Option[String], CloudAgents.Repository.Types.CredentialError] {
   val u = match CloudAgents.PgStore.open(sc) { case Ok(x) -> x; case Err(e) -> return Err(error = dbErr(e)) }
   defer {
     CloudAgents.PgStore.release(u)
