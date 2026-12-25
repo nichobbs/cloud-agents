@@ -1382,7 +1382,9 @@ func ledgerDetectedStatements(): slice[String] {
       "CHECK (source IN ('declared', 'observed', 'system', 'detected'))",
     "ALTER TABLE public.ledger_entries ADD COLUMN detect_key text NOT NULL DEFAULT ''",
     "CREATE UNIQUE INDEX ledger_entries_detect_key ON public.ledger_entries (tenant_id, session_id, detect_key) " +
-      "WHERE detect_key <> ''"
+      "WHERE detect_key <> ''",
+    // The rules a profile pre-authorises to cancel a run, comma separated; "" = never.
+    "ALTER TABLE public.profiles ADD COLUMN detect_cancel_rules text NOT NULL DEFAULT ''"
   ]
 }
 

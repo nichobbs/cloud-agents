@@ -16,8 +16,16 @@ import CloudAgents.Repository
 import CloudAgents.Scope
 import CloudAgents.SessionStore
 
+/// A ledger write that failed, to be tried again.
+pub record Unsaved {
+  pub ledgerEntry: LedgerEntry
+  pub key: String
+}
+
 /// The monitor of one run.
 pub ref record Monitor {
+  var unsaved: slice[Unsaved]
+  var lossNoted: Bool
   var evaluation: Evaluation
   var lastSeq: Long
   var broken: Bool
@@ -119,29 +127,62 @@ func entryFor(
   )
 }
 
-func write(m: in Monitor, entry: in LedgerEntry, key: in String): Unit {
+func save(m: in Monitor, entry: in LedgerEntry, key: in String): Bool {
   match CloudAgents.Ledger.Store.upsertDetected(m.tenant, entry, m.runKey + "|" + key) {
-    case Ok(_) -> ()
-    case Err(e) -> println(
-      "WARNING: recording a behaviour rule entry for session " + m.sessionId + " failed: " +
-        CloudAgents.Db.dbErrorMessage(e)
-    )
+    case Ok(_) -> return true
+    case Err(e) -> {
+      println(
+        "WARNING: recording a behaviour rule entry for session " + m.sessionId + " failed: " +
+          CloudAgents.Db.dbErrorMessage(e)
+      )
+      return false
+    }
   }
 }
 
-func notEvaluated(m: in Monitor, why: in String): Unit {
-  write(
-    m,
-    entryFor(
-      m.sessionId,
-      "info",
-      "Behaviour rules: not evaluated (" + why + ")",
-      "This run was not checked by the behaviour rules. It is not a clean result.",
-      none,
-      none
-    ),
-    "not_evaluated"
-  )
+// Keeps at most one unsaved entry per key: the latest.
+func keep(unsaved: in slice[Unsaved], next: in Unsaved): slice[Unsaved] {
+  var acc: slice[Unsaved] = []
+  var i = 0
+  while i < unsaved.length.toInt() {
+    if unsaved[i].key != next.key {
+      acc = acc.append(unsaved[i])
+    }
+    i = i + 1
+  }
+  return acc.append(next)
+}
+
+func write(m: in Monitor, entry: in LedgerEntry, key: in String): Unit {
+  if not save(m, entry, key) {
+    m.unsaved = keep(m.unsaved, Unsaved(ledgerEntry = entry, key = key))
+  }
+}
+
+func retryUnsaved(m: in Monitor): Unit {
+  var left: slice[Unsaved] = []
+  var i = 0
+  while i < m.unsaved.length.toInt() {
+    val u = m.unsaved[i]
+    if not save(m, u.ledgerEntry, u.key) {
+      left = left.append(u)
+    }
+    i = i + 1
+  }
+  m.unsaved = left
+}
+
+// `severity` "review" puts the note in the owner's inbox: nothing was checked.
+func note(m: in Monitor, severity: in String, key: in String, summary: in String, detail: in String): Unit {
+  write(m, entryFor(m.sessionId, severity, summary, detail, none, none), key)
+}
+
+func notEvaluated(m: in Monitor, severity: in String, why: in String): Unit {
+  note(m, severity, "not_evaluated", "Behaviour rules: not evaluated (" + why + ")", "This run was not checked by the behaviour rules. It is not a clean result.")
+}
+
+func partly(m: in Monitor, severity: in String, why: in String): Unit {
+  note(m, severity, "incomplete", "Behaviour rules: run only partly evaluated (" + why + ")", "Some of this run's output was not checked, so this is not a clean result.")
 }
 
 /// Start monitoring a run. `since` is the run's start in the permission rows'
@@ -158,7 +199,10 @@ pub func begin(
     case Ok(Some(n)) -> toString(n)
     case _ -> since
   }
+  val noneUnsaved: slice[Unsaved] = []
   val m = Monitor(
+    unsaved = noneUnsaved,
+    lossNoted = false,
     evaluation = CloudAgents.Detect.Claude.begin(harness, prompt, noDenials),
     lastSeq = -1.toLong(),
     broken = false,
@@ -168,7 +212,7 @@ pub func begin(
     since = since
   )
   if not m.evaluation.supported {
-    notEvaluated(m, "no adapter for this harness")
+    notEvaluated(m, "info", "no adapter for this harness")
   }
   return m
 }
@@ -226,10 +270,15 @@ pub func observe(m: in Monitor, events: in slice[CaptureEvent]): Unit {
   if m.broken or not m.evaluation.supported {
     return ()
   }
+  retryUnsaved(m)
   var fresh: slice[CaptureEvent] = []
+  var refusals = false
   var i = 0
   while i < events.length.toInt() {
     if events[i].seq > m.lastSeq {
+      if events[i].payload.contains("\"is_error\":true") {
+        refusals = true
+      }
       fresh = fresh.append(events[i])
       m.lastSeq = events[i].seq
     }
@@ -239,7 +288,9 @@ pub func observe(m: in Monitor, events: in slice[CaptureEvent]): Unit {
     return ()
   }
   try {
-    val done = consume(withDenials(m.evaluation, denialsOf(m)), fresh)
+    // Only a failed result can be a refusal, so only then ask the database.
+    val before = if refusals { withDenials(m.evaluation, denialsOf(m)) } else { m.evaluation }
+    val done = consume(before, fresh)
     m.evaluation = done.evaluation
     var h = 0
     while h < done.fired.length.toInt() {
@@ -252,27 +303,37 @@ pub func observe(m: in Monitor, events: in slice[CaptureEvent]): Unit {
       )
       h = h + 1
     }
+    if m.evaluation.lost and not m.lossNoted {
+      m.lossNoted = true
+      partly(m, "review", "an event could not be read")
+    }
   } catch Bug as b {
     m.broken = true
     println("WARNING: behaviour rules failed for session " + m.sessionId + ": " + b.message)
-    notEvaluated(m, "evaluation failed")
+    notEvaluated(m, "review", "evaluation failed")
   }
 }
 
-/// Say that the run ended without its whole output being checked.
+/// The run is over: try failed writes once more, and say so if one is still lost.
+pub func finish(m: in Monitor): Unit {
+  retryUnsaved(m)
+  if m.unsaved.length.toInt() > 0 {
+    partly(m, "review", "a result could not be saved")
+  }
+}
+
+/// The run ended and only the output read so far was checked.
 pub func incomplete(m: in Monitor, why: in String): Unit {
   if m.evaluation.supported and not m.broken {
-    write(
-      m,
-      entryFor(
-        m.sessionId,
-        "info",
-        "Behaviour rules: run only partly evaluated (" + why + ")",
-        "The rules saw the output up to the point the run ended. The rest was not checked, so this is not a clean result.",
-        none,
-        none
-      ),
-      "incomplete"
-    )
+    partly(m, "info", why)
   }
+  finish(m)
+}
+
+/// The run ended and none of its output could be read.
+pub func unchecked(m: in Monitor, severity: in String, why: in String): Unit {
+  if m.evaluation.supported and not m.broken {
+    notEvaluated(m, severity, why)
+  }
+  finish(m)
 }

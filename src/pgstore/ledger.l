@@ -505,7 +505,7 @@ pub func insertEntryIn(u: in CloudAgents.PgStore.PgUnit, e: in LedgerEntry): Res
 }
 
 /// Write a behaviour-rule entry once per `detectKey`: a repeat replaces its
-/// detail and severity, leaving any human review untouched.
+/// detail (a rule's severity is fixed), leaving any human review untouched.
 pub func upsertDetected(
   sc: in CloudAgents.Pg.TenantScope, e: in LedgerEntry, detectKey: in String
 ): Result[Unit, CloudAgents.Db.DbError] {
@@ -588,6 +588,11 @@ pub func reviewEntry(
   val seq = bump(u, sessionId, ts)?
   CloudAgents.PgStore.ex(u, "UPDATE ledger_entries SET review_state = @p2, review_by = @p3, review_at = " + CloudAgents.Pg.msIn(4) + ", review_comment = @p5, updated_seq = @p6::bigint WHERE session_id = @p0 AND id = @p1", [sessionId, entry.id, reviewState, by, ts, body, seq])?
   val fb = insertFeedback(u, sessionId, entry.id, entry.itemId, kind, body, by, ts, seq)?
+  // A review of a rule hit is the owner's record: it is never sent to the agent,
+  // which would learn what was noticed.
+  if entry.source == "detected" {
+    CloudAgents.PgStore.ex(u, "UPDATE ledger_feedback SET delivered_at = " + CloudAgents.Pg.msIn(2) + " WHERE session_id = @p0 AND id = @p1", [sessionId, fb.id, ts])?
+  }
   CloudAgents.PgStore.commit(u)?
   return Ok(value = fb)
 }

@@ -25,9 +25,12 @@ pub record Adapter {
   pub denials: slice[Denial]
 }
 
+/// `lost` is true when the line looks like an event but could not be read, so
+/// the run must not count as fully checked.
 pub record Adapted {
   pub adapter: Adapter
   pub events: slice[ToolEvent]
+  pub lost: Bool
 }
 
 pub func supports(harness: in String): Bool {
@@ -165,7 +168,7 @@ func adaptRoot(a: in Adapter, seq: in Long, root: in JsonElement): Adapted {
   val none: slice[ToolEvent] = []
   val t = str(root, "type")
   if t != "assistant" and t != "user" {
-    return Adapted(adapter = a, events = none)
+    return Adapted(adapter = a, events = none, lost = t == "redaction_failed")
   }
   val content = match Std.Json.tryGetProperty(root, "message") {
     case Some(m) -> if Std.Json.valueKind(m) == kindObject {
@@ -188,9 +191,17 @@ func adaptRoot(a: in Adapter, seq: in Long, root: in JsonElement): Adapted {
             val input = match Std.Json.tryGetProperty(b, "input") { case Some(i) -> i; case None -> b }
             val ev = toolEvent(seq, str(b, "id"), str(b, "name"), input)
             events = events.append(ev)
-            if calls.length.toInt() < maxPendingCalls {
-              calls = calls.append(ev)
+            // Past the cap the oldest unanswered call is forgotten, not the newest.
+            if calls.length.toInt() >= maxPendingCalls {
+              var kept: slice[ToolEvent] = []
+              var k = 1
+              while k < calls.length.toInt() {
+                kept = kept.append(calls[k])
+                k = k + 1
+              }
+              calls = kept
             }
+            calls = calls.append(ev)
           } else if bt == "tool_result" {
             val id = str(b, "tool_use_id")
             var isError = false
@@ -226,24 +237,56 @@ func adaptRoot(a: in Adapter, seq: in Long, root: in JsonElement): Adapted {
     }
     case None -> ()
   }
-  return Adapted(adapter = Adapter(calls = calls, denials = a.denials), events = events)
+  return Adapted(adapter = Adapter(calls = calls, denials = a.denials), events = events, lost = false)
 }
 
-/// The tool events one captured event carries (none for any other event or a
-/// line that is not JSON).
-pub func adapt(a: in Adapter, event: in CaptureEvent): Adapted {
-  val none: slice[ToolEvent] = []
-  val doc = match Std.Json.tryParseJson(event.payload) {
+// A lone UTF-16 surrogate parses but cannot be read back as a string, which
+// would hide the whole line. Surrogate escapes become U+FFFD; the rules match
+// ASCII, so nothing they look for is lost.
+func withoutSurrogates(payload: in String): String {
+  var acc = ""
+  var from = 0
+  var i = 0
+  val n = payload.length.toInt()
+  while i + 5 < n {
+    if payload.substring(i, 1) == "\\" and payload.substring(i + 1, 1) == "u" and
+      "dD".contains(payload.substring(i + 2, 1)) and "89abcdefABCDEF".contains(payload.substring(i + 3, 1)) {
+      acc = acc + payload.substring(from, i - from) + "\\ufffd"
+      i = i + 6
+      from = i
+    } else {
+      i = i + 1
+    }
+  }
+  return acc + payload.substring(from, n - from)
+}
+
+func readLine(a: in Adapter, seq: in Long, payload: in String): Option[Adapted] {
+  val doc = match Std.Json.tryParseJson(payload) {
     case Ok(d) -> d
-    case Err(_) -> return Adapted(adapter = a, events = none)
+    case Err(_) -> return None
   }
   defer {
     Std.Json.disposeJson(doc)
   }
   return try {
-    adaptRoot(a, event.seq, Std.Json.rootElement(doc))
+    Some(value = adaptRoot(a, seq, Std.Json.rootElement(doc)))
   } catch Bug as b {
-    Adapted(adapter = a, events = none)
+    None
+  }
+}
+
+/// The tool events one captured event carries. Plain text lines carry none; a
+/// JSON line that cannot be read is reported as `lost`.
+pub func adapt(a: in Adapter, event: in CaptureEvent): Adapted {
+  val none: slice[ToolEvent] = []
+  match readLine(a, event.seq, event.payload) {
+    case Some(r) -> return r
+    case None -> ()
+  }
+  match readLine(a, event.seq, withoutSurrogates(event.payload)) {
+    case Some(r) -> return r
+    case None -> return Adapted(adapter = a, events = none, lost = event.payload.startsWith("{"))
   }
 }
 
@@ -252,10 +295,12 @@ pub record Evaluation {
   pub supported: Bool
   pub adapter: Adapter
   pub state: State
+  /// Some event could not be read.
+  pub lost: Bool
 }
 
 pub func begin(harness: in String, prompt: in String, denials: in slice[Denial]): Evaluation {
-  return Evaluation(supported = supports(harness), adapter = start(denials), state = initial(prompt))
+  return Evaluation(supported = supports(harness), adapter = start(denials), state = initial(prompt), lost = false)
 }
 
 /// Feed a batch of captured events; the hits are those this batch raised or
@@ -272,10 +317,12 @@ pub func consume(ev0: in Evaluation, events: in slice[CaptureEvent]): Evaluated 
   }
   var adapter = ev0.adapter
   var state = ev0.state
+  var lost = ev0.lost
   var i = 0
   while i < events.length.toInt() {
     val a = adapt(adapter, events[i])
     adapter = a.adapter
+    lost = lost or a.lost
     var t = 0
     while t < a.events.length.toInt() {
       val r = step(state, a.events[t])
@@ -289,7 +336,7 @@ pub func consume(ev0: in Evaluation, events: in slice[CaptureEvent]): Evaluated 
     }
     i = i + 1
   }
-  return Evaluated(evaluation = Evaluation(supported = true, adapter = adapter, state = state), fired = fired)
+  return Evaluated(evaluation = Evaluation(supported = true, adapter = adapter, state = state, lost = lost), fired = fired)
 }
 
 func replaceHit(hits: in slice[Hit], hit: in Hit): slice[Hit] {
@@ -309,7 +356,8 @@ pub func withDenials(e: in Evaluation, denials: in slice[Denial]): Evaluation {
   return Evaluation(
     supported = e.supported,
     adapter = Adapter(calls = e.adapter.calls, denials = denials),
-    state = e.state
+    state = e.state,
+    lost = e.lost
   )
 }
 

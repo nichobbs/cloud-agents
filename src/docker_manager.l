@@ -1759,6 +1759,7 @@ pub func streamSessionMessage(
     // not dropped — there is no later tick to re-read it (#973).
     val rd = CloudAgents.Capture.Render.renderLogDelta(finalLogs, offset, nextSeq, lastHash, true)
     CloudAgents.Detect.Monitor.observe(detector, rd.events)
+    CloudAgents.Detect.Monitor.finish(detector)
     if rd.events.length.toInt() > 0 {
       match CloudAgents.Repository.appendSessionEventsRedacted(sessionId, runScope(sessionId, userId), rd.events, rd.detections) {
         case Ok(_) -> ()
@@ -1802,10 +1803,16 @@ pub func streamSessionMessage(
 
 // A run with no live client that did not succeed leaves no output to check.
 func recordUncheckedRun(
-  sessionId: in String, userId: in String, harness: in String, prompt: in String, since: in String, why: in String
+  sessionId: in String,
+  userId: in String,
+  harness: in String,
+  prompt: in String,
+  since: in String,
+  severity: in String,
+  why: in String,
 ): Unit {
   val detector = CloudAgents.Detect.Monitor.begin(sessionId, runScope(sessionId, userId), harness, prompt, since)
-  CloudAgents.Detect.Monitor.incomplete(detector, why)
+  CloudAgents.Detect.Monitor.unchecked(detector, severity, why)
 }
 
 // NOTE: all Result inspection below is match-based. The Std.Core convenience
@@ -2008,27 +2015,35 @@ pub func runSessionMessageBlocking(
   }
   if not finished {
     val containerId = sessionContainerId(sessionId)
+    val logs = if containerId.length > 0 { partialContainerLogs(containerId) } else { "" }
     if containerId.length > 0 {
       val _ = terminateSessionContainer(containerId)
     }
-    recordUncheckedRun(sessionId, userId, harness, prompt, toString(startMs), "timed out")
+    if logs.length > 0 {
+      val detector = CloudAgents.Detect.Monitor.begin(sessionId, runScope(sessionId, userId), harness, prompt, toString(startMs))
+      CloudAgents.Detect.Monitor.observe(detector, CloudAgents.Capture.parseStreamJson(logs, 0.toLong(), "").events)
+      CloudAgents.Detect.Monitor.incomplete(detector, "timed out")
+    } else {
+      recordUncheckedRun(sessionId, userId, harness, prompt, toString(startMs), "review", "timed out and its output could not be read")
+    }
     return Err(error = "Container run timed out after 30 minutes")
   }
   if cell.isSuccess {
     val finalLogs = cell.output
-    // A run with no live client has no poll-loop capture: check it once, whole.
-    val detector = CloudAgents.Detect.Monitor.begin(sessionId, runScope(sessionId, userId), harness, prompt, toString(startMs))
-    CloudAgents.Detect.Monitor.observe(detector, CloudAgents.Capture.parseStreamJson(finalLogs, 0.toLong(), "").events)
     // End-of-run provenance emission (best-effort; never fails the run).
     // The end-of-run work below runs outside the poll loop; renew first so
     // it starts with a fresh heartbeat (#1194).
     renewRunHeartbeat(sessionId, userId)
+    // A run with no live client has no poll-loop capture: check it once, whole.
+    val detector = CloudAgents.Detect.Monitor.begin(sessionId, runScope(sessionId, userId), harness, prompt, toString(startMs))
+    CloudAgents.Detect.Monitor.observe(detector, CloudAgents.Capture.parseStreamJson(finalLogs, 0.toLong(), "").events)
+    CloudAgents.Detect.Monitor.finish(detector)
     writeBackClaudeLogin(sessionId, harness, userId)
     emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs)
     queueHandoffPush(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }
-  recordUncheckedRun(sessionId, userId, harness, prompt, toString(startMs), "the run failed")
+  recordUncheckedRun(sessionId, userId, harness, prompt, toString(startMs), "info", "the run failed")
   return Err(error = cell.error)
 }
 
