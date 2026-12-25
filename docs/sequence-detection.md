@@ -23,7 +23,19 @@ count. The agent never sees these entries: not in `ledger_get_state`, not in the
 with no output, a result not saved, an unreadable event) are severity `review`, so they reach the inbox. A harness with no adapter gets a "not evaluated" entry. A run that fails, times out or loses its client gets a
 "partly evaluated" entry: output after the last batch read is not checked. Nothing here fails or stops a run.
 
-Opt-in cancel is not built.
+## Opt-in cancel
+
+Off by default. A profile names the rules that may cancel (`GET`/`POST /api/profiles/{pid}/detect-cancel`,
+`{"rules":"R1,R3"}`, `profiles.detect_cancel_rules`, or the boxes in the profile form). Only the profile's owner can
+change it; nothing in a repository and nothing an agent can call turns it on or off. No profile, an empty value or a
+failed read all mean never cancel. A hit on a named rule while the run is in progress cancels that run only, the same
+way the user's cancel does (never a freeze), and the hit's ledger entry says what happened. A profile with cancel rules
+makes a scheduled run read its log every 5 seconds; a run is otherwise checked at its end. Containment is only as
+timely as the log: what the agent did before the next read has already happened. An agent can also get ahead of it: a
+log too large to fetch in 1.5 seconds, or one the runtime has rotated, stops mid-run reading. A hit seen only after the
+run ended cannot cancel, and its entry says so. A cancel that fails is tried three times; the run keeps going and is not
+reported as cancelled. Run the rules in report-only mode over
+real sessions and read their hits before naming any here.
 
 ## Choices the spec did not fix
 

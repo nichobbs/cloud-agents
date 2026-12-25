@@ -124,6 +124,38 @@ pub func initial(prompt: in String): State {
   )
 }
 
+/// The rule ids of a comma separated list ("R1,R3"), in rule order, or None when
+/// it names anything else. "" is the empty list: no rule may cancel.
+pub func parseRuleList(text: in String): Option[slice[String]] {
+  val all: slice[String] = ["R1", "R2", "R3", "R4", "R5"]
+  val named = CloudAgents.Ledger.Model.splitOn(text, ",")
+  var i = 0
+  while i < named.length.toInt() {
+    val one = named[i].trim()
+    if one.length.toInt() > 0 and not has(all, one) {
+      return None
+    }
+    i = i + 1
+  }
+  var acc: slice[String] = []
+  var r = 0
+  while r < all.length.toInt() {
+    var k = 0
+    var found = false
+    while k < named.length.toInt() {
+      if named[k].trim() == all[r] {
+        found = true
+      }
+      k = k + 1
+    }
+    if found {
+      acc = acc.append(all[r])
+    }
+    r = r + 1
+  }
+  return Some(value = acc)
+}
+
 // ── Small helpers ─────────────────────────────────────────────────────────────
 func has(xs: in slice[String], x: in String): Bool {
   var i = 0

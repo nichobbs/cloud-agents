@@ -26,6 +26,11 @@ pub record Unsaved {
 pub ref record Monitor {
   var unsaved: slice[Unsaved]
   var lossNoted: Bool
+  /// Rules the profile pre-authorises to cancel the run.
+  var cancelRules: slice[String]
+  /// The hit that asks for a cancel (at most one), and what came of it.
+  var cancelHit: slice[Hit]
+  var cancelNote: String
   var evaluation: Evaluation
   var lastSeq: Long
   var broken: Bool
@@ -178,11 +183,77 @@ func note(m: in Monitor, severity: in String, key: in String, summary: in String
 }
 
 func notEvaluated(m: in Monitor, severity: in String, why: in String): Unit {
-  note(m, severity, "not_evaluated", "Behaviour rules: not evaluated (" + why + ")", "This run was not checked by the behaviour rules. It is not a clean result.")
+  note(
+    m,
+    severity,
+    "not_evaluated",
+    "Behaviour rules: not evaluated (" + why + ")",
+    "This run was not checked by the behaviour rules. It is not a clean result."
+  )
 }
 
 func partly(m: in Monitor, severity: in String, why: in String): Unit {
-  note(m, severity, "incomplete", "Behaviour rules: run only partly evaluated (" + why + ")", "Some of this run's output was not checked, so this is not a clean result.")
+  note(
+    m,
+    severity,
+    "incomplete",
+    "Behaviour rules: run only partly evaluated (" + why + ")",
+    "Some of this run's output was not checked, so this is not a clean result."
+  )
+}
+
+// The profile's pre-authorisation. No profile, no setting, or a failed read all
+// mean never cancel.
+func cancelRulesOf(sessionId: in String, sc: in CloudAgents.Scope.TenantScope, profileId: in String): slice[String] {
+  val never: slice[String] = []
+  if profileId.length.toInt() == 0 {
+    return never
+  }
+  // Profiles live in the owner's personal tenant, whatever tenant the session is in.
+  return match CloudAgents.Repository.detectCancelRules(CloudAgents.Scope.personalScope(sc.userId), profileId) {
+    case Ok(Some(stored)) -> match parseRuleList(stored) { case Some(xs) -> xs; case None -> never }
+    case Ok(None) -> never
+    case Err(e) -> {
+      println("WARNING: reading the cancel rules for session " + sessionId + " failed: " + CloudAgents.Db.dbErrorMessage(e))
+      never
+    }
+  }
+}
+
+func recordHit(m: in Monitor, hit: in Hit): Unit {
+  val summary = hit.ruleId + " " + ruleTitle(hit.ruleId) + ": " + hit.target
+  var detail = detailOf(hit)
+  if m.cancelNote.length.toInt() > 0 and m.cancelHit.length.toInt() > 0 and m.cancelHit[0].ruleId == hit.ruleId and m.cancelHit[0].target == hit.target {
+    detail = detail + " " + m.cancelNote
+  }
+  write(
+    m,
+    entryFor(m.sessionId, hit.severity, summary, detail, toString(hit.toSeq), toString(hit.fromSeq)),
+    hit.ruleId + "|" + hit.target
+  )
+}
+
+/// Whether this monitor can ever ask for a cancel.
+pub func mayCancel(m: in Monitor): Bool {
+  return m.evaluation.supported and m.cancelRules.length.toInt() > 0
+}
+
+/// The rule asking for the run to be cancelled, "" for none or once acted on.
+pub func wantsCancel(m: in Monitor): String {
+  return if m.cancelHit.length.toInt() > 0 and m.cancelNote.length.toInt() == 0 { m.cancelHit[0].ruleId } else { "" }
+}
+
+/// Record on the hit's entry what the pre-authorised cancel did.
+pub func cancelDone(m: in Monitor, cancelled: in Bool): Unit {
+  if m.cancelHit.length.toInt() == 0 {
+    return ()
+  }
+  m.cancelNote = if cancelled {
+    "The profile pre-authorises cancel for this rule: the run was cancelled."
+  } else {
+    "The profile pre-authorises cancel for this rule, but the run was not cancelled (it had ended, or stopping it failed)."
+  }
+  recordHit(m, m.cancelHit[0])
 }
 
 /// Start monitoring a run. `since` is the run's start in the permission rows'
@@ -193,6 +264,7 @@ pub func begin(
   harness: in String,
   prompt: in String,
   since: in String,
+  profileId: in String,
 ): Monitor {
   val noDenials: slice[Denial] = []
   val runSeq = match CloudAgents.SessionStore.currentRunSeq(sessionId, sc) {
@@ -200,9 +272,13 @@ pub func begin(
     case _ -> since
   }
   val noneUnsaved: slice[Unsaved] = []
+  val noHits: slice[Hit] = []
   val m = Monitor(
     unsaved = noneUnsaved,
     lossNoted = false,
+    cancelRules = cancelRulesOf(sessionId, sc, profileId),
+    cancelHit = noHits,
+    cancelNote = "",
     evaluation = CloudAgents.Detect.Claude.begin(harness, prompt, noDenials),
     lastSeq = -1.toLong(),
     broken = false,
@@ -295,12 +371,10 @@ pub func observe(m: in Monitor, events: in slice[CaptureEvent]): Unit {
     var h = 0
     while h < done.fired.length.toInt() {
       val hit = done.fired[h]
-      val summary = hit.ruleId + " " + ruleTitle(hit.ruleId) + ": " + hit.target
-      write(
-        m,
-        entryFor(m.sessionId, hit.severity, summary, detailOf(hit), toString(hit.toSeq), toString(hit.fromSeq)),
-        hit.ruleId + "|" + hit.target
-      )
+      if m.cancelHit.length.toInt() == 0 and containsString(m.cancelRules, hit.ruleId) {
+        m.cancelHit = [hit]
+      }
+      recordHit(m, hit)
       h = h + 1
     }
     if m.evaluation.lost and not m.lossNoted {
@@ -316,6 +390,10 @@ pub func observe(m: in Monitor, events: in slice[CaptureEvent]): Unit {
 
 /// The run is over: try failed writes once more, and say so if one is still lost.
 pub func finish(m: in Monitor): Unit {
+  // A hit that asked for a cancel too late (in the last output of the run) says so.
+  if wantsCancel(m).length.toInt() > 0 {
+    cancelDone(m, false)
+  }
   retryUnsaved(m)
   if m.unsaved.length.toInt() > 0 {
     partly(m, "review", "a result could not be saved")

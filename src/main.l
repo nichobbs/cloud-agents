@@ -1887,6 +1887,34 @@ impl Web.Handler for RouteUpdateProfile {
   }
 }
 
+record RouteGetDetectCancel {
+}
+
+impl Web.Handler for RouteGetDetectCancel {
+  func handle(req: in Web.Request): Web.Response {
+    return match CloudAgents.Profiles.getDetectCancel(pparam(req, "pid")) {
+      case Ok(body) -> jsonResp(200, body)
+      case Err(e) -> Web.errorResponse(e)
+    }
+  }
+}
+
+record RouteSetDetectCancel {
+}
+
+impl Web.Handler for RouteSetDetectCancel {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match DetectCancelRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return match CloudAgents.Profiles.setDetectCancel(pparam(req, "pid"), decoded) {
+      case Ok(body) -> jsonResp(200, body)
+      case Err(e) -> Web.errorResponse(e)
+    }
+  }
+}
+
 record RouteDeleteProfile {
 }
 
@@ -3774,6 +3802,8 @@ pub func main(): Unit {
   router = Web.addDelete(router, "/api/profiles/{pid}", RouteDeleteProfile())
   router = Web.addGet(router, "/api/profiles/{pid}/repo-mcp-trust", RouteGetRepoMcpTrust())
   router = Web.addPost(router, "/api/profiles/{pid}/repo-mcp-trust", RouteSetRepoMcpTrust())
+  router = Web.addGet(router, "/api/profiles/{pid}/detect-cancel", RouteGetDetectCancel())
+  router = Web.addPost(router, "/api/profiles/{pid}/detect-cancel", RouteSetDetectCancel())
   router = Web.addGet(router, "/api/profiles/{pid}/observer", RouteGetObserverSettings())
   router = Web.addPost(router, "/api/profiles/{pid}/observer", RouteSaveObserverSettings())
 

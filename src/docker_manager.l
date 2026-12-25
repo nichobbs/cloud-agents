@@ -34,6 +34,7 @@ import CloudAgents.Capture
 import CloudAgents.Capture.Render
 import CloudAgents.CheckpointBridge
 import CloudAgents.Detect.Monitor
+import CloudAgents.RunCancel
 import CloudAgents.GraphIngestDrain
 import CloudAgents.Workspace
 import CloudAgents.ToolPolicy
@@ -1040,6 +1041,20 @@ func renewRunHeartbeat(sessionId: in String, userId: in String): Unit {
 /// The session's current container id ("" when unknown / not owned by the
 /// caller). Owner-scoped via getSession; runs on the request thread where the
 /// identity is stamped, matching getRunOutputFrom.
+// The container id as the run's own scope sees it: a job or observer run's
+// request identity is the owner's personal tenant, where an organisation
+// session has no row.
+func sessionContainerIdIn(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): String {
+  return match CloudAgents.SessionStore.getSession(sessionId, sc) {
+    case Ok(Some(s)) -> s.containerId
+    case Ok(None) -> ""
+    case Err(_) -> ""
+  }
+}
+
+// How many times a rule's cancel is tried before giving up.
+val maxCancelAttempts = 3
+
 func sessionContainerId(sessionId: in String): String {
   return match CloudAgents.SessionStore.getSession(sessionId, CloudAgents.Auth.requestScope()) {
     case Ok(Some(s)) -> s.containerId
@@ -1392,7 +1407,11 @@ pub func streamSessionMessage(
     )
   }
   // Behaviour rules over the run's own captured events (docs/sequence-detection.md).
-  val detector = CloudAgents.Detect.Monitor.begin(sessionId, pollScope, harness, prompt, runStartedAt)
+  val detector = CloudAgents.Detect.Monitor.begin(sessionId, pollScope, harness, prompt, runStartedAt, profileId)
+  // The run number a behaviour rule's cancel is aimed at, and the rule once it fired.
+  val detectRunSeq = runSeqOf(sessionId, pollScope)
+  var ruleCancel = ""
+  var cancelAttempts = 0
   var finished = false
   var clientGone = false
   var timedOut = false
@@ -1447,7 +1466,7 @@ pub func streamSessionMessage(
   // the WHOLE container log (Lyric.Docker's logs wrapper has no incremental
   // fetch), so a shorter interval just multiplies full-log refetches for a
   // long, chatty run without meaningfully improving perceived latency.
-  while not finished and not clientGone and not timedOut {
+  while not finished and not clientGone and not timedOut and ruleCancel.length == 0 {
     // Capture the interval this tick actually waited on BEFORE pollMs is
     // mutated below (reset to minPollMs on fresh output, or backed off via
     // nextPollMs on a quiet tick) — the heartbeat accumulator at the bottom
@@ -1489,6 +1508,17 @@ pub func streamSessionMessage(
               ": " +
               CloudAgents.Db.dbErrorMessage(e)
           )
+        }
+      }
+      // Outside the events block, so a failed cancel is retried on quiet ticks too.
+      val wanted = CloudAgents.Detect.Monitor.wantsCancel(detector)
+      if not finished and wanted.length > 0 {
+        cancelAttempts = cancelAttempts + 1
+        if cancelForRule(sessionId, pollScope, detectRunSeq, containerId) {
+          ruleCancel = wanted
+          CloudAgents.Detect.Monitor.cancelDone(detector, true)
+        } else if cancelAttempts >= maxCancelAttempts {
+          CloudAgents.Detect.Monitor.cancelDone(detector, false)
         }
       }
       if rd.displayText.length > 0 {
@@ -1723,6 +1753,10 @@ pub func streamSessionMessage(
     if containerId.length == 0 {
       containerId = sessionContainerId(sessionId)
     }
+    if ruleCancel.length > 0 {
+      CloudAgents.Detect.Monitor.incomplete(detector, "cancelled by rule " + ruleCancel)
+      return Err(error = CloudAgents.RunCancel.ruleCancelPrefix() + ruleCancel)
+    }
     if containerId.length > 0 {
       val _ = terminateSessionContainer(containerId)
     }
@@ -1793,18 +1827,46 @@ pub func streamSessionMessage(
   return Err(error = cell.error)
 }
 
-// A run with no live client that did not succeed leaves no output to check.
-func recordUncheckedRun(
-  sessionId: in String,
-  userId: in String,
-  harness: in String,
-  prompt: in String,
-  since: in String,
-  severity: in String,
-  why: in String,
-): Unit {
-  val detector = CloudAgents.Detect.Monitor.begin(sessionId, runScope(sessionId, userId), harness, prompt, since)
-  CloudAgents.Detect.Monitor.unchecked(detector, severity, why)
+// How often a run with no live client is checked mid-run, when it may be cancelled.
+val detectPollIntervalMs = 5000
+
+// The number of the run in progress, -1 when it cannot be read (then nothing is cancelled).
+func runSeqOf(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Int {
+  return match CloudAgents.SessionStore.currentRunSeq(sessionId, sc) {
+    case Ok(Some(n)) -> n
+    case _ -> -1
+  }
+}
+
+// A cancel a behaviour rule was pre-authorised to make: the user's cancel, step
+// for step (docs/sequence-detection.md). The marker names the run it was raised
+// for, so it never reaches a later one. True when the run was cancelled.
+func cancelForRule(sessionId: in String, sc: in CloudAgents.Pg.TenantScope, runSeq: in Int, containerId: in String): Bool {
+  if runSeq < 0 {
+    return false
+  }
+  match CloudAgents.SessionStore.requestCancelRun(sessionId, sc, runSeq) {
+    case Ok(true) -> ()
+    case Ok(false) -> return false
+    case Err(e) -> {
+      println("WARNING: a behaviour rule could not record a cancel for " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      return false
+    }
+  }
+  val runId = CloudAgents.RunCancel.beforeStop(sessionId, sc)
+  // Without the container there is nothing to show the run was stopped.
+  if containerId.length == 0 {
+    return false
+  }
+  match terminateSessionContainer(containerId) {
+      case Ok(_) -> ()
+      case Err(e) -> {
+        println("WARNING: a behaviour rule could not stop the container of " + sessionId + ": " + e)
+        return false
+      }
+  }
+  CloudAgents.RunCancel.afterStop(sessionId, sc, runId)
+  return true
 }
 
 // NOTE: all Result inspection below is match-based. The Std.Core convenience
@@ -1992,7 +2054,18 @@ pub func runSessionMessageBlocking(
   val runStartedAt = CloudAgents.Repository.nowMillis()
   var observerCheckMs = 0
   var heartbeatMs = 0
-  while not finished and not CloudAgents.DockerPolicy.hasExceededRunTimeout(CloudAgents.Repository.nowMillisLong(), startMs, runWallClockCapMs) {
+  val detectScope = runScope(sessionId, userId)
+  val detector = CloudAgents.Detect.Monitor.begin(sessionId, detectScope, harness, prompt, toString(startMs), profileId)
+  val detectRunSeq = runSeqOf(sessionId, detectScope)
+  // Only a profile that pre-authorises a cancel pays for reading the log mid-run.
+  val mayCancel = CloudAgents.Detect.Monitor.mayCancel(detector)
+  var ruleCancel = ""
+  var cancelAttempts = 0
+  var detectMs = 0
+  var detectOffset = 0
+  var detectSeq = 0.toLong()
+  var detectHash = ""
+  while not finished and ruleCancel.length == 0 and not CloudAgents.DockerPolicy.hasExceededRunTimeout(CloudAgents.Repository.nowMillisLong(), startMs, runWallClockCapMs) {
     finished = taskWaitMs(t, pollMs)
     heartbeatMs = heartbeatMs + pollMs
     if heartbeatMs >= CloudAgents.SessionStore.runHeartbeatIntervalMs {
@@ -2004,19 +2077,46 @@ pub func runSessionMessageBlocking(
       observerCheckMs = 0
       CloudAgents.Ledger.Observer.midRunTick(sessionId, runStartedAt)
     }
+    detectMs = detectMs + pollMs
+    if mayCancel and not finished and detectMs >= detectPollIntervalMs {
+      detectMs = 0
+      val containerId = sessionContainerIdIn(sessionId, detectScope)
+      if containerId.length > 0 {
+        val rd = CloudAgents.Capture.Render.renderLogDelta(partialContainerLogs(containerId), detectOffset, detectSeq, detectHash, false)
+        if rd.consumed > 0 {
+          detectOffset = detectOffset + rd.consumed
+          detectSeq = rd.nextSeq
+          detectHash = rd.lastHash
+          CloudAgents.Detect.Monitor.observe(detector, rd.events)
+        }
+        val wanted = CloudAgents.Detect.Monitor.wantsCancel(detector)
+        if wanted.length > 0 {
+          cancelAttempts = cancelAttempts + 1
+          if cancelForRule(sessionId, detectScope, detectRunSeq, containerId) {
+            ruleCancel = wanted
+            CloudAgents.Detect.Monitor.cancelDone(detector, true)
+          } else if cancelAttempts >= maxCancelAttempts {
+            CloudAgents.Detect.Monitor.cancelDone(detector, false)
+          }
+        }
+      }
+    }
+  }
+  if ruleCancel.length > 0 {
+    CloudAgents.Detect.Monitor.incomplete(detector, "cancelled by rule " + ruleCancel)
+    return Err(error = CloudAgents.RunCancel.ruleCancelPrefix() + ruleCancel)
   }
   if not finished {
-    val containerId = sessionContainerId(sessionId)
+    val containerId = sessionContainerIdIn(sessionId, detectScope)
     val logs = if containerId.length > 0 { partialContainerLogs(containerId) } else { "" }
     if containerId.length > 0 {
       val _ = terminateSessionContainer(containerId)
     }
     if logs.length > 0 {
-      val detector = CloudAgents.Detect.Monitor.begin(sessionId, runScope(sessionId, userId), harness, prompt, toString(startMs))
       CloudAgents.Detect.Monitor.observe(detector, CloudAgents.Capture.parseStreamJson(logs, 0.toLong(), "").events)
       CloudAgents.Detect.Monitor.incomplete(detector, "timed out")
     } else {
-      recordUncheckedRun(sessionId, userId, harness, prompt, toString(startMs), "review", "timed out and its output could not be read")
+      CloudAgents.Detect.Monitor.unchecked(detector, "review", "timed out and its output could not be read")
     }
     return Err(error = "Container run timed out after 30 minutes")
   }
@@ -2027,7 +2127,6 @@ pub func runSessionMessageBlocking(
     // it starts with a fresh heartbeat (#1194).
     renewRunHeartbeat(sessionId, userId)
     // A run with no live client has no poll-loop capture: check it once, whole.
-    val detector = CloudAgents.Detect.Monitor.begin(sessionId, runScope(sessionId, userId), harness, prompt, toString(startMs))
     CloudAgents.Detect.Monitor.observe(detector, CloudAgents.Capture.parseStreamJson(finalLogs, 0.toLong(), "").events)
     CloudAgents.Detect.Monitor.finish(detector)
     writeBackClaudeLogin(sessionId, harness, userId)
@@ -2035,7 +2134,7 @@ pub func runSessionMessageBlocking(
     queueHandoffPush(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }
-  recordUncheckedRun(sessionId, userId, harness, prompt, toString(startMs), "info", "the run failed")
+  CloudAgents.Detect.Monitor.unchecked(detector, "info", "the run failed")
   return Err(error = cell.error)
 }
 

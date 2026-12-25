@@ -28,6 +28,8 @@ vi.mock('../lib/api', () => ({
     saveObserverSettings: vi.fn(),
     getRepoMcpTrust: vi.fn(),
     setRepoMcpTrust: vi.fn(),
+    getDetectCancel: vi.fn(),
+    setDetectCancel: vi.fn(),
   },
 }));
 
@@ -69,6 +71,8 @@ const EXISTING_PROFILE: Profile = {
 };
 
 beforeEach(() => {
+  vi.mocked(api.getDetectCancel).mockReset().mockResolvedValue({ rules: '' });
+  vi.mocked(api.setDetectCancel).mockReset().mockResolvedValue({ rules: '' });
   vi.mocked(api.getRepoMcpTrust).mockReset().mockResolvedValue({ trust: false, deployment: 'profile', effective: false });
   vi.mocked(api.setRepoMcpTrust).mockReset().mockResolvedValue({ trust: false, deployment: 'profile', effective: false });
   vi.mocked(api.getProfiles).mockReset().mockResolvedValue([]);
@@ -371,5 +375,31 @@ describe('Profiles observer settings', () => {
 
     expect(await screen.findByText('maxPassesPerDay must be between 1 and 500')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Update profile' })).toBeInTheDocument();
+  });
+
+  it('writes cancel rules only when ticked, and never when the stored value is unreadable', async () => {
+    const user = userEvent.setup();
+    render(<Profiles />);
+    await screen.findByText('No profiles yet — create one above.');
+    await user.type(screen.getByLabelText('Profile name'), 'quiet');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
+    expect(api.setDetectCancel).not.toHaveBeenCalled();
+
+    await user.click(screen.getByLabelText(/^R3:/));
+    await user.click(screen.getByLabelText(/^R1:/));
+    await user.type(screen.getByLabelText('Profile name'), 'strict');
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
+    expect(api.setDetectCancel).toHaveBeenLastCalledWith('p1', 'R1,R3');
+  });
+
+  it('leaves cancel rules alone when they cannot be loaded', async () => {
+    vi.mocked(api.getProfiles).mockResolvedValue([EXISTING_PROFILE]);
+    vi.mocked(api.getDetectCancel).mockRejectedValue(new Error('404'));
+    const user = userEvent.setup();
+    render(<Profiles />);
+    await user.click(await screen.findByRole('button', { name: `Edit ${EXISTING_PROFILE.name}` }));
+    expect(screen.getByLabelText(/^R1:/)).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Update profile' }));
+    expect(api.setDetectCancel).not.toHaveBeenCalled();
   });
 });

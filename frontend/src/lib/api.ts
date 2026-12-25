@@ -890,6 +890,25 @@ export const api = {
     return (await res.json()) as ObserverSettings;
   },
 
+  /** The behaviour rules ("R1,R3") a profile lets cancel a run; "" is none. */
+  getDetectCancel: async (profileId: string): Promise<{ rules: string }> => {
+    const res = await apiFetch(`${BASE}/api/profiles/${encodeURIComponent(profileId)}/detect-cancel`, {
+      headers: authHeaders(),
+    });
+    if (!res.ok) throw new Error(await errorMessage(res));
+    return (await res.json()) as { rules: string };
+  },
+
+  setDetectCancel: async (profileId: string, rules: string): Promise<{ rules: string }> => {
+    const res = await apiFetch(`${BASE}/api/profiles/${encodeURIComponent(profileId)}/detect-cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ rules }),
+    });
+    if (!res.ok) throw new Error(await errorMessage(res));
+    return (await res.json()) as { rules: string };
+  },
+
   /** Whether a profile trusts a cloned repository's own .mcp.json (off by default), the deployment's
    *  setting, and the effective result (docs/runner-isolation.md). */
   getRepoMcpTrust: async (profileId: string): Promise<{ trust: boolean; deployment: string; effective: boolean }> => {

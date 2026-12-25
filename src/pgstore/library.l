@@ -392,6 +392,36 @@ pub func setProfileRepoMcpTrust(
   return Ok(value = n)
 }
 
+/// The behaviour rules a profile pre-authorises to cancel a run
+/// (docs/sequence-detection.md), "R1,R3"; "" = none. None for no such profile.
+pub func detectCancelRules(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String
+): Result[Option[String], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT detect_cancel_rules FROM profiles WHERE id = @p0 AND user_id = @p1", [profileId, sc.userId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  return Ok(value = Some(value = col(rows[0], "detect_cancel_rules")))
+}
+
+/// Rows changed: 0 for no such profile of this user.
+pub func setDetectCancelRules(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String, rules: in String
+): Result[Int, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val n = CloudAgents.PgStore.ex(u, "UPDATE profiles SET detect_cancel_rules = @p2 WHERE id = @p0 AND user_id = @p1", [profileId, sc.userId, rules])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = n)
+}
+
 /// The delegation allowlist a session's profile carries: "" (no limit) for no
 /// profile or one without a list. A profile that no longer resolves gets
 /// "none:", which matches no harness, consistent with credentials failing
