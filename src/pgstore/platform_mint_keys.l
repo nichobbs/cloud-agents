@@ -2,9 +2,9 @@
 //! (docs/runner-credentials.md "Platform-minted tokens"), behind the `CloudAgents.Repository` facade.
 //!
 //! One row a tenant, encrypted at rest under the vault key and never returned by an endpoint. The key is an
-//! opaque bearer the platform minted for the `mint` scope; cloud-agents does not interpret it. Only the run
-//! start path decrypts it (`tenantPlatformMintKey`), to hand it to one runner so its package manager can reach the
-//! tenant's registry proxy.
+//! opaque bearer the platform minted for the `mint` scope; cloud-agents does not interpret it. Only the API
+//! decrypts it (`RunnerBroker.loadPlatformAccess`: run start, token renewal and the hand-off push), to ask the
+//! platform for a repository token. It is never given to a runner.
 @runtime_checked
 package CloudAgents.PgStore.PlatformMintKeys
 
