@@ -24,7 +24,7 @@ import CloudAgents.Crypto
 import CloudAgents.OrgModelCredentials
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 /// What a listing shows for one stored key: never the value.
@@ -45,15 +45,15 @@ func c(r: in DbRow, name: in String): String {
   return CloudAgents.PgStore.col(r, name)
 }
 
-func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Crypto(error = e)
+func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Crypto(error = e)
 }
 
-func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Db(error = e)
+func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Db(error = e)
 }
 
-func refused(code: in String): Result[ModelCredentialPutOutcome, CloudAgents.Repository.CredentialError] {
+func refused(code: in String): Result[ModelCredentialPutOutcome, CloudAgents.Repository.Types.CredentialError] {
   return Ok(value = ModelCredentialPutOutcome(stored = false, refusal = code))
 }
 
@@ -73,7 +73,7 @@ func namesIn(rows: in slice[DbRow]): slice[String] {
 /// ceiling together.
 pub func putModelCredential(
   sc: in CloudAgents.Pg.TenantScope, name: in String, value: in String
-): Result[ModelCredentialPutOutcome, CloudAgents.Repository.CredentialError] {
+): Result[ModelCredentialPutOutcome, CloudAgents.Repository.Types.CredentialError] {
   match CloudAgents.OrgModelCredentials.validateName(name) {
     case Ok(_) -> ()
     case Err(code) -> return refused("name_" + code)
@@ -163,7 +163,7 @@ pub func listNames(
 /// decrypted (a tampered blob, an unknown key id) is an error, never a skip and never a fallback.
 pub func modelCredentialValue(
   sc: in CloudAgents.Pg.TenantScope, name: in String
-): Result[Option[String], CloudAgents.Repository.CredentialError] {
+): Result[Option[String], CloudAgents.Repository.Types.CredentialError] {
   val u = match CloudAgents.PgStore.open(sc) {
     case Ok(x) -> x
     case Err(e) -> return Err(error = dbErr(e))

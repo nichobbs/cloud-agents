@@ -85,7 +85,7 @@ test "a budget of 0 is disabled, and a clock that moves backwards starts a fresh
   assertFalse(isExceeded(b, t0, 0), "budget 0 is never exceeded")
   assertFalse(isExceeded(b, t0 - 1000.toLong(), 1), "now before the window start: fresh, not exceeded")
   assertEqualInt(advance(b, t0 - 1.toLong()).count, 0, "backwards clock resets")
-  assertEqualInt(advance(b, t0 + 99999999999.toLong()).count, 0, "a huge elapsed time resets")
+  assertEqualInt(advance(b, t0 + 99999999999).count, 0, "a huge elapsed time resets")
 }
 
 test "the retry-after is the time left in the window, between 1 and 60 seconds" {
@@ -98,7 +98,7 @@ test "the retry-after is the time left in the window, between 1 and 60 seconds" 
 }
 
 test "buckets round-trip through their text form and garbage decodes to nothing" {
-  val b = Bucket(start = 1234567890123.toLong(), count = 7)
+  val b = Bucket(start = 1234567890123, count = 7)
   match decodeBucket(encodeBucket(b)) {
     case Some(d) -> {
       assertEqual(toString(d.start), "1234567890123", "start")
