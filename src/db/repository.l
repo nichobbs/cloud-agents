@@ -1151,6 +1151,18 @@ pub func setupScriptForProfile(
 /// "" (no limit) for no profile; a dangling profile id gets a list matching
 /// nothing, so a session whose profile was deleted does not gain delegation
 /// it was limited from.
+pub func detectCancelRules(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String
+): Result[Option[String], CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Library.detectCancelRules(sc, profileId)
+}
+
+pub func setDetectCancelRules(
+  sc: in CloudAgents.Pg.TenantScope, profileId: in String, rules: in String
+): Result[Int, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Library.setDetectCancelRules(sc, profileId, rules)
+}
+
 pub func delegateAllowForProfile(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
 ): Result[String, CloudAgents.Db.DbError] {

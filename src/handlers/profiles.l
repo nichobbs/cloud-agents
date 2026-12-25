@@ -14,6 +14,7 @@ import CloudAgents.Audit
 import CloudAgents.SecurityEvents
 import CloudAgents.Harnesses
 import CloudAgents.Repository
+import CloudAgents.Detect
 import CloudAgents.Db
 import CloudAgents.RunnerEnv
 
@@ -598,6 +599,47 @@ pub func deleteProfileHandler(pid: in String): Result[Unit, Web.ApiError] {
     return Err(Web.notFound("profile not found"))
   }
   return Ok(())
+}
+
+// ─── Behaviour rule cancel (docs/sequence-detection.md) ──────────────────────
+/// `rules` is "R1,R3"; "" turns cancel off.
+@generate(Json)
+pub record DetectCancelRequest {
+  pub rules: String
+}
+
+func detectCancelJson(rules: in String): String {
+  return "{\"rules\":\"" + rules + "\"}"
+}
+
+pub func getDetectCancel(pid: in String): Result[String, Web.ApiError] {
+  match CloudAgents.Repository.detectCancelRules(CloudAgents.Auth.requestScope(), pid) {
+    case Ok(Some(stored)) -> return Ok(value = detectCancelJson(stored))
+    case Ok(None) -> return Err(Web.notFound("profile not found"))
+    case Err(e) -> return Err(dbError(e))
+  }
+}
+
+pub func setDetectCancel(pid: in String, req: in DetectCancelRequest): Result[String, Web.ApiError] {
+  val rules = match CloudAgents.Detect.parseRuleList(req.rules) {
+    case Some(xs) -> xs
+    case None -> return Err(Web.badRequest("rules must be a comma separated list of R1, R2, R3, R4 or R5"))
+  }
+  var joined = ""
+  var i = 0
+  while i < rules.length.toInt() {
+    joined = if i == 0 { rules[i] } else { joined + "," + rules[i] }
+    i = i + 1
+  }
+  match CloudAgents.Repository.setDetectCancelRules(CloudAgents.Auth.requestScope(), pid, joined) {
+    case Ok(n) -> {
+      if n == 0 {
+        return Err(Web.notFound("profile not found"))
+      }
+      return Ok(value = detectCancelJson(joined))
+    }
+    case Err(e) -> return Err(dbError(e))
+  }
 }
 
 // ─── Repository MCP trust (docs/runner-isolation.md) ─────────────────────────
