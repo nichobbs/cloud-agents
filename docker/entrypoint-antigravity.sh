@@ -286,12 +286,14 @@ agy_cleanup() {
     cloud_agents_agy_restore /workspace || true
 }
 # After a TERM or INT has been passed on, wait for the child to finish (bounded: KILL after
-# CLOUD_AGENTS_TERM_GRACE_SECONDS, default 10) before `exit` runs the EXIT handler, so agy has written its last bytes
-# before the output file is flushed and the repository config is restored (#1484).
+# CLOUD_AGENTS_TERM_GRACE_SECONDS, default 5, under the 10s
+# stop grace the API gives the container, so the EXIT handler still runs before Docker's SIGKILL; #1495) before
+# `exit` runs the EXIT handler, so agy has written its last bytes before the output file is flushed and the
+# repository config is restored (#1484).
 agy_wait_after_term() {
     [ -n "$agy_pid" ] || return 0
     local killer
-    ( sleep "${CLOUD_AGENTS_TERM_GRACE_SECONDS:-10}"; kill -KILL "$agy_pid" 2>/dev/null ) >/dev/null 2>&1 &
+    ( sleep "${CLOUD_AGENTS_TERM_GRACE_SECONDS:-5}"; kill -KILL "$agy_pid" 2>/dev/null ) >/dev/null 2>&1 &
     killer=$!
     wait "$agy_pid" 2>/dev/null || true
     kill "$killer" 2>/dev/null || true
