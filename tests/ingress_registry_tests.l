@@ -92,3 +92,30 @@ test "withRegistry without NO_PROXY adds none and leaves the rest" {
   assertEqualInt(countName(after, "NO_PROXY"), 0, "nothing is proxied, so nothing to bypass")
   assertTrue(has(after, "npm_config_registry=https://ingress.example.com/npm/"), "path kept")
 }
+
+test "CLOUD_AGENTS_NPM_PROXY_ONLY is on for anything but blank and 0" {
+  assertFalse(CloudAgents.IngressRegistry.npmProxyOnlyFrom(""), "unset")
+  assertFalse(CloudAgents.IngressRegistry.npmProxyOnlyFrom("  "), "blank")
+  assertFalse(CloudAgents.IngressRegistry.npmProxyOnlyFrom("0"), "off")
+  assertTrue(CloudAgents.IngressRegistry.npmProxyOnlyFrom("1"), "on")
+  assertTrue(CloudAgents.IngressRegistry.npmProxyOnlyFrom("true"), "a mistyped on does not leave the registry open")
+}
+
+test "with npm proxy only, a full network run is refused and other policies are not" {
+  assertTrue(
+    CloudAgents.IngressRegistry.npmProxyOnlyProblem(true, "full").length.toInt() > 0,
+    "full bypasses the egress proxy"
+  )
+  assertEqual(CloudAgents.IngressRegistry.npmProxyOnlyProblem(true, "restricted"), "", "restricted goes through it")
+  assertEqual(CloudAgents.IngressRegistry.npmProxyOnlyProblem(true, "none"), "", "no network")
+  assertEqual(CloudAgents.IngressRegistry.npmProxyOnlyProblem(false, "full"), "", "switch off")
+}
+
+test "the npm proxy only banner warns when there is no usable proxy URL" {
+  assertEqual(CloudAgents.IngressRegistry.npmProxyOnlyBannerFor(false, ""), "", "off says nothing")
+  assertTrue(CloudAgents.IngressRegistry.npmProxyOnlyBannerFor(true, "").startsWith("WARNING:"), "no URL")
+  assertFalse(
+    CloudAgents.IngressRegistry.npmProxyOnlyBannerFor(true, "http://ingress:4873").startsWith("WARNING:"),
+    "usable"
+  )
+}

@@ -954,3 +954,43 @@ test "the cross-tenant listings find sync work and pending passes in every tenan
   assertTrue(bool(Store.claimObserverPass(watchedA, a)), "the pass is claimed under the session's scope")
   assertTrue(not listed(Store.pendingObserverSessions(100), watchedA), "a claimed pass is no longer listed")
 }
+
+test "registration refuses a batch that would pass the item cap, writing none of it" {
+  if not live() {
+    return
+  }
+  migrate()
+  val sc = fresh()
+  val sid = "s-" + uid()
+  var batch = 0
+  while batch < 5 {
+    var ids: slice[String] = []
+    var blanks: slice[String] = []
+    var i = 0
+    while i < 200 {
+      ids = ids.append("local:" + toString(batch) + "-" + toString(i))
+      blanks = blanks.append("")
+      i = i + 1
+    }
+    // The last batch leaves room for exactly one more item.
+    if batch == 4 {
+      var shortIds: slice[String] = []
+      var shortBlanks: slice[String] = []
+      var k = 0
+      while k < 199 {
+        shortIds = shortIds.append(ids[k])
+        shortBlanks = shortBlanks.append("")
+        k = k + 1
+      }
+      assertEqualInt(int(Store.registerItems(sid, sc, shortIds, shortBlanks, shortBlanks)), 199, "up to 999")
+    } else {
+      assertEqualInt(int(Store.registerItems(sid, sc, ids, blanks, blanks)), 200, "a full batch")
+    }
+    batch = batch + 1
+  }
+  val two: slice[String] = ["local:x", "local:y"]
+  val none: slice[String] = ["", ""]
+  assertEqualInt(int(Store.registerItems(sid, sc, two, none, none)), -1, "two would make 1001")
+  assertEqualInt(int(Store.registerItems(sid, sc, ["local:x"], [""], [""])), 1, "the 1000th fits")
+  assertEqualInt(int(Store.registerItems(sid, sc, ["local:x"], ["renamed"], [""])), 0, "refreshing at the cap still works")
+}

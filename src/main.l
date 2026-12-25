@@ -40,6 +40,7 @@ import CloudAgents.OrgSync
 import CloudAgents.Audit
 import CloudAgents.SecurityEvents
 import CloudAgents.SourceThrottle
+import CloudAgents.IngressRegistry
 import CloudAgents.NetworkPolicy
 import CloudAgents.RunnerEnv
 import CloudAgents.RunnerBroker
@@ -3595,6 +3596,16 @@ pub func main(): Unit {
   println(CloudAgents.WebSessionHandlers.cookieModeBanner())
   println(CloudAgents.NetworkPolicy.dockerTransportBannerNow())
   println(CloudAgents.NetworkPolicy.fullNetworkBanner())
+  val ingressProblem = CloudAgents.IngressRegistry.configProblem()
+  if ingressProblem.length > 0 {
+    println("WARNING: " + ingressProblem)
+  }
+  val npmBanner = CloudAgents.IngressRegistry.npmProxyOnlyBannerFor(
+    CloudAgents.IngressRegistry.npmProxyOnly(), CloudAgents.IngressRegistry.configuredUrl()
+  )
+  if npmBanner.length > 0 {
+    println(npmBanner)
+  }
   println(CloudAgents.RunnerEnv.repoMcpTrustBannerNow())
   for line in CloudAgents.OrgProxyStart.modelProxyBannersNow() {
     println(line)

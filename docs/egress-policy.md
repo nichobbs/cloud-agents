@@ -47,6 +47,8 @@ with the other tenants' running sessions** until per-session networks exist (tra
 Both compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.coolify.yml`)
 add:
 
+- `deploy/egress/start.sh`, the proxy's entrypoint: with `CLOUD_AGENTS_NPM_PROXY_ONLY` set it denies the public npm
+  registry ahead of the allowlist (docs/ingress-registry.md);
 - a network `agent_egress` with `internal: true` (Docker gives it no route out),
   **named explicitly** (`cloud-agents-egress`, override with
   `CLOUD_AGENTS_RESTRICTED_NETWORK`). Compose otherwise prefixes network names with the

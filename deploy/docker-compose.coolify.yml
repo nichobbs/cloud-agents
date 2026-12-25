@@ -101,6 +101,10 @@ services:
       # with the allowlisting proxy as its only way out; "full" must be chosen per
       # profile. An unrecognised value fails closed to restricted.
       - CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=${CLOUD_AGENTS_DEFAULT_NETWORK_POLICY:-restricted}
+      # The registry proxy for runners (docs/ingress-registry.md): optional. NPM_PROXY_ONLY
+      # also reaches the egress-proxy service below; set it once the proxy is deployed.
+      - CLOUD_AGENTS_INGRESS_URL=${CLOUD_AGENTS_INGRESS_URL:-}
+      - CLOUD_AGENTS_NPM_PROXY_ONLY=${CLOUD_AGENTS_NPM_PROXY_ONLY:-}
       # Extra hosts restricted containers reach directly instead of through the proxy.
       - CLOUD_AGENTS_EGRESS_NO_PROXY=${CLOUD_AGENTS_EGRESS_NO_PROXY:-}
       # Where the runner containers (on the internal network) reach the API for the MCP
@@ -486,11 +490,13 @@ services:
   egress-proxy:
     # The tag@digest is pinned here; scripts/check-egress.sh reads the default from this file.
     image: ${CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-ubuntu/squid:6.6-24.04_beta@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029}
-    # squid drops to the unprivileged `proxy` user, which cannot open the container's
-    # stdout pipe: hand the pipe to it first, then run squid in the foreground. The
-    # access log goes to stdout (docker compose logs egress-proxy).
-    entrypoint: ["sh", "-c", "chown proxy /dev/stdout && exec squid -N -f /etc/squid/squid.conf"]
+    # start.sh writes the npm deny list and runs squid in the foreground; the access log
+    # goes to stdout (docker compose logs egress-proxy).
+    entrypoint: ["sh", "/etc/squid/start.sh"]
+    environment:
+      - CLOUD_AGENTS_NPM_PROXY_ONLY=${CLOUD_AGENTS_NPM_PROXY_ONLY:-}
     volumes:
+      - ./deploy/egress/start.sh:/etc/squid/start.sh:ro
       - ./deploy/egress/squid.conf:/etc/squid/squid.conf:ro
       - ./deploy/egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
     networks:

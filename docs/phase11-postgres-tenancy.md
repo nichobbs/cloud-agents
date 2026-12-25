@@ -251,7 +251,8 @@ Maintenance endpoints (`trigger-jobs`, `drain-graph-ingest`, `drain-handoff-push
 `ledger-sync`, `reap`) must find due work across all tenants. This is done
 without a login role that bypasses RLS: a small set of `SECURITY DEFINER`
 claim functions each return `(tenant_id, id)` pairs for due items using
-`FOR UPDATE SKIP LOCKED`.
+`FOR UPDATE SKIP LOCKED` (each also returns the owner's `user_id`, and the
+membership-sync claim returns only `user_id`: `user_sync_state` has no tenant).
 
 The functions cannot be owned by `cloudagents_owner`: `FORCE ROW LEVEL
 SECURITY` applies to the table owner too, so a function running as the

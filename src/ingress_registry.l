@@ -100,6 +100,45 @@ pub func configProblem(): String {
   return ""
 }
 
+// ─── CLOUD_AGENTS_NPM_PROXY_ONLY ─────────────────────────────────────────────
+// The operator's statement that the registry proxy is deployed and runners must not reach the public npm
+// registry. The egress proxy enforces it for `restricted` runs (deploy/egress/start.sh reads the same
+// variable); the API refuses `full` runs, which do not go through the egress proxy.
+/// On for any value but unset, blank and `0`: a mistyped "on" must not leave the registry open.
+/// deploy/egress/start.sh applies the same rule.
+pub func npmProxyOnlyFrom(raw: in String): Bool {
+  val v = raw.trim()
+  return v.length.toInt() > 0 and v != "0"
+}
+
+/// `npmProxyOnlyFrom` for the running configuration.
+pub func npmProxyOnly(): Bool {
+  val raw: String = Env.GetEnvironmentVariable("CLOUD_AGENTS_NPM_PROXY_ONLY")
+  if DotNetString.IsNullOrEmpty(raw) {
+    return false
+  }
+  return npmProxyOnlyFrom(raw)
+}
+
+/// Why a run with this EFFECTIVE network policy may not start, or "".
+pub func npmProxyOnlyProblem(proxyOnly: in Bool, effectivePolicy: in String): String {
+  if proxyOnly and effectivePolicy == "full" {
+    return "this session's network policy is 'full', which reaches the public npm registry directly, and CLOUD_AGENTS_NPM_PROXY_ONLY is set; use a 'restricted' profile"
+  }
+  return ""
+}
+
+/// The startup line about the switch, "" when it is off.
+pub func npmProxyOnlyBannerFor(proxyOnly: in Bool, registryUrl: in String): String {
+  if not proxyOnly {
+    return ""
+  }
+  if registryUrl.length.toInt() == 0 {
+    return "WARNING: CLOUD_AGENTS_NPM_PROXY_ONLY is set but CLOUD_AGENTS_INGRESS_URL is not usable: runs cannot install npm packages at all"
+  }
+  return "npm: runners reach packages only through the registry proxy (full network runs are refused; an organisation without an ingress key cannot install)"
+}
+
 func envName(entry: in String): String {
   val eq = entry.indexOf("=")
   if eq < 0 {
