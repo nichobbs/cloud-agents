@@ -1531,11 +1531,6 @@ func importTokenExpiryStatements(): slice[String] {
   ]
 }
 
-/// Migration 0014: spaces (docs/superpowers feature-space-mvp). A space groups sessions
-/// around one plan and one contract; every table is tenant-owned (forced RLS) and, like the
-/// rest of the tenant tables, carries no foreign keys: ids are matched in the store. The
-/// CHECK constraints mirror the vocabularies in `CloudAgents.Spaces.Model`. A session is in
-/// at most one space (`space_sessions` is keyed by session).
 /// 0015: what redaction did to a captured event (docs/capture-redaction.md §3). The chained
 /// columns are unchanged; these three describe the redaction that produced them. No hash of the
 /// original line is kept (beside the redacted payload it would be a guessing oracle).
@@ -1546,6 +1541,11 @@ func captureRedactionStatements(): slice[String] {
   ]
 }
 
+/// Migration 0014: spaces (docs/superpowers feature-space-mvp). A space groups sessions
+/// around one plan and one contract; every table is tenant-owned (forced RLS) and, like the
+/// rest of the tenant tables, carries no foreign keys: ids are matched in the store. The
+/// CHECK constraints mirror the vocabularies in `CloudAgents.Spaces.Model`. A session is in
+/// at most one space (`space_sessions` is keyed by session).
 func spaceStatements(): slice[String] {
   return concat(
     [
