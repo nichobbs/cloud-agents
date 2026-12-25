@@ -44,5 +44,13 @@ if run "$H3" "http://ingress:4873/" "has space"; then bad "space in key refused"
 if run "$H3" "ftp://ingress/" "k"; then bad "non-http registry refused"; else ok "non-http registry refused"; fi
 
 rm -rf "$H" "$H2" "$H3"
+# deploy/egress/start.sh must switch CLOUD_AGENTS_NPM_PROXY_ONLY the way the API does
+# (CloudAgents.IngressRegistry.npmProxyOnlyFrom, tests/ingress_registry_tests.l): blank and 0 are off.
+T=$(mktemp -d)
+sed "s|/run/egress-npm-deny.conf|$T/rules|; /^chown /d; /^exec squid/d" deploy/egress/start.sh >"$T/start.sh"
+denies() { CLOUD_AGENTS_NPM_PROXY_ONLY="$1" sh "$T/start.sh" >/dev/null && grep -q '^http_access deny' "$T/rules"; }
+for v in "" "  " 0 " 0 "; do denies "$v" && bad "egress npm switch '$v' is off" || ok "egress npm switch '$v' is off"; done
+for v in 1 true 00 "1 0"; do denies "$v" && ok "egress npm switch '$v' is on" || bad "egress npm switch '$v' is on"; done
+
 if [ "$fails" -ne 0 ]; then echo "test-ingress-registry: $fails check(s) failed" >&2; exit 1; fi
 echo "test-ingress-registry: all checks passed"

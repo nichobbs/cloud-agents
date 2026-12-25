@@ -62,6 +62,28 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   exit 2
 fi
 
+# start_proxy <CLOUD_AGENTS_NPM_PROXY_ONLY>: the proxy with the compose files' own entrypoint and mounts.
+start_proxy() {
+  docker run -d --name "$PROXY_CTR" --network "$NET_INTERNAL" --network-alias egress-proxy \
+    -e CLOUD_AGENTS_NPM_PROXY_ONLY="$1" \
+    -v "$REPO_ROOT/deploy/egress/squid.conf:/etc/squid/squid.conf:ro" \
+    -v "$REPO_ROOT/deploy/egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro" \
+    -v "$REPO_ROOT/deploy/egress/start.sh:/etc/squid/start.sh:ro" \
+    --entrypoint sh "$SQUID_IMAGE" /etc/squid/start.sh >/dev/null || exit 2
+  docker network connect "$NET_OUT" "$PROXY_CTR" || exit 2
+  # Wait for the same healthcheck the compose file uses; a proxy that never becomes ready is a failure.
+  local ready=0
+  for _ in $(seq 1 30); do
+    if docker exec "$PROXY_CTR" squid -k check -f /etc/squid/squid.conf >/dev/null 2>&1; then ready=1; break; fi
+    sleep 1
+  done
+  if [ "$ready" != 1 ]; then
+    echo "FAIL - the proxy never became ready (squid -k check kept failing); its output:" >&2
+    docker logs "$PROXY_CTR" 2>&1 | tail -n 30 >&2
+    exit 1
+  fi
+}
+
 SUFFIX="$$"
 NET_INTERNAL=""
 NET_OUT=""
@@ -101,25 +123,7 @@ else
   docker network create --internal "$NET_INTERNAL" >/dev/null || exit 2
   docker network create "$NET_OUT" >/dev/null || exit 2
   docker network create --internal "$NET_BACK" >/dev/null || exit 2
-  # Same entrypoint as deploy/docker-compose.yml: squid runs as an unprivileged user and
-  # must be handed /dev/stdout, where its access log goes.
-  docker run -d --name "$PROXY_CTR" --network "$NET_INTERNAL" --network-alias egress-proxy \
-    -v "$REPO_ROOT/deploy/egress/squid.conf:/etc/squid/squid.conf:ro" \
-    -v "$REPO_ROOT/deploy/egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro" \
-    --entrypoint sh "$SQUID_IMAGE" -c \
-    'chown proxy /dev/stdout && exec squid -N -f /etc/squid/squid.conf' >/dev/null || exit 2
-  docker network connect "$NET_OUT" "$PROXY_CTR" || exit 2
-  # Wait for the same healthcheck the compose file uses; a proxy that never becomes ready is a failure.
-  READY=0
-  for _ in $(seq 1 30); do
-    if docker exec "$PROXY_CTR" squid -k check -f /etc/squid/squid.conf >/dev/null 2>&1; then READY=1; break; fi
-    sleep 1
-  done
-  if [ "$READY" != 1 ]; then
-    echo "FAIL - the proxy never became ready (squid -k check kept failing); its output:" >&2
-    docker logs "$PROXY_CTR" 2>&1 | tail -n 30 >&2
-    exit 1
-  fi
+  start_proxy ""
 fi
 
 # A peer on the internal network: the positive control for every "unreachable" assertion.
@@ -232,6 +236,26 @@ if [ "$MODE" = standalone ]; then
   fi
   echo "--- proxy log (tail) ---"
   echo "$LOG" | tail -n 12
+fi
+
+# 7. With CLOUD_AGENTS_NPM_PROXY_ONLY the public npm registry is refused although it is on the allowlist
+# (docs/ingress-registry.md). The refusals need no internet: squid denies before it connects.
+if [ "$MODE" = standalone ]; then
+  if [ "${OFFLINE:-0}" != "1" ]; then
+    CODE="$(client -sS -o /dev/null -w '%{http_code}' --max-time 20 https://registry.npmjs.org/ 2>"$ERR")"
+    [ "$CODE" = 200 ] && pass "control: registry.npmjs.org is reachable with the switch off" || fail "control: registry.npmjs.org NOT reachable with the switch off (HTTP $CODE): $(cat "$ERR")"
+  fi
+  docker rm -f "$PROXY_CTR" >/dev/null 2>&1
+  start_proxy 1
+  for url in https://registry.npmjs.org/ https://registry.npmjs.org./ https://REGISTRY.NPMJS.ORG/ https://registry.npmjs.com/; do
+    refused "npm proxy only: $url refused" "$url"
+  done
+  code="$(client -sS -o /dev/null -w '%{http_code}' --max-time 20 http://registry.npmjs.org/ 2>/dev/null)"
+  [ "$code" = 403 ] && pass "npm proxy only: plain-http registry refused" || fail "npm proxy only: plain-http registry answered $code, not 403"
+  if [ "${OFFLINE:-0}" != "1" ]; then
+    CODE="$(client -sS -o /dev/null -w '%{http_code}' --max-time 20 "$ALLOWED_URL" 2>"$ERR")"
+    if [ -n "$CODE" ] && [ "$CODE" != "000" ]; then pass "npm proxy only: $ALLOWED_URL still reached"; else fail "npm proxy only: $ALLOWED_URL NOT reachable: $(cat "$ERR")"; fi
+  fi
 fi
 
 if [ "$FAILS" -gt 0 ]; then

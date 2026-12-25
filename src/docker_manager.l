@@ -614,6 +614,12 @@ pub async func createRunnerContainer(
   if fullNetProblem.length > 0 {
     return Err(error = fullNetProblem)
   }
+  val npmProblem = CloudAgents.IngressRegistry.npmProxyOnlyProblem(
+    CloudAgents.IngressRegistry.npmProxyOnly(), CloudAgents.NetworkPolicy.effectivePolicy(policy)
+  )
+  if npmProblem.length > 0 {
+    return Err(error = npmProblem)
+  }
   val proxyEnv = CloudAgents.NetworkPolicy.proxyEnvForPolicy(policy)
   var pi = 0
   while pi < proxyEnv.length {
