@@ -61,7 +61,11 @@ call() {
     -H "Authorization: Bearer ${CLOUD_AGENTS_MAINTENANCE_TOKEN}" \
     -w ' [HTTP %{http_code}]' \
     "${API_URL}/api/maintenance/${path}" 2>&1); then
-    log "${path}: ${out}"
+    case "$out" in
+      *'[HTTP 2'??']') log "${path}: ${out}" ;;
+      # A wrong or rotated token, or a server error: the call did nothing.
+      *) log "${path}: FAILED: ${out}" ;;
+    esac
   else
     log "${path}: request failed: ${out}"
   fi

@@ -742,20 +742,6 @@ func dockerContainerId(raw: in String): Result[ContainerId, String] {
 /// pre-0.7 `stopContainer` sent no `t`, so Docker applied this default.
 val stopGraceSec: Int = 10
 
-/// Seconds left until `deadlineMs` (epoch milliseconds), as a
-/// `waitContainer` client-side timeout: at least 1, and at most the 2147483s
-/// its contract allows.
-func waitTimeoutSec(deadlineMs: in Long): Int {
-  val remainingSec = (deadlineMs - CloudAgents.Repository.nowMillisLong()) / 1000.toLong()
-  if remainingSec < 1.toLong() {
-    return 1
-  }
-  if remainingSec > 2147483.toLong() {
-    return 2147483
-  }
-  return remainingSec.toInt()
-}
-
 /// Start the created runner container.
 pub async func startRunnerContainer(client: in DockerClient, containerId: in String): Result[Unit, String] {
   val cid = dockerContainerId(containerId)?
@@ -874,7 +860,7 @@ async func waitForContainerAttempt(
   }
   // Each attempt's client-side timeout is the time left before the run's
   // wall-clock deadline, so a single `/wait` can't outlive the cap.
-  match await waitContainer(client, cid, waitTimeoutSec(deadlineMs)) {
+  match await waitContainer(client, cid, CloudAgents.RunnerEnv.waitTimeoutSec(deadlineMs, CloudAgents.Repository.nowMillisLong())) {
     case Ok(_) -> {
       return Ok(value = ())
     }

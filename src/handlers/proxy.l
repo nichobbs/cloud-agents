@@ -348,7 +348,7 @@ func githubGet(url: in String, token: in String): Result[String, Web.ApiError] {
       // plainly instead of the generic message, so it's obvious the fix is
       // reconnecting GitHub rather than a server bug.
       if CloudAgents.OAuth.isConfirmedAuthRejection(e) {
-        return Err(Web.unauthorized(CloudAgents.OAuth.reconnectGitHubMessage()))
+        return Err(CloudAgents.OAuth.reconnectGitHubError())
       }
       return Err(Web.internalError("GitHub request failed"))
     }
