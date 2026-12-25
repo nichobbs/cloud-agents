@@ -33,7 +33,7 @@ import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 func newId(): String {
@@ -41,7 +41,7 @@ func newId(): String {
 }
 
 func now(): String {
-  return CloudAgents.Repository.nowMillis()
+  return CloudAgents.Repository.Types.nowMillis()
 }
 
 func exec(
@@ -103,8 +103,8 @@ func permissionCols(): String {
     ms("decided_at")
 }
 
-func toPermission(r: in DbRow): CloudAgents.Repository.PermissionRequest {
-  return CloudAgents.Repository.PermissionRequest(
+func toPermission(r: in DbRow): CloudAgents.Repository.Types.PermissionRequest {
+  return CloudAgents.Repository.Types.PermissionRequest(
     id = CloudAgents.PgStore.col(r, "id"),
     sessionId = CloudAgents.PgStore.col(r, "session_id"),
     toolName = CloudAgents.PgStore.col(r, "tool_name"),
@@ -125,7 +125,7 @@ pub func createPermissionRequest(
   toolName: in String,
   inputJson: in String,
   preApproved: in Bool,
-): Result[CloudAgents.Repository.PermissionRequest, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.PermissionRequest, CloudAgents.Db.DbError] {
   val id = newId()
   val ts = now()
   val status = if preApproved { "allowed" } else { "pending" }
@@ -137,7 +137,7 @@ pub func createPermissionRequest(
   }
   exec(sc, "INSERT INTO permission_requests (id, session_id, tool_name, input_json, status, note, created_at, decided_at) " + "VALUES (@p0, @p1, @p2, @p3, @p4, @p5, " + CloudAgents.Pg.msIn(6) + ", " + decided + ")", [id, sessionId, toolName, inputJson, status, note, ts])?
   return Ok(
-    value = CloudAgents.Repository.PermissionRequest(
+    value = CloudAgents.Repository.Types.PermissionRequest(
       id = id,
       sessionId = sessionId,
       toolName = toolName,
@@ -153,7 +153,7 @@ pub func createPermissionRequest(
 
 pub func getPermissionRequest(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.PermissionRequest], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.PermissionRequest], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + permissionCols() + " FROM permission_requests WHERE id = @p0", [id])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -165,9 +165,9 @@ pub func permissionRequestsCreatedAfter(
   sessionId: in String,
   sc: in CloudAgents.Pg.TenantScope,
   afterCreatedAt: in String,
-): Result[slice[CloudAgents.Repository.PermissionRequest], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.PermissionRequest], CloudAgents.Db.DbError] {
   val rows = createdAfter(sc, permissionCols(), "permission_requests", sessionId, afterCreatedAt)?
-  var acc: slice[CloudAgents.Repository.PermissionRequest] = []
+  var acc: slice[CloudAgents.Repository.Types.PermissionRequest] = []
   for r in rows {
     acc = acc.append(toPermission(r))
   }
@@ -226,8 +226,8 @@ func questionCols(): String {
   return "id, session_id, question, options_json, status, answer, " + ms("created_at") + ", " + ms("decided_at")
 }
 
-func toQuestion(r: in DbRow): CloudAgents.Repository.UserQuestion {
-  return CloudAgents.Repository.UserQuestion(
+func toQuestion(r: in DbRow): CloudAgents.Repository.Types.UserQuestion {
+  return CloudAgents.Repository.Types.UserQuestion(
     id = CloudAgents.PgStore.col(r, "id"),
     sessionId = CloudAgents.PgStore.col(r, "session_id"),
     question = CloudAgents.PgStore.col(r, "question"),
@@ -244,12 +244,12 @@ pub func createUserQuestion(
   sc: in CloudAgents.Pg.TenantScope,
   question: in String,
   optionsJson: in String,
-): Result[CloudAgents.Repository.UserQuestion, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.UserQuestion, CloudAgents.Db.DbError] {
   val id = newId()
   val ts = now()
   exec(sc, "INSERT INTO user_questions (id, session_id, question, options_json, status, created_at) " + "VALUES (@p0, @p1, @p2, @p3, 'pending', " + CloudAgents.Pg.msIn(4) + ")", [id, sessionId, question, optionsJson, ts])?
   return Ok(
-    value = CloudAgents.Repository.UserQuestion(
+    value = CloudAgents.Repository.Types.UserQuestion(
       id = id,
       sessionId = sessionId,
       question = question,
@@ -264,7 +264,7 @@ pub func createUserQuestion(
 
 pub func getUserQuestion(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.UserQuestion], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.UserQuestion], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + questionCols() + " FROM user_questions WHERE id = @p0", [id])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -274,9 +274,9 @@ pub func getUserQuestion(
 
 pub func userQuestionsCreatedAfter(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, afterCreatedAt: in String
-): Result[slice[CloudAgents.Repository.UserQuestion], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.UserQuestion], CloudAgents.Db.DbError] {
   val rows = createdAfter(sc, questionCols(), "user_questions", sessionId, afterCreatedAt)?
-  var acc: slice[CloudAgents.Repository.UserQuestion] = []
+  var acc: slice[CloudAgents.Repository.Types.UserQuestion] = []
   for r in rows {
     acc = acc.append(toQuestion(r))
   }
@@ -317,13 +317,13 @@ pub func updateSessionProgress(
 /// when there is no such session).
 pub func sessionProgress(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[CloudAgents.Repository.SessionProgress, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.SessionProgress, CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT progress_summary, coalesce(progress_percent::text, '') AS progress_percent FROM sessions WHERE id = @p0", [sessionId])?
   if rows.length == 0 {
-    return Ok(value = CloudAgents.Repository.SessionProgress(summary = "", percent = ""))
+    return Ok(value = CloudAgents.Repository.Types.SessionProgress(summary = "", percent = ""))
   }
   return Ok(
-    value = CloudAgents.Repository.SessionProgress(
+    value = CloudAgents.Repository.Types.SessionProgress(
       summary = CloudAgents.PgStore.col(rows[0], "progress_summary"),
       percent = CloudAgents.PgStore.col(rows[0], "progress_percent")
     )
@@ -335,8 +335,8 @@ func secretCols(): String {
   return "id, session_id, name, reason, status, " + ms("created_at") + ", " + ms("decided_at")
 }
 
-func toSecret(r: in DbRow): CloudAgents.Repository.SecretRequest {
-  return CloudAgents.Repository.SecretRequest(
+func toSecret(r: in DbRow): CloudAgents.Repository.Types.SecretRequest {
+  return CloudAgents.Repository.Types.SecretRequest(
     id = CloudAgents.PgStore.col(r, "id"),
     sessionId = CloudAgents.PgStore.col(r, "session_id"),
     name = CloudAgents.PgStore.col(r, "name"),
@@ -349,12 +349,12 @@ func toSecret(r: in DbRow): CloudAgents.Repository.SecretRequest {
 
 pub func createSecretRequest(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, name: in String, reason: in String
-): Result[CloudAgents.Repository.SecretRequest, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.SecretRequest, CloudAgents.Db.DbError] {
   val id = newId()
   val ts = now()
   exec(sc, "INSERT INTO secret_requests (id, session_id, name, reason, status, created_at) VALUES (@p0, @p1, @p2, @p3, 'pending', " + CloudAgents.Pg.msIn(4) + ")", [id, sessionId, name, reason, ts])?
   return Ok(
-    value = CloudAgents.Repository.SecretRequest(
+    value = CloudAgents.Repository.Types.SecretRequest(
       id = id,
       sessionId = sessionId,
       name = name,
@@ -368,7 +368,7 @@ pub func createSecretRequest(
 
 pub func getSecretRequest(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.SecretRequest], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.SecretRequest], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + secretCols() + " FROM secret_requests WHERE id = @p0", [id])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -378,9 +378,9 @@ pub func getSecretRequest(
 
 pub func secretRequestsCreatedAfter(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, afterCreatedAt: in String
-): Result[slice[CloudAgents.Repository.SecretRequest], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.SecretRequest], CloudAgents.Db.DbError] {
   val rows = createdAfter(sc, secretCols(), "secret_requests", sessionId, afterCreatedAt)?
-  var acc: slice[CloudAgents.Repository.SecretRequest] = []
+  var acc: slice[CloudAgents.Repository.Types.SecretRequest] = []
   for r in rows {
     acc = acc.append(toSecret(r))
   }
@@ -420,8 +420,8 @@ func artifactCols(): String {
     ", repo_key, owner_user_id"
 }
 
-func toArtifact(r: in DbRow): CloudAgents.Repository.Artifact {
-  return CloudAgents.Repository.Artifact(
+func toArtifact(r: in DbRow): CloudAgents.Repository.Types.Artifact {
+  return CloudAgents.Repository.Types.Artifact(
     id = CloudAgents.PgStore.col(r, "id"),
     sessionId = CloudAgents.PgStore.col(r, "session_id"),
     fileName = CloudAgents.PgStore.col(r, "file_name"),
@@ -435,8 +435,8 @@ func toArtifact(r: in DbRow): CloudAgents.Repository.Artifact {
   )
 }
 
-func artifactList(rows: in slice[DbRow]): slice[CloudAgents.Repository.Artifact] {
-  var acc: slice[CloudAgents.Repository.Artifact] = []
+func artifactList(rows: in slice[DbRow]): slice[CloudAgents.Repository.Types.Artifact] {
+  var acc: slice[CloudAgents.Repository.Types.Artifact] = []
   for r in rows {
     acc = acc.append(toArtifact(r))
   }
@@ -456,12 +456,12 @@ pub func createArtifact(
   sizeBytes: in String,
   repoKey: in String,
   ownerUserId: in String,
-): Result[CloudAgents.Repository.Artifact, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Artifact, CloudAgents.Db.DbError] {
   val id = newId()
   val ts = now()
   exec(sc, "INSERT INTO artifacts (id, session_id, file_name, stored_name, mime_type, description, size_bytes, created_at, repo_key, owner_user_id) " + "VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6::bigint, " + CloudAgents.Pg.msIn(7) + ", @p8, @p9)", [id, sessionId, fileName, storedName, mimeType, description, sizeBytes, ts, repoKey, ownerUserId])?
   return Ok(
-    value = CloudAgents.Repository.Artifact(
+    value = CloudAgents.Repository.Types.Artifact(
       id = id,
       sessionId = sessionId,
       fileName = fileName,
@@ -478,7 +478,7 @@ pub func createArtifact(
 
 pub func getArtifact(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.Artifact], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Artifact], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + artifactCols() + " FROM artifacts WHERE id = @p0", [id])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -489,7 +489,7 @@ pub func getArtifact(
 /// A session's artifacts, oldest first.
 pub func listArtifacts(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Artifact], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Artifact], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + artifactCols() + " FROM artifacts WHERE session_id = @p0 ORDER BY created_at, id COLLATE \"C\"", [sessionId])?
   return Ok(value = artifactList(rows))
 }
@@ -497,7 +497,7 @@ pub func listArtifacts(
 /// The caller's repository-scoped artifacts for `repoKey`, oldest first.
 pub func listRepoArtifacts(
   sc: in CloudAgents.Pg.TenantScope, repoKey: in String
-): Result[slice[CloudAgents.Repository.Artifact], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Artifact], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + artifactCols() + " FROM artifacts WHERE owner_user_id = @p0 AND repo_key = @p1 " + "ORDER BY created_at, id COLLATE \"C\"", [sc.userId, repoKey])?
   return Ok(value = artifactList(rows))
 }
@@ -505,7 +505,7 @@ pub func listRepoArtifacts(
 /// One of the caller's repository-scoped artifacts by id, or None.
 pub func getRepoArtifactById(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.Artifact], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Artifact], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + artifactCols() + " FROM artifacts WHERE id = @p0 AND owner_user_id = @p1", [id, sc.userId])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -515,7 +515,7 @@ pub func getRepoArtifactById(
 
 pub func artifactsCreatedAfter(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, afterCreatedAt: in String
-): Result[slice[CloudAgents.Repository.Artifact], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Artifact], CloudAgents.Db.DbError] {
   val rows = createdAfter(sc, artifactCols(), "artifacts", sessionId, afterCreatedAt)?
   return Ok(value = artifactList(rows))
 }
@@ -524,14 +524,14 @@ pub func artifactsCreatedAfter(
 /// A session's owner and repository URL, or None.
 pub func sessionOwnerAndRepo(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.SessionOwnerRepo], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.SessionOwnerRepo], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT user_id, repo_url FROM sessions WHERE id = @p0", [id])?
   if rows.length == 0 {
     return Ok(value = None)
   }
   return Ok(
     value = Some(
-      value = CloudAgents.Repository.SessionOwnerRepo(
+      value = CloudAgents.Repository.Types.SessionOwnerRepo(
         userId = CloudAgents.PgStore.col(rows[0], "user_id"),
         repoUrl = CloudAgents.PgStore.col(rows[0], "repo_url")
       )
@@ -546,8 +546,8 @@ func capLock(): String {
   return "SELECT pg_advisory_xact_lock(hashtextextended(current_setting('app.current_tenant') || ':' || @p0 || ':' || @p1, 0))"
 }
 
-func toMemory(r: in DbRow): CloudAgents.Repository.MemoryRecord {
-  return CloudAgents.Repository.MemoryRecord(
+func toMemory(r: in DbRow): CloudAgents.Repository.Types.MemoryRecord {
+  return CloudAgents.Repository.Types.MemoryRecord(
     memKey = CloudAgents.PgStore.col(r, "mem_key"),
     value = CloudAgents.PgStore.col(r, "value"),
     updatedAt = CloudAgents.PgStore.col(r, "updated_at")
@@ -578,9 +578,9 @@ pub func upsertMemoryCapped(
 /// The owner's memory for a repository, by key in byte order.
 pub func listMemory(
   sc: in CloudAgents.Pg.TenantScope, repoKey: in String
-): Result[slice[CloudAgents.Repository.MemoryRecord], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.MemoryRecord], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT mem_key, value, " + ms("updated_at") + " FROM memories WHERE user_id = @p0 AND repo_key = @p1 " + "ORDER BY mem_key COLLATE \"C\"", [sc.userId, repoKey])?
-  var acc: slice[CloudAgents.Repository.MemoryRecord] = []
+  var acc: slice[CloudAgents.Repository.Types.MemoryRecord] = []
   for r in rows {
     acc = acc.append(toMemory(r))
   }
@@ -589,7 +589,7 @@ pub func listMemory(
 
 pub func getMemory(
   sc: in CloudAgents.Pg.TenantScope, repoKey: in String, memKey: in String
-): Result[Option[CloudAgents.Repository.MemoryRecord], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.MemoryRecord], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT mem_key, value, " + ms("updated_at") + " FROM memories WHERE user_id = @p0 AND repo_key = @p1 AND mem_key = @p2", [sc.userId, repoKey, memKey])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -612,7 +612,7 @@ pub func addTaskCapped(
   repoKey: in String,
   description: in String,
   maxOpenTasks: in Int,
-): Result[CloudAgents.Repository.AddTaskResult, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.AddTaskResult, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -621,14 +621,14 @@ pub func addTaskCapped(
   val id = newId()
   val n = CloudAgents.PgStore.ex(u, "INSERT INTO repo_tasks (id, user_id, repo_key, description, status, created_at, updated_at) " + "SELECT @p2, @p0, @p1, @p3, 'open', " + CloudAgents.Pg.msIn(4) + ", " + CloudAgents.Pg.msIn(4) + " WHERE (SELECT count(*) FROM repo_tasks WHERE user_id = @p0 AND repo_key = @p1 AND status = 'open') < @p5::int", [sc.userId, repoKey, id, description, now(), toString(maxOpenTasks)])?
   CloudAgents.PgStore.commit(u)?
-  return Ok(value = CloudAgents.Repository.AddTaskResult(created = n > 0, id = id))
+  return Ok(value = CloudAgents.Repository.Types.AddTaskResult(created = n > 0, id = id))
 }
 
 /// The owner's tasks for a repository, newest first, optionally filtered by
 /// status.
 pub func listTasks(
   sc: in CloudAgents.Pg.TenantScope, repoKey: in String, statusFilter: in Option[String]
-): Result[slice[CloudAgents.Repository.RepoTask], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.RepoTask], CloudAgents.Db.DbError] {
   val filter = match statusFilter { case Some(s) -> s; case None -> "" }
   var sql = "SELECT id, description, status, " + ms("created_at") + ", " + ms("updated_at") +
     " FROM repo_tasks WHERE user_id = @p0 AND repo_key = @p1"
@@ -638,10 +638,10 @@ pub func listTasks(
     params = [sc.userId, repoKey, filter]
   }
   val rows = query(sc, sql + " ORDER BY created_at DESC, id COLLATE \"C\"", params)?
-  var acc: slice[CloudAgents.Repository.RepoTask] = []
+  var acc: slice[CloudAgents.Repository.Types.RepoTask] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.RepoTask(
+      CloudAgents.Repository.Types.RepoTask(
         id = CloudAgents.PgStore.col(r, "id"),
         description = CloudAgents.PgStore.col(r, "description"),
         status = CloudAgents.PgStore.col(r, "status"),
@@ -656,7 +656,7 @@ pub func listTasks(
 /// Complete one of the owner's tasks for a repository.
 pub func completeTask(
   sc: in CloudAgents.Pg.TenantScope, repoKey: in String, taskId: in String
-): Result[CloudAgents.Repository.CompleteTaskOutcome, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.CompleteTaskOutcome, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -680,11 +680,11 @@ func notificationCols(): String {
   return "id, session_id, level, summary, " + ms("created_at") + ", " + ms("read_at")
 }
 
-func notificationList(rows: in slice[DbRow]): slice[CloudAgents.Repository.Notification] {
-  var acc: slice[CloudAgents.Repository.Notification] = []
+func notificationList(rows: in slice[DbRow]): slice[CloudAgents.Repository.Types.Notification] {
+  var acc: slice[CloudAgents.Repository.Types.Notification] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.Notification(
+      CloudAgents.Repository.Types.Notification(
         id = CloudAgents.PgStore.col(r, "id"),
         sessionId = CloudAgents.PgStore.col(r, "session_id"),
         level = CloudAgents.PgStore.col(r, "level"),
@@ -702,12 +702,12 @@ pub func createNotification(
   sc: in CloudAgents.Pg.TenantScope,
   level: in String,
   summary: in String,
-): Result[CloudAgents.Repository.Notification, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Notification, CloudAgents.Db.DbError] {
   val id = newId()
   val ts = now()
   exec(sc, "INSERT INTO notifications (id, session_id, level, summary, created_at) VALUES (@p0, @p1, @p2, @p3, " + CloudAgents.Pg.msIn(4) + ")", [id, sessionId, level, summary, ts])?
   return Ok(
-    value = CloudAgents.Repository.Notification(
+    value = CloudAgents.Repository.Types.Notification(
       id = id,
       sessionId = sessionId,
       level = level,
@@ -721,14 +721,14 @@ pub func createNotification(
 /// A session's notifications, newest first.
 pub func listNotifications(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Notification], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Notification], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + notificationCols() + " FROM notifications WHERE session_id = @p0 ORDER BY created_at DESC, id COLLATE \"C\"", [sessionId])?
   return Ok(value = notificationList(rows))
 }
 
 pub func notificationsCreatedAfter(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, afterCreatedAt: in String
-): Result[slice[CloudAgents.Repository.Notification], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Notification], CloudAgents.Db.DbError] {
   val rows = createdAfter(sc, notificationCols(), "notifications", sessionId, afterCreatedAt)?
   return Ok(value = notificationList(rows))
 }

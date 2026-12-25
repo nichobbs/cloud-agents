@@ -31,7 +31,7 @@ import CloudAgents.GitHubApi
 import CloudAgents.LibrarySeed
 import CloudAgents.Repository
 import CloudAgents.PgStore.Orgs
-import CloudAgents.OrgSync
+import CloudAgents.OrgSync.Core
 import CloudAgents.Scope
 import CloudAgents.SecurityEvents
 import CloudAgents.SourceThrottle
@@ -39,6 +39,7 @@ import CloudAgents.SessionStore
 import CloudAgents.Db
 import extern System.Environment as Env
 import extern System.String as DotNetString
+
 
 @generate(Json)
 pub record ExchangeRequest {
@@ -53,11 +54,6 @@ pub record TokenGrant {
   pub token: String
   pub login: String
   pub userId: String
-}
-
-/// User-Agent for calls to GitHub — api.github.com rejects requests without one.
-pub func userAgent(): String {
-  return "cloud-agents"
 }
 
 /// Distinct failed validations tolerated per negative-cache window (1 min)
@@ -391,7 +387,7 @@ pub func completeSignIn(fetcher: in IdentityFetcher, body: in String, token: in 
       )
       // Reconcile GitHub organisation memberships with the fresh token
       // (docs/phase11-postgres-tenancy.md §6.2); best-effort.
-      CloudAgents.OrgSync.syncAtSignIn(userId, token)
+      CloudAgents.OrgSync.Core.syncAtSignIn(userId, token)
       // Prime the bearer-validation cache (best-effort — a cache write
       // failure must not fail a successful login).
       match CloudAgents.Repository.cacheGitHubToken(CloudAgents.Crypto.sha256Base64(token), userId, identity.login) {

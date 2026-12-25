@@ -172,16 +172,19 @@ pub func charFromCode(code: in Int): String = ()
 // at all was getResponseStream(getResponse(...)) — a real HTTP round trip —
 // so readAllUtf8/readAll (the actual production code paths) had zero direct
 // test coverage; tests/github_api_tests.l could only exercise the FFI chain
-// they're built from. MemoryStream.new(bytes), narrowed to the NetStream
-// return type (the same declared-return-type-narrows-the-constructed-type
-// idiom createRequest above uses for WebRequest.Create), gives tests a real
-// Stream with no network at all.
-extern type MemoryStream = "System.IO.MemoryStream"
+// they're built from. There is no upcast from MemoryStream to Stream (lyric
+// 0.7.17 rejects the old declared-return-type narrowing), so the stream comes
+// from ByteArrayContent.ReadAsStream, whose declared type already is Stream.
+extern type ByteArrayContent = "System.Net.Http.ByteArrayContent"
+
+@externInstance
+@externTarget("System.Net.Http.ByteArrayContent.ReadAsStream")
+func contentStream(content: in ByteArrayContent): NetStream = ()
 
 /// pub (#649) so tests/github_api_tests.l can drive readAllUtf8/readAll
 /// directly against real, in-memory stream content.
 pub func memoryStreamOf(bytes: in slice[Byte]): NetStream {
-  return MemoryStream.new(bytes)
+  return contentStream(ByteArrayContent.new(bytes))
 }
 
 // ─── UTF-8 body reading (proxy endpoints) ────────────────────────────────────
@@ -639,4 +642,9 @@ pub func httpPostJsonWithBearer(
   url: in String, jsonBody: in String, bearerToken: in String, userAgent: in String
 ): Result[String, String] {
   return httpPostJsonWithBearerTimeout(url, jsonBody, bearerToken, userAgent, llmRequestTimeoutMillis)
+}
+
+/// User-Agent for calls to GitHub — api.github.com rejects requests without one.
+pub func userAgent(): String {
+  return "cloud-agents"
 }

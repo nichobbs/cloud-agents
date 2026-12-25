@@ -9,6 +9,7 @@
 //! in again, which bounds a removed member's access by the sync interval.
 package CloudAgents.OrgSync
 
+pub use CloudAgents.OrgSync.Core
 import Std.Core
 import Std.Json
 import Web
@@ -22,6 +23,7 @@ import CloudAgents.PgStore.Orgs
 import CloudAgents.Db
 import CloudAgents.Streaming
 import CloudAgents.KeyCache
+
 
 @generate(Json)
 pub record ConnectGitHubOrgRequest {
@@ -40,136 +42,6 @@ val sweepBudgetMillis = 240000
 /// and a `/user` check, each up to the GitHub client's timeout). So no claim
 /// can lapse while its user is still being checked, however long the sweep.
 val syncLeaseSeconds = 900
-
-/// GitHub pages of 100 memberships; a user in more organisations than this
-/// is reconciled against the first 1000.
-val maxPages = 10
-
-val kindObject = 1
-
-val kindArray = 2
-
-val kindString = 3
-
-val kindNumber = 4
-
-func apiBase(): String {
-  return "https://api.github.com"
-}
-
-func stringProp(el: in JsonElement, name: in String): String {
-  return match Std.Json.tryGetProperty(el, name) {
-    case Some(v) -> if Std.Json.valueKind(v) == kindString { Std.Json.getString(v) } else { "" }
-    case _ -> ""
-  }
-}
-
-func numberProp(el: in JsonElement, name: in String): String {
-  return match Std.Json.tryGetProperty(el, name) {
-    case Some(v) -> if Std.Json.valueKind(v) == kindNumber { Std.Json.getRawText(v) } else { "" }
-    case _ -> ""
-  }
-}
-
-/// One membership object (`GET /user/memberships/orgs[/{org}]`), or None
-/// when it is not an active membership with an organisation id and login.
-func membershipOf(el: in JsonElement): Option[CloudAgents.PgStore.Orgs.GitHubOrgMembership] {
-  if Std.Json.valueKind(el) != kindObject or stringProp(el, "state") != "active" {
-    return None
-  }
-  return match Std.Json.tryGetProperty(el, "organization") {
-    case Some(org) -> {
-      val id = numberProp(org, "id")
-      val login = stringProp(org, "login")
-      if id.length == 0 or login.length == 0 {
-        None
-      } else {
-        Some(
-          value = CloudAgents.PgStore.Orgs.GitHubOrgMembership(orgId = id, orgLogin = login, role = stringProp(el, "role"))
-        )
-      }
-    }
-    case _ -> None
-  }
-}
-
-/// Parse one page of `GET /user/memberships/orgs`: the active memberships,
-/// and how many entries the page held (to know whether another page exists).
-pub record MembershipPage {
-  pub items: slice[CloudAgents.PgStore.Orgs.GitHubOrgMembership]
-  pub count: Int
-}
-
-pub func parseMembershipPage(body: in String): Result[MembershipPage, String] {
-  val doc = match Std.Json.tryParseJson(body) {
-    case Ok(d) -> d
-    case Err(_) -> return Err(error = "unexpected GitHub memberships response")
-  }
-  defer {
-    Std.Json.disposeJson(doc)
-  }
-  return try {
-    val root = Std.Json.rootElement(doc)
-    if Std.Json.valueKind(root) != kindArray {
-      Err(error = "unexpected GitHub memberships response")
-    } else {
-      var acc: slice[CloudAgents.PgStore.Orgs.GitHubOrgMembership] = []
-      var count = 0
-      var cur = Std.Json.enumerateArray(root)
-      while Std.Json.arrayMoveNext(cur) {
-        count = count + 1
-        match membershipOf(Std.Json.arrayCurrent(cur)) {
-          case Some(m) -> {
-            acc = acc.append(m)
-          }
-          case None -> ()
-        }
-      }
-      Ok(value = MembershipPage(items = acc, count = count))
-    }
-  } catch Bug as b {
-    Err(error = "unreadable GitHub memberships response")
-  }
-}
-
-/// Parse `GET /user/memberships/orgs/{org}`.
-pub func parseSingleMembership(body: in String): Option[CloudAgents.PgStore.Orgs.GitHubOrgMembership] {
-  val doc = match Std.Json.tryParseJson(body) { case Ok(d) -> d; case Err(_) -> return None }
-  defer {
-    Std.Json.disposeJson(doc)
-  }
-  return try {
-    membershipOf(Std.Json.rootElement(doc))
-  } catch Bug as b {
-    None
-  }
-}
-
-/// Every active GitHub organisation membership of the token's user.
-/// A user's memberships as fetched. `complete` is false when the user is in
-/// more organisations than `maxPages` pages hold: memberships missing from a
-/// partial list must not be read as removed.
-pub record FetchedMemberships {
-  pub items: slice[CloudAgents.PgStore.Orgs.GitHubOrgMembership]
-  pub complete: Bool
-}
-
-pub func fetchMemberships(token: in String): Result[FetchedMemberships, String] {
-  var acc: slice[CloudAgents.PgStore.Orgs.GitHubOrgMembership] = []
-  var page = 1
-  while page <= maxPages {
-    val body = CloudAgents.GitHubApi.httpGetWithBearer(apiBase() + "/user/memberships/orgs?state=active&per_page=100&page=" + toString(page), token, CloudAgents.OAuth.userAgent())?
-    val parsed = parseMembershipPage(body)?
-    for m in parsed.items {
-      acc = acc.append(m)
-    }
-    if parsed.count < 100 {
-      return Ok(value = FetchedMemberships(items = acc, complete = true))
-    }
-    page = page + 1
-  }
-  return Ok(value = FetchedMemberships(items = acc, complete = false))
-}
 
 /// Whether a failed GitHub call's status says the token itself was refused:
 /// 401 always does. A 403 or 404 can also mean a rate limit or a missing
@@ -195,24 +67,9 @@ func isTokenRefused(token: in String, errorText: in String): Bool {
   if not isForbiddenOrMissing(errorText) {
     return false
   }
-  return match CloudAgents.GitHubApi.httpGetWithBearer(apiBase() + "/user", token, CloudAgents.OAuth.userAgent()) {
+  return match CloudAgents.GitHubApi.httpGetWithBearer(apiBase() + "/user", token, CloudAgents.GitHubApi.userAgent()) {
     case Ok(_) -> true
     case Err(_) -> false
-  }
-}
-
-/// Reconcile at sign-in with the token just issued (spec §6.2). Best-effort:
-/// a failure is logged and never fails the sign-in.
-pub func syncAtSignIn(userId: in String, token: in String): Unit {
-  match fetchMemberships(token) {
-    case Ok(f) -> match CloudAgents.PgStore.Orgs.reconcileGitHubMemberships(userId, f.items, f.complete) {
-      case Ok(o) -> recordSync(userId, o)
-      case Err(e) -> println(
-        "NOTE: could not reconcile GitHub organisations for " + userId + ": " +
-          CloudAgents.Db.dbErrorMessage(e)
-      )
-    }
-    case Err(e) -> println("NOTE: could not read GitHub organisation memberships for " + userId + ": " + e)
   }
 }
 
@@ -225,7 +82,7 @@ pub func connectGitHubOrgHandler(req: in ConnectGitHubOrgRequest): Result[String
     return Err(Web.badRequest("githubOrg is not a valid GitHub organisation login"))
   }
   val token = CloudAgents.OAuth.ensureFreshGitHubToken(userId)?
-  val body = match CloudAgents.GitHubApi.httpGetWithBearer(apiBase() + "/user/memberships/orgs/" + orgLogin, token, CloudAgents.OAuth.userAgent()) {
+  val body = match CloudAgents.GitHubApi.httpGetWithBearer(apiBase() + "/user/memberships/orgs/" + orgLogin, token, CloudAgents.GitHubApi.userAgent()) {
     case Ok(b) -> b
     case Err(e) -> {
       if isUnauthorized(e) or isForbiddenOrMissing(e) {
@@ -307,20 +164,6 @@ pub func syncUser(userId: in String): SyncResult {
       return UserSyncFailed
     }
   }
-}
-
-/// Record a reconciliation that changed anything. The row has no tenant (one sync
-/// can touch several organisations), so only the operator reads it; an
-/// organisation's own view shows the change through its members list.
-func recordSync(userId: in String, o: in CloudAgents.PgStore.Orgs.SyncOutcome): Unit {
-  if o.added + o.updated + o.removed > 0 {
-    CloudAgents.SecurityEvents.record(
-      "", userId, CloudAgents.Audit.ActOrgMembershipSync,
-      "added:" + toString(o.added) + " updated:" + toString(o.updated) + " removed:" + toString(o.removed),
-      CloudAgents.Audit.OutSuccess, CloudAgents.Audit.RsNone
-    )
-  }
-  return ()
 }
 
 func suspend(userId: in String): SyncResult {
