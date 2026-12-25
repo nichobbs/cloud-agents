@@ -48,7 +48,7 @@ func sessionDbError(e: in CloudAgents.Db.DbError): Web.ApiError {
 /// (#422's precedent) and surfaced as a generic 500.
 func githubApiError(e: in String): Web.ApiError {
   if CloudAgents.OAuth.isConfirmedAuthRejection(e) {
-    return Web.unauthorized(CloudAgents.OAuth.reconnectGitHubMessage())
+    return CloudAgents.OAuth.reconnectGitHubError()
   }
   println("WARNING: open-PR GitHub API call failed: " + e)
   return Web.internalError("GitHub request failed")

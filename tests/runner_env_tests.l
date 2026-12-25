@@ -257,5 +257,5 @@ test "waitTimeoutSec is the whole seconds left, clamped to what waitContainer ac
   assertEqualInt(waitTimeoutSec(now + 5500.toLong(), now), 5, "whole seconds left")
   assertEqualInt(waitTimeoutSec(now - 60000.toLong(), now), 1, "a passed deadline still waits one second")
   assertEqualInt(waitTimeoutSec(now + 999.toLong(), now), 1, "under a second rounds up to the floor")
-  assertEqualInt(waitTimeoutSec(now + 4000000000.toLong(), now), 2147483, "capped")
+  assertEqualInt(waitTimeoutSec(now + 4000000000, now), 2147483, "capped")
 }
