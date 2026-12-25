@@ -271,7 +271,7 @@ jobs:
   # Every platform in docker/antigravity-cli.pin, not only the amd64 glibc one
   # the image build above exercises: each archive is downloaded and hashed
   # against the pin, and compared with the vendor manifest while the manifest
-  # still names the pinned version (#1459). No image build, so a wrong musl or
+  # still names the pinned version (#1459). No image build, so a wrong
   # arm64 hash fails here rather than at someone's first build on that host.
   antigravity-pin-verify:
     name: Antigravity pin (all platforms)

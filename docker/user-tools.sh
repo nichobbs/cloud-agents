@@ -60,6 +60,9 @@ cloud_agents_user_tools_env() {
 cloud_agents_run_setup_script() {
     ( _cloud_agents_setup_script_body "$@" ) ||
         echo "${1:-entrypoint}: WARNING: setup script step failed unexpectedly; continuing without it" >&2
+    # Up to ~96 KiB that nothing needs once it has run: do not let the harness and every process it starts
+    # inherit it (#1306).
+    unset CLOUD_AGENTS_SETUP_SCRIPT_B64
     return 0
 }
 
