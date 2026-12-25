@@ -1556,7 +1556,8 @@ pub func streamSendMessage(
           }
         }
         case Err(err) -> {
-          if runId.length > 0 {
+          // A rule's cancel has already recorded the run as cancelled.
+          if runId.length > 0 and not err.startsWith(CloudAgents.RunCancel.ruleCancelPrefix()) {
             val _ = CloudAgents.Repository.recordRunEnd(runId, CloudAgents.Auth.requestScope(), "failed")
             val _ = CloudAgents.Repository.enqueueWebhookEvent(CloudAgents.Auth.requestScope(), id, runId, "failed")
             // Session ledger observer (docs/session-ledger.md §10): queue an

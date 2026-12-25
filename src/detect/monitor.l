@@ -209,7 +209,8 @@ func cancelRulesOf(sessionId: in String, sc: in CloudAgents.Scope.TenantScope, p
   if profileId.length.toInt() == 0 {
     return never
   }
-  return match CloudAgents.Repository.detectCancelRules(sc, profileId) {
+  // Profiles live in the owner's personal tenant, whatever tenant the session is in.
+  return match CloudAgents.Repository.detectCancelRules(CloudAgents.Scope.personalScope(sc.userId), profileId) {
     case Ok(Some(stored)) -> match parseRuleList(stored) { case Some(xs) -> xs; case None -> never }
     case Ok(None) -> never
     case Err(e) -> {
@@ -389,6 +390,10 @@ pub func observe(m: in Monitor, events: in slice[CaptureEvent]): Unit {
 
 /// The run is over: try failed writes once more, and say so if one is still lost.
 pub func finish(m: in Monitor): Unit {
+  // A hit that asked for a cancel too late (in the last output of the run) says so.
+  if wantsCancel(m).length.toInt() > 0 {
+    cancelDone(m, false)
+  }
   retryUnsaved(m)
   if m.unsaved.length.toInt() > 0 {
     partly(m, "review", "a result could not be saved")

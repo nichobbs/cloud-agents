@@ -1049,6 +1049,20 @@ func renewRunHeartbeat(sessionId: in String, userId: in String): Unit {
 /// The session's current container id ("" when unknown / not owned by the
 /// caller). Owner-scoped via getSession; runs on the request thread where the
 /// identity is stamped, matching getRunOutputFrom.
+// The container id as the run's own scope sees it: a job or observer run's
+// request identity is the owner's personal tenant, where an organisation
+// session has no row.
+func sessionContainerIdIn(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): String {
+  return match CloudAgents.SessionStore.getSession(sessionId, sc) {
+    case Ok(Some(s)) -> s.containerId
+    case Ok(None) -> ""
+    case Err(_) -> ""
+  }
+}
+
+// How many times a rule's cancel is tried before giving up.
+val maxCancelAttempts = 3
+
 func sessionContainerId(sessionId: in String): String {
   return match CloudAgents.SessionStore.getSession(sessionId, CloudAgents.Auth.requestScope()) {
     case Ok(Some(s)) -> s.containerId
@@ -1405,6 +1419,7 @@ pub func streamSessionMessage(
   // The run number a behaviour rule's cancel is aimed at, and the rule once it fired.
   val detectRunSeq = runSeqOf(sessionId, pollScope)
   var ruleCancel = ""
+  var cancelAttempts = 0
   var finished = false
   var clientGone = false
   var timedOut = false
@@ -1487,9 +1502,6 @@ pub func streamSessionMessage(
       // break the live stream, the same posture as the callback events below.
       if rd.events.length.toInt() > 0 {
         CloudAgents.Detect.Monitor.observe(detector, rd.events)
-        if not finished {
-          ruleCancel = CloudAgents.Detect.Monitor.wantsCancel(detector)
-        }
         match CloudAgents.Repository.appendSessionEventsRedacted(sessionId, pollScope, rd.events, rd.detections) {
           case Ok(_) -> ()
           // Best-effort: a persistence failure must never break the live stream.
@@ -1504,6 +1516,17 @@ pub func streamSessionMessage(
               ": " +
               CloudAgents.Db.dbErrorMessage(e)
           )
+        }
+      }
+      // Outside the events block, so a failed cancel is retried on quiet ticks too.
+      val wanted = CloudAgents.Detect.Monitor.wantsCancel(detector)
+      if not finished and wanted.length > 0 {
+        cancelAttempts = cancelAttempts + 1
+        if cancelForRule(sessionId, pollScope, detectRunSeq, containerId) {
+          ruleCancel = wanted
+          CloudAgents.Detect.Monitor.cancelDone(detector, true)
+        } else if cancelAttempts >= maxCancelAttempts {
+          CloudAgents.Detect.Monitor.cancelDone(detector, false)
         }
       }
       if rd.displayText.length > 0 {
@@ -1739,9 +1762,8 @@ pub func streamSessionMessage(
       containerId = sessionContainerId(sessionId)
     }
     if ruleCancel.length > 0 {
-      CloudAgents.Detect.Monitor.cancelDone(detector, cancelForRule(sessionId, pollScope, detectRunSeq, containerId))
       CloudAgents.Detect.Monitor.incomplete(detector, "cancelled by rule " + ruleCancel)
-      return Err(error = "run cancelled: behaviour rule " + ruleCancel)
+      return Err(error = CloudAgents.RunCancel.ruleCancelPrefix() + ruleCancel)
     }
     if containerId.length > 0 {
       val _ = terminateSessionContainer(containerId)
@@ -1840,14 +1862,16 @@ func cancelForRule(sessionId: in String, sc: in CloudAgents.Pg.TenantScope, runS
     }
   }
   val runId = CloudAgents.RunCancel.beforeStop(sessionId, sc)
-  if containerId.length > 0 {
-    match terminateSessionContainer(containerId) {
+  // Without the container there is nothing to show the run was stopped.
+  if containerId.length == 0 {
+    return false
+  }
+  match terminateSessionContainer(containerId) {
       case Ok(_) -> ()
       case Err(e) -> {
         println("WARNING: a behaviour rule could not stop the container of " + sessionId + ": " + e)
         return false
       }
-    }
   }
   CloudAgents.RunCancel.afterStop(sessionId, sc, runId)
   return true
@@ -2044,6 +2068,7 @@ pub func runSessionMessageBlocking(
   // Only a profile that pre-authorises a cancel pays for reading the log mid-run.
   val mayCancel = CloudAgents.Detect.Monitor.mayCancel(detector)
   var ruleCancel = ""
+  var cancelAttempts = 0
   var detectMs = 0
   var detectOffset = 0
   var detectSeq = 0.toLong()
@@ -2063,7 +2088,7 @@ pub func runSessionMessageBlocking(
     detectMs = detectMs + pollMs
     if mayCancel and not finished and detectMs >= detectPollIntervalMs {
       detectMs = 0
-      val containerId = sessionContainerId(sessionId)
+      val containerId = sessionContainerIdIn(sessionId, detectScope)
       if containerId.length > 0 {
         val rd = CloudAgents.Capture.Render.renderLogDelta(partialContainerLogs(containerId), detectOffset, detectSeq, detectHash, false)
         if rd.consumed > 0 {
@@ -2071,18 +2096,26 @@ pub func runSessionMessageBlocking(
           detectSeq = rd.nextSeq
           detectHash = rd.lastHash
           CloudAgents.Detect.Monitor.observe(detector, rd.events)
-          ruleCancel = CloudAgents.Detect.Monitor.wantsCancel(detector)
+        }
+        val wanted = CloudAgents.Detect.Monitor.wantsCancel(detector)
+        if wanted.length > 0 {
+          cancelAttempts = cancelAttempts + 1
+          if cancelForRule(sessionId, detectScope, detectRunSeq, containerId) {
+            ruleCancel = wanted
+            CloudAgents.Detect.Monitor.cancelDone(detector, true)
+          } else if cancelAttempts >= maxCancelAttempts {
+            CloudAgents.Detect.Monitor.cancelDone(detector, false)
+          }
         }
       }
     }
   }
   if ruleCancel.length > 0 {
-    CloudAgents.Detect.Monitor.cancelDone(detector, cancelForRule(sessionId, detectScope, detectRunSeq, sessionContainerId(sessionId)))
     CloudAgents.Detect.Monitor.incomplete(detector, "cancelled by rule " + ruleCancel)
-    return Err(error = "run cancelled: behaviour rule " + ruleCancel)
+    return Err(error = CloudAgents.RunCancel.ruleCancelPrefix() + ruleCancel)
   }
   if not finished {
-    val containerId = sessionContainerId(sessionId)
+    val containerId = sessionContainerIdIn(sessionId, detectScope)
     val logs = if containerId.length > 0 { partialContainerLogs(containerId) } else { "" }
     if containerId.length > 0 {
       val _ = terminateSessionContainer(containerId)

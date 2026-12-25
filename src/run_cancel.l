@@ -14,6 +14,13 @@ import CloudAgents.Repository
 import CloudAgents.RunModelTokens
 import CloudAgents.SessionStore
 
+/// The start of the error a run ends with when a behaviour rule cancelled it.
+/// `afterStop` has then already recorded the run, so callers must not record it
+/// again as failed.
+pub func ruleCancelPrefix(): String {
+  return "run cancelled: behaviour rule "
+}
+
 /// Take the run's tokens away and return the id of the run being cancelled
 /// ("" when it cannot be found).
 pub func beforeStop(id: in String, sc: in CloudAgents.Pg.TenantScope): String {
