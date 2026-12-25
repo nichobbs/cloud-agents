@@ -485,6 +485,11 @@ logic behind an `ObserverRunner` interface (`CloudAgents.ObserverDocker` is the
 real one). The observer tools are not profile-grantable and stay out of the
 tool-name sync list.
 
+**Sequence detection** (`docs/sequence-detection.md`, testamur#374): `CloudAgents.Detect` (pure) judges one run's tool
+calls with deterministic rules R1 to R5; `CloudAgents.Detect.Claude` adapts stream-json, any other harness is
+`not_evaluated`. It is detection, not a control. Not wired into the runner yet. Every new rule or parser change needs a
+positive and a near-miss test in `tests/detect_tests.l`.
+
 **Claude session import** (`docs/claude-session-import.md`) brings the same
 review signal to Claude Code cloud sessions cloud-agents did not run, in any
 repo, old ones included. There is no supported sessions API, so an importer
