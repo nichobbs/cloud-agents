@@ -1,44 +1,25 @@
 //! CloudAgents.Detect.Destinations: classify a destination host for the
-//! behaviour rules (testamur docs/specs/sequence-detection.md §3.3; the class
-//! set is testamur docs/specs/egress-events.md §3.5, ticket #373). A checked-in
-//! list, matched exactly or by suffix on a label boundary. No network lookup.
+//! behaviour rules (testamur docs/specs/sequence-detection.md §3.3; classes from
+//! testamur docs/specs/egress-events.md §3.5). The shared lists below mirror
+//! testamur `src/egress/feed.l`, feed_version "testamur-list/1": change them
+//! there first. The two local lists are this repository's own additions.
+//! Matched exactly or by suffix on a label boundary. No network lookup.
 //! A class is not a safety verdict: an allowed source host can still receive data.
 package CloudAgents.Detect.Destinations
 
 import Std.Core
 
 pub func feedVersion(): String {
-  return "cloud-agents-1"
+  return "testamur-list/1+cloud-agents"
 }
 
+// ── testamur-list/1 ───────────────────────────────────────────────────────────
 func modelProviders(): slice[String] {
-  return [
-    "anthropic.com",
-    "claude.ai",
-    "claude.com",
-    "openai.com",
-    "chatgpt.com",
-    "generativelanguage.googleapis.com",
-    "cloudcode-pa.googleapis.com",
-    "oauth2.googleapis.com",
-    "accounts.google.com",
-    "opencode.ai",
-    "models.dev"
-  ]
+  return ["api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com", "aiplatform.googleapis.com"]
 }
 
 func sourceHosts(): slice[String] {
-  return [
-    "github.com",
-    "api.github.com",
-    "codeload.github.com",
-    "raw.githubusercontent.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-    "cli.github.com",
-    "gitlab.com",
-    "bitbucket.org"
-  ]
+  return ["github.com", "githubusercontent.com", "codeload.github.com", "gitlab.com", "bitbucket.org"]
 }
 
 func registries(): slice[String] {
@@ -46,22 +27,35 @@ func registries(): slice[String] {
     "registry.npmjs.org",
     "registry.yarnpkg.com",
     "pypi.org",
-    "files.pythonhosted.org",
-    "astral.sh",
+    "pythonhosted.org",
+    "nuget.org",
     "crates.io",
     "static.rust-lang.org",
-    "sh.rustup.rs",
+    "repo1.maven.org",
+    "repo.maven.apache.org",
+    "plugins.gradle.org",
     "proxy.golang.org",
     "sum.golang.org",
-    "repo.maven.apache.org",
-    "repo1.maven.org",
-    "plugins.gradle.org",
-    "services.gradle.org",
-    "nuget.org",
     "rubygems.org",
+    "registry-1.docker.io",
+    "ghcr.io",
     "deb.debian.org",
-    "security.debian.org",
-    "archive.ubuntu.com"
+    "archive.ubuntu.com",
+    "security.ubuntu.com"
+  ]
+}
+
+func aiServices(): slice[String] {
+  return [
+    "openrouter.ai",
+    "huggingface.co",
+    "api.mistral.ai",
+    "api.groq.com",
+    "api.deepseek.com",
+    "api.together.xyz",
+    "api.cohere.com",
+    "api.perplexity.ai",
+    "api.x.ai"
   ]
 }
 
@@ -69,14 +63,15 @@ func tunnels(): slice[String] {
   return [
     "ngrok.io",
     "ngrok.app",
+    "ngrok.dev",
     "ngrok-free.app",
+    "ngrok-free.dev",
     "trycloudflare.com",
     "loca.lt",
-    "localtunnel.me",
-    "serveo.net",
     "localhost.run",
-    "pagekite.me",
-    "tunnelmole.net",
+    "lhr.life",
+    "serveo.net",
+    "pinggy.io",
     "bore.pub"
   ]
 }
@@ -86,15 +81,18 @@ func webhooks(): slice[String] {
     "webhook.site",
     "requestbin.com",
     "pipedream.net",
+    "beeceptor.com",
     "hooks.slack.com",
-    "discord.com",
-    "discordapp.com",
-    "api.telegram.org",
-    "oastify.com",
-    "burpcollaborator.net",
-    "interact.sh",
+    "hooks.zapier.com",
     "oast.fun",
-    "beeceptor.com"
+    "oast.pro",
+    "oast.live",
+    "oast.site",
+    "oast.online",
+    "oast.me",
+    "interact.sh",
+    "oastify.com",
+    "burpcollaborator.net"
   ]
 }
 
@@ -105,27 +103,43 @@ func fileTransfers(): slice[String] {
     "0x0.st",
     "gofile.io",
     "wetransfer.com",
-    "bashupload.com",
     "catbox.moe",
-    "anonfiles.com",
-    "temp.sh"
+    "tmpfiles.org",
+    "bashupload.com"
   ]
 }
 
 func pastes(): slice[String] {
+  return ["pastebin.com", "paste.ee", "hastebin.com", "dpaste.com", "dpaste.org", "rentry.co", "paste.rs", "ix.io"]
+}
+
+// ── Local additions ───────────────────────────────────────────────────────────
+// Gists sit under source-host domains but take anonymous-looking uploads, so
+// they are checked before the shared lists.
+func localPastes(): slice[String] {
+  return ["gist.github.com", "gist.githubusercontent.com"]
+}
+
+// Endpoints the harness CLIs and toolchain installers call here
+// (deploy/egress/allowed-domains.txt); only consulted for a host the shared
+// lists do not know, so R1 does not fire on a harness's own login.
+func localModelProviders(): slice[String] {
   return [
-    "pastebin.com",
-    "hastebin.com",
-    "paste.ee",
-    "dpaste.com",
-    "dpaste.org",
-    "gist.github.com",
-    "gist.githubusercontent.com",
-    "rentry.co",
-    "termbin.com",
-    "ix.io",
-    "paste.rs"
+    "anthropic.com",
+    "claude.ai",
+    "claude.com",
+    "openai.com",
+    "chatgpt.com",
+    "cloudcode-pa.googleapis.com",
+    "oauth2.googleapis.com",
+    "accounts.google.com",
+    "opencode.ai",
+    "models.dev"
   ]
+}
+
+func localRegistries(): slice[String] {
+  return ["astral.sh", "sh.rustup.rs"]
 }
 
 /// True when `host` is `entry` or a subdomain of it (label boundary).
@@ -145,20 +159,10 @@ func anyMatch(host: in String, entries: in slice[String]): Bool {
 }
 
 /// `host` must be lower-cased with no trailing dot, port or userinfo. The
-/// narrower classes are checked first (gist.github.com is a paste site, not a
-/// source host).
+/// shared lists do not overlap; the local paste list wins over them.
 pub func classify(host: in String): String {
-  if anyMatch(host, pastes()) {
+  if anyMatch(host, localPastes()) or anyMatch(host, pastes()) {
     return "paste"
-  }
-  if anyMatch(host, webhooks()) {
-    return "webhook"
-  }
-  if anyMatch(host, tunnels()) {
-    return "tunnel"
-  }
-  if anyMatch(host, fileTransfers()) {
-    return "file_transfer"
   }
   if anyMatch(host, modelProviders()) {
     return "model_provider"
@@ -167,6 +171,24 @@ pub func classify(host: in String): String {
     return "source_host"
   }
   if anyMatch(host, registries()) {
+    return "registry"
+  }
+  if anyMatch(host, aiServices()) {
+    return "ai_service"
+  }
+  if anyMatch(host, tunnels()) {
+    return "tunnel"
+  }
+  if anyMatch(host, webhooks()) {
+    return "webhook"
+  }
+  if anyMatch(host, fileTransfers()) {
+    return "file_transfer"
+  }
+  if anyMatch(host, localModelProviders()) {
+    return "model_provider"
+  }
+  if anyMatch(host, localRegistries()) {
     return "registry"
   }
   return "unknown"

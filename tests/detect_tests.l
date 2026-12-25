@@ -339,3 +339,13 @@ test "cancel rules parse to known ids only" {
   assertTrue(match parseRuleList("R9") { case Some(_) -> false; case None -> true }, "unknown refused")
   assertTrue(match parseRuleList("") { case Some(xs) -> xs.length.toInt() == 0; case None -> false }, "empty is none")
 }
+
+test "the shared list is testamur-list/1, with the local additions" {
+  assertEqual(feedVersion(), "testamur-list/1+cloud-agents", "version")
+  assertEqual(classify("openrouter.ai"), "ai_service", "shared ai service")
+  assertEqual(classify("gist.githubusercontent.com"), "paste", "a gist is not a source host")
+  assertEqual(classify("objects.githubusercontent.com"), "source_host", "other user content")
+  assertEqual(classify("oauth2.googleapis.com"), "model_provider", "a harness login")
+  assertEqual(classify("sh.rustup.rs"), "registry", "an installer")
+  assertEqual(classify("www.example.net"), "unknown", "anything else")
+}

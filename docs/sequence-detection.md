@@ -11,7 +11,9 @@ switch remain the controls.
 
 `CloudAgents.Detect` (`src/detect/core.l`) is pure. `CloudAgents.Detect.Claude` adapts captured stream-json events; a
 run from any other harness is `not_evaluated`, never clean. `CloudAgents.Detect.Shell` reads command text and
-`CloudAgents.Detect.Destinations` is the checked-in destination class list (`feedVersion`).
+`CloudAgents.Detect.Destinations` is the destination class list: testamur's `testamur-list/1` (testamur
+`src/egress/feed.l`, change it there first) plus two local additions, gists as paste sites and the harness login and
+installer endpoints, under `feed_version` `testamur-list/1+cloud-agents`.
 
 ## In a run
 
