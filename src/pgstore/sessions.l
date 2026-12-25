@@ -32,8 +32,8 @@ import CloudAgents.Scope.{TenantScope}
 import CloudAgents.PgStore
 import CloudAgents.PgStore.RunModelTokens
 import CloudAgents.RunModelTokens
-import CloudAgents.Repository
-import CloudAgents.SessionStore
+import CloudAgents.Repository.Types
+import CloudAgents.SessionStore.Types
 import CloudAgents.Db
 
 func sessionCols(): String {
@@ -47,8 +47,8 @@ func sessionCols(): String {
     ", '0') AS last_viewed_at, parent_session_id, forked_from_message_id"
 }
 
-func toSession(r: in DbRow): CloudAgents.SessionStore.AgentSession {
-  return CloudAgents.SessionStore.AgentSession(
+func toSession(r: in DbRow): CloudAgents.SessionStore.Types.AgentSession {
+  return CloudAgents.SessionStore.Types.AgentSession(
     sessionId = CloudAgents.PgStore.col(r, "id"),
     repoUrl = CloudAgents.PgStore.col(r, "repo_url"),
     branch = CloudAgents.PgStore.col(r, "branch"),
@@ -114,10 +114,10 @@ pub func sessionSummariesJson(sc: in CloudAgents.Pg.TenantScope): Result[String,
     " FROM sessions s WHERE s.user_id = @p0 AND s.observes_session_id = '' ORDER BY s.last_message_at DESC"
   val rows = CloudAgents.PgStore.q(u, sql, [sc.userId])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.SessionStore.SessionSummaryRow] = []
+  var acc: slice[CloudAgents.SessionStore.Types.SessionSummaryRow] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.SessionStore.SessionSummaryRow(
+      CloudAgents.SessionStore.Types.SessionSummaryRow(
         sessionId = CloudAgents.PgStore.col(r, "id"),
         repoUrl = CloudAgents.PgStore.col(r, "repo_url"),
         branch = CloudAgents.PgStore.col(r, "branch"),
@@ -138,23 +138,23 @@ pub func sessionSummariesJson(sc: in CloudAgents.Pg.TenantScope): Result[String,
       )
     )
   }
-  return Ok(value = CloudAgents.SessionStore.sessionSummariesToJson(acc))
+  return Ok(value = CloudAgents.SessionStore.Types.sessionSummariesToJson(acc))
 }
 
 /// All of the caller's sessions, most recently active first, observer
 /// sessions excluded.
 pub func getSessions(
   sc: in CloudAgents.Pg.TenantScope
-): Result[CloudAgents.SessionStore.AgentSessionArray, CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.SessionStore.Types.AgentSession], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT " + sessionCols() + " FROM sessions WHERE user_id = @p0 AND observes_session_id = '' " + "ORDER BY last_message_at DESC", [sc.userId])?
   CloudAgents.PgStore.commit(u)?
-  var list = CloudAgents.SessionStore.createEmptySessionArray()
+  var list: slice[CloudAgents.SessionStore.Types.AgentSession] = []
   for r in rows {
-    list = CloudAgents.SessionStore.appendSession(list, toSession(r))
+    list = list.append(toSession(r))
   }
   return Ok(value = list)
 }
@@ -190,13 +190,13 @@ pub func countCreatedWithinHours(
 /// Persist a new session owned by the caller, and its route, in one unit.
 /// `last_message_at` starts at `created_at`.
 pub func addSession(
-  session: in CloudAgents.SessionStore.AgentSession, sc: in CloudAgents.Pg.TenantScope
+  session: in CloudAgents.SessionStore.Types.AgentSession, sc: in CloudAgents.Pg.TenantScope
 ): Result[Unit, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   CloudAgents.PgStore.ex(u, "INSERT INTO sessions (id, user_id, repo_url, branch, container_id, harness, model, native_session_id, status, " + "created_at, last_message_at) VALUES (@p0, @p1, @p2, @p3, @p4, @p5, @p6, @p7, @p8, " + CloudAgents.Pg.msIn(9) + ", " + CloudAgents.Pg.msIn(9) + ")", [session.sessionId, sc.userId, session.repoUrl, session.branch, session.containerId, session.harness, session.model, session.nativeSessionId, session.status, ts])?
   CloudAgents.PgStore.ex(u, "INSERT INTO session_routes (session_id, tenant_id, user_id) VALUES (@p0, @p1, @p2)", [session.sessionId, sc.tenantId, sc.userId])?
   CloudAgents.PgStore.commit(u)?
@@ -244,7 +244,7 @@ pub func sessionProfileId(
 /// One of the caller's sessions, or None.
 pub func getSession(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.SessionStore.AgentSession], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.SessionStore.Types.AgentSession], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -281,7 +281,7 @@ pub func isOwnShareableSession(
 /// different space all read None. Row mapping is shared with `getSession`.
 pub func getSessionInSpace(
   spaceId: in String, sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.SessionStore.AgentSession], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.SessionStore.Types.AgentSession], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -343,7 +343,7 @@ pub func setSessionGroup(
 pub func markSessionViewed(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
 ): Result[Unit, CloudAgents.Db.DbError] {
-  updateOwned(sc, "last_viewed_at = " + CloudAgents.Pg.msIn(2), [sessionId, sc.userId, CloudAgents.Repository.nowMillis()])?
+  updateOwned(sc, "last_viewed_at = " + CloudAgents.Pg.msIn(2), [sessionId, sc.userId, CloudAgents.Repository.Types.nowMillis()])?
   return Ok(value = ())
 }
 
@@ -368,7 +368,7 @@ func deleteOwned(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Resul
 /// exist or is not the caller's).
 pub func removeSession(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.SessionStore.AgentSession], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.SessionStore.Types.AgentSession], CloudAgents.Db.DbError] {
   val existing = getSession(sessionId, sc)?
   match existing {
     case None -> return Ok(value = None)
@@ -390,7 +390,7 @@ pub func deleteSessionRecord(
 /// progress (or the session is not the caller's). The claim records this
 /// instance and the run's first heartbeat (spec §5.3a).
 pub func tryBeginRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
-  val n = updateOwnedWhen(sc, "status = 'RUNNING', cancel_requested = false, run_seq = run_seq + 1, last_message_at = " + CloudAgents.Pg.msIn(2) + ", run_instance = @p3, run_heartbeat_at = now()", " AND status <> 'RUNNING'", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
+  val n = updateOwnedWhen(sc, "status = 'RUNNING', cancel_requested = false, run_seq = run_seq + 1, last_message_at = " + CloudAgents.Pg.msIn(2) + ", run_instance = @p3, run_heartbeat_at = now()", " AND status <> 'RUNNING'", [sessionId, sc.userId, CloudAgents.Repository.Types.nowMillis(), CloudAgents.SessionStore.Types.instanceId()])?
   return Ok(value = n > 0)
 }
 
@@ -400,7 +400,7 @@ pub func tryBeginRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): R
 /// between an instance and the database cannot make a live run look stranded
 /// (#1198).
 pub func heartbeatRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Bool, CloudAgents.Db.DbError] {
-  val n = updateOwnedWhen(sc, "run_heartbeat_at = now()", " AND status = 'RUNNING' AND run_instance = @p2", [sessionId, sc.userId, CloudAgents.SessionStore.instanceId()])?
+  val n = updateOwnedWhen(sc, "run_heartbeat_at = now()", " AND status = 'RUNNING' AND run_instance = @p2", [sessionId, sc.userId, CloudAgents.SessionStore.Types.instanceId()])?
   return Ok(value = n > 0)
 }
 
@@ -414,7 +414,7 @@ pub func heartbeatRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): 
 /// until the next run mints another (docs/kill-switch.md). Not when a sweep has
 /// taken the run over (nothing changed) or another run holds the session.
 pub func endRun(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Unit, CloudAgents.Db.DbError] {
-  val n = updateOwnedWhen(sc, "status = 'IDLE', last_message_at = " + CloudAgents.Pg.msIn(2), " AND (status <> 'RUNNING' OR run_instance = @p3)", [sessionId, sc.userId, CloudAgents.Repository.nowMillis(), CloudAgents.SessionStore.instanceId()])?
+  val n = updateOwnedWhen(sc, "status = 'IDLE', last_message_at = " + CloudAgents.Pg.msIn(2), " AND (status <> 'RUNNING' OR run_instance = @p3)", [sessionId, sc.userId, CloudAgents.Repository.Types.nowMillis(), CloudAgents.SessionStore.Types.instanceId()])?
   if n > 0 {
     invalidateCallbackToken(sessionId, sc)?
   }
@@ -533,15 +533,15 @@ pub func cancelRequested(sessionId: in String, sc: in CloudAgents.Pg.TenantScope
 /// `claim_stranded_runs`, then read each one's container under its owner's
 /// scope. A run whose read-back fails stays held by this sweep until its
 /// renewed heartbeat goes stale again, when a later sweep takes it.
-pub func claimStrandedRuns(limit: in Int): Result[slice[CloudAgents.SessionStore.StrandedRun], CloudAgents.Db.DbError] {
-  val sweeper = CloudAgents.SessionStore.sweeperId()
+pub func claimStrandedRuns(limit: in Int): Result[slice[CloudAgents.SessionStore.Types.StrandedRun], CloudAgents.Db.DbError] {
+  val sweeper = CloudAgents.SessionStore.Types.sweeperId()
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val keys = CloudAgents.PgStore.q(u, "SELECT tenant_id, id, user_id, previous_instance FROM public.claim_stranded_runs(@p0::integer, @p1::integer, @p2)", [toString(limit), toString(CloudAgents.SessionStore.strandedRunAfterMs / 1000), sweeper])?
+  val keys = CloudAgents.PgStore.q(u, "SELECT tenant_id, id, user_id, previous_instance FROM public.claim_stranded_runs(@p0::integer, @p1::integer, @p2)", [toString(limit), toString(CloudAgents.SessionStore.Types.strandedRunAfterMs / 1000), sweeper])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.SessionStore.StrandedRun] = []
+  var acc: slice[CloudAgents.SessionStore.Types.StrandedRun] = []
   for k in keys {
     val id = CloudAgents.PgStore.col(k, "id")
     val sc = CloudAgents.Scope.TenantScope(
@@ -552,7 +552,7 @@ pub func claimStrandedRuns(limit: in Int): Result[slice[CloudAgents.SessionStore
       case Ok(found) -> {
         val containerId = match found { case Some(sess) -> sess.containerId; case None -> "" }
         acc = acc.append(
-          CloudAgents.SessionStore.StrandedRun(
+          CloudAgents.SessionStore.Types.StrandedRun(
             tenantScope = sc,
             sessionId = id,
             containerId = containerId,
@@ -569,8 +569,8 @@ pub func claimStrandedRuns(limit: in Int): Result[slice[CloudAgents.SessionStore
 
 /// Return a stranded session to IDLE once its container is gone; false when
 /// the sweep no longer holds it.
-pub func releaseStrandedRun(r: in CloudAgents.SessionStore.StrandedRun): Result[Bool, CloudAgents.Db.DbError] {
-  val n = updateOwnedWhen(r.tenantScope, "status = 'IDLE', container_id = '', last_message_at = " + CloudAgents.Pg.msIn(2), " AND status = 'RUNNING' AND run_instance = @p3", [r.sessionId, r.tenantScope.userId, CloudAgents.Repository.nowMillis(), r.sweeper])?
+pub func releaseStrandedRun(r: in CloudAgents.SessionStore.Types.StrandedRun): Result[Bool, CloudAgents.Db.DbError] {
+  val n = updateOwnedWhen(r.tenantScope, "status = 'IDLE', container_id = '', last_message_at = " + CloudAgents.Pg.msIn(2), " AND status = 'RUNNING' AND run_instance = @p3", [r.sessionId, r.tenantScope.userId, CloudAgents.Repository.Types.nowMillis(), r.sweeper])?
   if n > 0 {
     // The run is over (its container is gone): so is its callback token.
     invalidateCallbackToken(r.sessionId, r.tenantScope)?
@@ -587,14 +587,14 @@ val warmReapLeaseSeconds = 300
 /// Lease up to 100 WARM sessions past the warm window in every tenant through
 /// `claim_warm_sessions`, and read each one's container under its owner's
 /// scope.
-pub func reapableWarmContainers(): Result[slice[CloudAgents.SessionStore.ReapTarget], CloudAgents.Db.DbError] {
+pub func reapableWarmContainers(): Result[slice[CloudAgents.SessionStore.Types.ReapTarget], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val keys = CloudAgents.PgStore.q(u, "SELECT tenant_id, id, user_id FROM public.claim_warm_sessions(100, @p0::integer, @p1::integer)", [toString(warmReapLeaseSeconds), CloudAgents.SessionStore.warmWindowSeconds()])?
+  val keys = CloudAgents.PgStore.q(u, "SELECT tenant_id, id, user_id FROM public.claim_warm_sessions(100, @p0::integer, @p1::integer)", [toString(warmReapLeaseSeconds), CloudAgents.SessionStore.Types.warmWindowSeconds()])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.SessionStore.ReapTarget] = []
+  var acc: slice[CloudAgents.SessionStore.Types.ReapTarget] = []
   for k in keys {
     val id = CloudAgents.PgStore.col(k, "id")
     val sc = CloudAgents.Scope.TenantScope(
@@ -605,7 +605,7 @@ pub func reapableWarmContainers(): Result[slice[CloudAgents.SessionStore.ReapTar
       case Ok(Some(sess)) -> {
         if sess.containerId.length > 0 {
           acc = acc.append(
-            CloudAgents.SessionStore.ReapTarget(tenantScope = sc, sessionId = id, containerId = sess.containerId)
+            CloudAgents.SessionStore.Types.ReapTarget(tenantScope = sc, sessionId = id, containerId = sess.containerId)
           )
         }
       }
@@ -618,7 +618,7 @@ pub func reapableWarmContainers(): Result[slice[CloudAgents.SessionStore.ReapTar
 
 /// Free a reap target's session: true when it was still WARM on the same
 /// container, in which case the caller stops the container.
-pub func reapWarmSession(t: in CloudAgents.SessionStore.ReapTarget): Result[Bool, CloudAgents.Db.DbError] {
+pub func reapWarmSession(t: in CloudAgents.SessionStore.Types.ReapTarget): Result[Bool, CloudAgents.Db.DbError] {
   val n = updateOwnedWhen(t.tenantScope, "status = 'IDLE', container_id = '', reap_claimed_until = NULL", " AND status = 'WARM' AND container_id = @p2", [t.sessionId, t.tenantScope.userId, t.containerId])?
   return Ok(value = n > 0)
 }

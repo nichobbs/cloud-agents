@@ -14,6 +14,7 @@ import CloudAgents.Pg
 import CloudAgents.Pg.Migrate
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.SessionStore
 import CloudAgents.Db
 import extern System.Environment as Env
@@ -257,7 +258,7 @@ test "contentDispositionQuoted escapes quotes/backslashes and strips control cha
 
 // ── promptWithAttachments ───────────────────────────────────────────────────
 test "promptWithAttachments appends a Read-tool manifest naming each container path" {
-  val noAttachments: slice[CloudAgents.Repository.Attachment] = []
+  val noAttachments: slice[CloudAgents.Repository.Types.Attachment] = []
   assertEqual(
     promptWithAttachments("hello", noAttachments),
     "hello",
@@ -278,7 +279,7 @@ test "promptWithAttachments appends a Read-tool manifest naming each container p
     sizeBytes = "10",
     createdAt = "0"
   )
-  val withOne: slice[CloudAgents.Repository.Attachment] = [a]
+  val withOne: slice[CloudAgents.Repository.Types.Attachment] = [a]
   val prompt = promptWithAttachments("look at this", withOne)
   assertTrue(prompt.startsWith("look at this"), "the original text leads the prompt")
   assertTrue(prompt.contains("/workspace/.attachments/att-1_photo.png"), "the container-visible path is named")

@@ -29,7 +29,7 @@ import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 func newId(): String {
@@ -71,7 +71,7 @@ pub func recordRunStart(
   model: in String,
 ): Result[String, CloudAgents.Db.DbError] {
   val id = newId()
-  exec(sc, "INSERT INTO runs (id, session_id, user_id, prompt_preview, harness, model, status, started_at) " + "VALUES (@p0, @p1, @p2, @p3, @p4, @p5, 'running', " + CloudAgents.Pg.msIn(6) + ")", [id, sessionId, sc.userId, CloudAgents.Repository.promptPreview(prompt), harness, model, CloudAgents.Repository.nowMillis()])?
+  exec(sc, "INSERT INTO runs (id, session_id, user_id, prompt_preview, harness, model, status, started_at) " + "VALUES (@p0, @p1, @p2, @p3, @p4, @p5, 'running', " + CloudAgents.Pg.msIn(6) + ")", [id, sessionId, sc.userId, CloudAgents.Repository.Types.promptPreview(prompt), harness, model, CloudAgents.Repository.Types.nowMillis()])?
   return Ok(value = id)
 }
 
@@ -79,7 +79,7 @@ pub func recordRunStart(
 pub func recordRunEnd(
   runId: in String, sc: in CloudAgents.Pg.TenantScope, status: in String
 ): Result[Unit, CloudAgents.Db.DbError] {
-  exec(sc, "UPDATE runs SET status = @p2, ended_at = " + CloudAgents.Pg.msIn(3) + " WHERE id = @p0 AND user_id = @p1 AND status = 'running'", [runId, sc.userId, status, CloudAgents.Repository.nowMillis()])?
+  exec(sc, "UPDATE runs SET status = @p2, ended_at = " + CloudAgents.Pg.msIn(3) + " WHERE id = @p0 AND user_id = @p1 AND status = 'running'", [runId, sc.userId, status, CloudAgents.Repository.Types.nowMillis()])?
   return Ok(value = ())
 }
 
@@ -87,19 +87,19 @@ pub func recordRunEnd(
 pub func finishSessionRuns(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, status: in String
 ): Result[Unit, CloudAgents.Db.DbError] {
-  exec(sc, "UPDATE runs SET status = @p2, ended_at = " + CloudAgents.Pg.msIn(3) + " WHERE session_id = @p0 AND user_id = @p1 AND status = 'running'", [sessionId, sc.userId, status, CloudAgents.Repository.nowMillis()])?
+  exec(sc, "UPDATE runs SET status = @p2, ended_at = " + CloudAgents.Pg.msIn(3) + " WHERE session_id = @p0 AND user_id = @p1 AND status = 'running'", [sessionId, sc.userId, status, CloudAgents.Repository.Types.nowMillis()])?
   return Ok(value = ())
 }
 
 /// A session's run history, newest first.
 pub func listRuns(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Run], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Run], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT id, session_id, user_id, prompt_preview, harness, model, status, " + CloudAgents.Pg.msOut("started_at") + " AS started_at, " + CloudAgents.Pg.msOut("ended_at") + " AS ended_at FROM runs " + "WHERE session_id = @p0 AND user_id = @p1 ORDER BY started_at DESC, id COLLATE \"C\"", [sessionId, sc.userId])?
-  var acc: slice[CloudAgents.Repository.Run] = []
+  var acc: slice[CloudAgents.Repository.Types.Run] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.Run(
+      CloudAgents.Repository.Types.Run(
         id = CloudAgents.PgStore.col(r, "id"),
         sessionId = CloudAgents.PgStore.col(r, "session_id"),
         userId = CloudAgents.PgStore.col(r, "user_id"),
@@ -119,12 +119,12 @@ pub func listRuns(
 /// A session's linked repositories, oldest first.
 pub func listSessionRepos(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.SessionRepo], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.SessionRepo], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT id, session_id, repo_url, branch, " + CloudAgents.Pg.msOut("created_at") + " AS created_at FROM session_repos " + "WHERE session_id = @p0 ORDER BY created_at, id COLLATE \"C\"", [sessionId])?
-  var acc: slice[CloudAgents.Repository.SessionRepo] = []
+  var acc: slice[CloudAgents.Repository.Types.SessionRepo] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.SessionRepo(
+      CloudAgents.Repository.Types.SessionRepo(
         id = CloudAgents.PgStore.col(r, "id"),
         sessionId = CloudAgents.PgStore.col(r, "session_id"),
         repoUrl = CloudAgents.PgStore.col(r, "repo_url"),
@@ -139,7 +139,7 @@ pub func listSessionRepos(
 /// How many repositories are linked to a session.
 pub func countSessionRepos(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Result[Int, CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT count(*)::text AS n FROM session_repos WHERE session_id = @p0", [sessionId])?
-  return Ok(value = CloudAgents.Repository.parseNatString(CloudAgents.PgStore.col(rows[0], "n")))
+  return Ok(value = CloudAgents.Repository.Types.parseNatString(CloudAgents.PgStore.col(rows[0], "n")))
 }
 
 /// Whether the session already links a repository at `repoUrl`.
@@ -153,12 +153,12 @@ pub func sessionRepoUrlExists(
 /// Link a repository to a session and return the stored record.
 pub func addSessionRepo(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, repoUrl: in String, branch: in String
-): Result[CloudAgents.Repository.SessionRepo, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.SessionRepo, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   exec(sc, "INSERT INTO session_repos (id, session_id, repo_url, branch, created_at) VALUES (@p0, @p1, @p2, @p3, " + CloudAgents.Pg.msIn(4) + ")", [id, sessionId, repoUrl, branch, ts])?
   return Ok(
-    value = CloudAgents.Repository.SessionRepo(
+    value = CloudAgents.Repository.Types.SessionRepo(
       id = id,
       sessionId = sessionId,
       repoUrl = repoUrl,
@@ -188,8 +188,8 @@ func groupCols(): String {
   return "id, name, parent_id, " + CloudAgents.Pg.msOut("created_at") + " AS created_at"
 }
 
-func toGroup(r: in DbRow): CloudAgents.Repository.SessionGroup {
-  return CloudAgents.Repository.SessionGroup(
+func toGroup(r: in DbRow): CloudAgents.Repository.Types.SessionGroup {
+  return CloudAgents.Repository.Types.SessionGroup(
     id = CloudAgents.PgStore.col(r, "id"),
     name = CloudAgents.PgStore.col(r, "name"),
     parentId = CloudAgents.PgStore.col(r, "parent_id"),
@@ -200,9 +200,9 @@ func toGroup(r: in DbRow): CloudAgents.Repository.SessionGroup {
 /// The caller's groups, by name in byte order.
 pub func listSessionGroups(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.SessionGroup], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.SessionGroup], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + groupCols() + " FROM session_groups WHERE user_id = @p0 ORDER BY name COLLATE \"C\", id COLLATE \"C\"", [sc.userId])?
-  var acc: slice[CloudAgents.Repository.SessionGroup] = []
+  var acc: slice[CloudAgents.Repository.Types.SessionGroup] = []
   for r in rows {
     acc = acc.append(toGroup(r))
   }
@@ -212,7 +212,7 @@ pub func listSessionGroups(
 /// One of the caller's groups, or None (unknown and foreign look the same).
 pub func getSessionGroup(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.SessionGroup], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.SessionGroup], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + groupCols() + " FROM session_groups WHERE id = @p0 AND user_id = @p1", [id, sc.userId])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -223,11 +223,11 @@ pub func getSessionGroup(
 /// Create a group and return the stored record.
 pub func addSessionGroup(
   sc: in CloudAgents.Pg.TenantScope, name: in String, parentId: in String
-): Result[CloudAgents.Repository.SessionGroup, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.SessionGroup, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   exec(sc, "INSERT INTO session_groups (id, user_id, name, parent_id, created_at) VALUES (@p0, @p1, @p2, @p3, " + CloudAgents.Pg.msIn(4) + ")", [id, sc.userId, name, parentId, ts])?
-  return Ok(value = CloudAgents.Repository.SessionGroup(id = id, name = name, parentId = parentId, createdAt = ts))
+  return Ok(value = CloudAgents.Repository.Types.SessionGroup(id = id, name = name, parentId = parentId, createdAt = ts))
 }
 
 /// Update a group's name and parent; rows affected (0 = not found or not
@@ -266,8 +266,8 @@ func attachmentCols(): String {
     " AS created_at"
 }
 
-func toAttachment(r: in DbRow): CloudAgents.Repository.Attachment {
-  return CloudAgents.Repository.Attachment(
+func toAttachment(r: in DbRow): CloudAgents.Repository.Types.Attachment {
+  return CloudAgents.Repository.Types.Attachment(
     id = CloudAgents.PgStore.col(r, "id"),
     sessionId = CloudAgents.PgStore.col(r, "session_id"),
     messageId = CloudAgents.PgStore.col(r, "message_id"),
@@ -297,12 +297,12 @@ pub func createAttachment(
   mimeType: in String,
   kind: in String,
   sizeBytes: in String,
-): Result[CloudAgents.Repository.Attachment, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Attachment, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   exec(sc, insertAttachmentSql(), [id, sessionId, "", fileName, storedName, mimeType, kind, sizeBytes, ts])?
   return Ok(
-    value = CloudAgents.Repository.Attachment(
+    value = CloudAgents.Repository.Types.Attachment(
       id = id,
       sessionId = sessionId,
       messageId = "",
@@ -327,7 +327,7 @@ pub func linkAttachmentToMessage(
 /// An attachment by id, or None.
 pub func getAttachment(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.Attachment], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Attachment], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + attachmentCols() + " FROM session_attachments WHERE id = @p0", [id])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -344,9 +344,9 @@ pub func deleteAttachment(id: in String, sc: in CloudAgents.Pg.TenantScope): Res
 /// A session's attachments, oldest first.
 pub func listAttachments(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Attachment], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Attachment], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + attachmentCols() + " FROM session_attachments WHERE session_id = @p0 " + "ORDER BY created_at, id COLLATE \"C\"", [sessionId])?
-  var acc: slice[CloudAgents.Repository.Attachment] = []
+  var acc: slice[CloudAgents.Repository.Types.Attachment] = []
   for r in rows {
     acc = acc.append(toAttachment(r))
   }
@@ -370,12 +370,12 @@ pub func addHighlight(
   kind: in String,
   title: in String,
   detail: in String,
-): Result[CloudAgents.Repository.Highlight, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Highlight, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   exec(sc, insertHighlightSql(), [id, sessionId, messageId, kind, title, detail, ts])?
   return Ok(
-    value = CloudAgents.Repository.Highlight(
+    value = CloudAgents.Repository.Types.Highlight(
       id = id,
       sessionId = sessionId,
       messageId = messageId,
@@ -390,12 +390,12 @@ pub func addHighlight(
 /// A session's highlights, newest first.
 pub func listHighlights(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Highlight], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Highlight], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT id, session_id, message_id, kind, title, detail, " + CloudAgents.Pg.msOut("created_at") + " AS created_at " + "FROM session_highlights WHERE session_id = @p0 ORDER BY created_at DESC, id COLLATE \"C\"", [sessionId])?
-  var acc: slice[CloudAgents.Repository.Highlight] = []
+  var acc: slice[CloudAgents.Repository.Types.Highlight] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.Highlight(
+      CloudAgents.Repository.Types.Highlight(
         id = CloudAgents.PgStore.col(r, "id"),
         sessionId = CloudAgents.PgStore.col(r, "session_id"),
         messageId = CloudAgents.PgStore.col(r, "message_id"),
@@ -482,7 +482,7 @@ pub func branchSession(
   if newBranch.length > 0 {
     branch = newBranch
   }
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   CloudAgents.PgStore.ex(u, "INSERT INTO sessions (id, user_id, repo_url, branch, container_id, harness, model, native_session_id, status, " + "created_at, last_message_at, group_id, profile_id, parent_session_id, forked_from_message_id) " + "VALUES (@p0, @p1, @p2, @p3, '', @p4, @p5, @p0, 'IDLE', " + CloudAgents.Pg.msIn(6) + ", " + CloudAgents.Pg.msIn(6) + ", @p7, @p8, @p9, @p10)", [newSessionId, sc.userId, CloudAgents.PgStore.col(parent, "repo_url"), branch, CloudAgents.PgStore.col(parent, "harness"), CloudAgents.PgStore.col(parent, "model"), ts, CloudAgents.PgStore.col(parent, "group_id"), CloudAgents.PgStore.col(parent, "profile_id"), parentSessionId, forkedMessageId])?
   CloudAgents.PgStore.ex(u, "INSERT INTO session_routes (session_id, tenant_id, user_id) VALUES (@p0, @p1, @p2)", [newSessionId, sc.tenantId, sc.userId])?
   CloudAgents.PgStore.ex(u, "INSERT INTO session_repos (id, session_id, repo_url, branch, created_at) " + "SELECT gen_random_uuid()::text, @p1, repo_url, branch, " + CloudAgents.Pg.msIn(2) + " FROM session_repos WHERE session_id = @p0", [parentSessionId, newSessionId, ts])?
@@ -530,10 +530,10 @@ pub func branchSession(
     }
   }
   CloudAgents.PgStore.commit(u)?
-  val sourceDir = CloudAgents.Repository.attachmentsBaseDir() + "/" + parentSessionId
-  val targetDir = CloudAgents.Repository.attachmentsBaseDir() + "/" + newSessionId
+  val sourceDir = CloudAgents.Repository.Types.attachmentsBaseDir() + "/" + parentSessionId
+  val targetDir = CloudAgents.Repository.Types.attachmentsBaseDir() + "/" + newSessionId
   for storedName in filesToCopy {
-    CloudAgents.Repository.copyFileIfExists(sourceDir + "/" + storedName, targetDir, targetDir + "/" + storedName)
+    CloudAgents.Repository.Types.copyFileIfExists(sourceDir + "/" + storedName, targetDir, targetDir + "/" + storedName)
   }
   return Ok(value = ())
 }
