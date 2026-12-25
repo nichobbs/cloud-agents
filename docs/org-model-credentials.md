@@ -1110,8 +1110,9 @@ new migrations are `0025` or later); take the next free number if another lands 
     Caddy logs two harmless "Unnecessary header_up" warnings at start. **Still not tested:** the real Lyric `model-auth` service with
     Postgres-backed tokens and caps, the Gemini and Antigravity routes, the real harness images and entrypoints, removing
     `anthropic-beta` (whether the CLI still works without it), a 429 over-cap answer against the real CLI, a request over the body cap, and
-    the CLI without `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` (its telemetry and `/api/hello` calls). So the Claude route is
-    ready for a first real org-key run on a Docker host with the full stack; the remaining unknown is the glue, not the CLI.
+    the CLI without `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` (its telemetry and `/api/hello` calls). This was a hand run
+    reported by a child session: it was not independently re-run and its stub and steps are not committed. It found no
+    CLI-side blocker for the Claude route; the glue on a Docker host with the full stack is still unproven.
 
 - **PR 6 (selection and the opt-in flag): built.** Migration `0029_handoff_token_org_model`: `handoff_tokens.use_org_model_credentials
   boolean NOT NULL DEFAULT false`. **Naming:** the design above calls the column `org_model_credentials`; the build uses

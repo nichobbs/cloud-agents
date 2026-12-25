@@ -182,26 +182,34 @@ func reposOf(root: in Std.Json.JsonElement): Option[slice[String]] {
   return Some(value = names)
 }
 
-func sameRepos(got: in slice[String], asked: in slice[String]): Bool {
-  if got.length != asked.length {
-    return false
-  }
+/// Whether `x`, lower-cased, is one of `names` lower-cased.
+func namesRepo(names: in slice[String], x: in String): Bool {
   var i = 0
-  while i < asked.length {
-    var found = false
-    var j = 0
-    while j < got.length {
-      if got[j] == asked[i].toLower() {
-        found = true
-      }
-      j = j + 1
+  while i < names.length {
+    if names[i].toLower() == x.toLower() {
+      return true
     }
-    if not found {
+    i = i + 1
+  }
+  return false
+}
+
+/// Whether every name of `of` is in `names`.
+func allNamed(names: in slice[String], of: in slice[String]): Bool {
+  var i = 0
+  while i < of.length {
+    if not namesRepo(names, of[i]) {
       return false
     }
     i = i + 1
   }
   return true
+}
+
+/// Whether the reply names exactly the repositories asked for, compared as sets: case and repeats do not
+/// matter, so a reply that repeats one name to stand in for another is refused (#1514).
+func sameRepos(got: in slice[String], asked: in slice[String]): Bool {
+  return allNamed(got, asked) and allNamed(asked, got)
 }
 
 func isDigits(s: in String): Bool {

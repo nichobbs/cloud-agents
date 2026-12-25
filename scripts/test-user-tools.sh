@@ -70,6 +70,11 @@ check "setup: says it already ran"              grep -q "already ran" "$WORK/out
 run_case "$H" WS="$WORK/ws" CLOUD_AGENTS_SETUP_SCRIPT_B64="$(b64 "$script # edited")" > /dev/null
 check "setup: edited script runs again"         [ "$(wc -l < "$H/runs")" -eq 2 ]
 
+# 3b. The script variable is gone from the caller's environment once it has run (#1306).
+left="$(env -i PATH=/usr/bin:/bin HOME="$WORK/home-unset" CLOUD_AGENTS_SETUP_SCRIPT_B64="$(b64 'true')" \
+    bash --norc --noprofile -c 'source "$0"; cloud_agents_run_setup_script t "$1" 2>/dev/null; env | grep -c "^CLOUD_AGENTS_SETUP_SCRIPT_B64=" || true' "$HELPER" "$WORK/ws" < /dev/null)"
+check "setup: variable unset after the run"     [ "$left" = 0 ]
+
 # 4. A failing script warns, leaves no marker and is retried; caller succeeds.
 H="$WORK/home3"
 script='echo attempt >> "$HOME/attempts"; echo "boom detail"; exit 7'
