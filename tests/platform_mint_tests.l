@@ -134,6 +134,17 @@ test "a 2xx reply that does not check out is refused" {
   assertEqual(label(map(PlatformReply(status = 200, body = okBody("[5]", "2023-11-14T23:13:20Z")))), "refused", "repos not strings")
 }
 
+test "a repeated name never stands in for a missing repository, and a repeat is otherwise ignored (#1514)" {
+  assertEqual(
+    label(mapReply(PlatformReply(status = 200, body = okBody("[\"acme/web\",\"acme/web\"]", "2023-11-14T23:13:20Z")), refs2(), runJson, now)),
+    "refused", "one of two repeated"
+  )
+  assertEqual(
+    label(mapReply(PlatformReply(status = 200, body = okBody("[\"acme/web\",\"acme/web\"]", "2023-11-14T23:13:20Z")), refs1(), runJson, now)),
+    "minted", "the one repository asked for, named twice"
+  )
+}
+
 test "two requested repositories match in any order and any case" {
   val reply = PlatformReply(status = 200, body = okBody("[\"ACME/api\",\"acme/WEB\"]", "2023-11-14T23:13:20Z"))
   assertEqual(label(mapReply(reply, refs2(), runJson, now)), "minted", "same set")
