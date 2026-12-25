@@ -512,8 +512,9 @@ The importer's guidance on what to report is the observer's own
 audit `ingress_key_set`/`_clear`, never returned or logged) gets `npm_config_registry` and the key; `docker/ingress-registry.sh`
 (`ingress-registry-setup`, every entrypoint) rewrites a managed `~/.npmrc` block on EVERY run (the home volume persists) and the
 entrypoint unsets the variable. The key is infrastructure like the callback token: recorded in the run's grant by name, not governed
-by a profile; a stored key that cannot be read refuses the run. `registry.npmjs.org` stays on the egress allowlist until the proxy is
-deployed, so until then the proxy is advisory. `CloudAgents.IngressRegistry` is pure; `scripts/test-ingress-registry.sh` is the offline test.
+by a profile; a stored key that cannot be read refuses the run. `registry.npmjs.org` stays on the allowlist; `CLOUD_AGENTS_NPM_PROXY_ONLY`
+(any value but blank and `0`; set once the proxy is deployed) makes the egress proxy deny the public registry
+(`deploy/egress/start.sh`) and the API refuse `full` runs. Unset, the proxy is advisory. `CloudAgents.IngressRegistry` is pure; `scripts/test-ingress-registry.sh` is the offline test.
 
 **Platform-minted runner tokens** (`docs/runner-credentials.md` "Platform-minted tokens", testamur ADR-0044; inert unless
 `CLOUD_AGENTS_PLATFORM_URL` is set and the tenant stored a key): a tenant stores a `mint`-scope platform key (`/api/orgs/{id}/platform-mint-key`, table `tenant_platform_mint_keys`,

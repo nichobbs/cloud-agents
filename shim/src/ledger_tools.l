@@ -84,10 +84,7 @@ func decodeEnvelope(body: in String): Option[LedgerToolEnvelope] {
 
 /// Forward one tool call and map the host's envelope to a tool result.
 pub func invokeLedger(transport: in LedgerTransport, op: in String, args: in Option[JsonValue]): McpToolResult {
-  // A wildcard, not `case None`: a None that arrives through the
-  // McpToolHandler interface call fails a `case None` arm at runtime
-  // ("match not exhaustive"); anything but Some means no arguments.
-  val body = match args { case Some(v) -> writeValue(v); case _ -> "{}" }
+  val body = match args { case Some(v) -> writeValue(v); case None -> "{}" }
   val raw = match transport.call(op, body) {
     case Ok(b) -> b
     case Err(e) -> return toolErrorResult(transportFailureMessage(op, e))

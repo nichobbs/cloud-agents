@@ -256,7 +256,11 @@ func ensureItem(ctx: in SessionContext, itemId: in String, title: in String): Re
   val titles: slice[String] = [title]
   val urls: slice[String] = [urlForItemRef(itemId)]
   match registerItems(ctx.sessionId, ctx.tenantScope, ids, titles, urls) {
-    case Ok(_) -> ()
+    case Ok(n) -> {
+      if n < 0 {
+        return Err(error = invalid("a session holds at most " + toString(itemRowCap) + " work items; reuse an existing item"))
+      }
+    }
     case Err(e) -> return Err(error = dbFail(e))
   }
   match getItem(ctx.sessionId, ctx.tenantScope, itemId) {
@@ -316,6 +320,10 @@ pub func registerBatch(ctx: in SessionContext, req: in RegisterItemsRequest): Re
   val added = match registerItems(ctx.sessionId, ctx.tenantScope, ids, titles, urls) {
     case Ok(n) -> n
     case Err(e) -> return Err(error = dbFail(e))
+  }
+  // A concurrent registration filled the session between the check above and the write.
+  if added < 0 {
+    return Err(error = invalid("a session holds at most " + toString(itemRowCap) + " work items"))
   }
   val total = match countItems(ctx.sessionId, ctx.tenantScope) {
     case Ok(n) -> n

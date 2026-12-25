@@ -210,7 +210,10 @@ pub func getItem(
 
 /// Register (or refresh) items: a new id is inserted `queued` at the end of
 /// the batch; an existing id only has a non-empty title / url updated (its
-/// state is untouched). Parallel slices; returns how many were new.
+/// state is untouched). Parallel slices; returns how many were new, or -1
+/// (nothing written) when the new ones would put the session over
+/// `itemRowCap`. `bump` locks the session's row, so concurrent registrations
+/// are counted one after the other.
 pub func registerItems(
   sessionId: in String,
   sc: in CloudAgents.Pg.TenantScope,
@@ -244,6 +247,13 @@ pub func registerItems(
       added = added + 1
     }
     i = i + 1
+  }
+  if added > 0 {
+    val over = CloudAgents.PgStore.q(u, "SELECT 1 AS one FROM ledger_items WHERE session_id = @p0 OFFSET " + toString(LedgerStore.itemRowCap) + " LIMIT 1", [sessionId])?
+    if over.length > 0 {
+      // Returning without a commit rolls the whole batch back.
+      return Ok(value = -1)
+    }
   }
   CloudAgents.PgStore.commit(u)?
   return Ok(value = added)

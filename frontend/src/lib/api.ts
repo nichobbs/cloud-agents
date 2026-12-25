@@ -46,12 +46,13 @@ export function authHeaders(): HeadersInit {
   return csrf ? { 'X-CloudAgents-CSRF': csrf } : {};
 }
 
-/** Mirrors CloudAgents.OAuth.reconnectGitHubMessage() on the server. */
-const GITHUB_RECONNECT_TEXT = 'GitHub connection has expired';
+/** Mirrors CloudAgents.OAuth.reconnectGitHubCode() on the server. */
+const GITHUB_RECONNECT_CODE = 'github_reconnect_required';
 
 async function isGitHubReconnectResponse(res: Response): Promise<boolean> {
-  const text = await res.clone().text().catch(() => '');
-  return text.includes(GITHUB_RECONNECT_TEXT);
+  const body: unknown = await res.clone().json().catch(() => null);
+  const detail = (body as { detail?: unknown } | null)?.detail;
+  return Array.isArray(detail) && detail.includes(GITHUB_RECONNECT_CODE);
 }
 
 /** Central fetch wrapper for API endpoints: intercepts HTTP 401 status when
