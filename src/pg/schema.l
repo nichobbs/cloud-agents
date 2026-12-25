@@ -82,12 +82,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0029_handoff_token_org_model", statements = handoffTokenOrgModelStatements()),
     PgMigration(version = "0030_tenant_ingress_keys", statements = tenantIngressKeyStatements()),
     PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements()),
-    PgMigration(version = "0032_platform_token_grants", statements = platformTokenGrantStatements())
+    PgMigration(version = "0032_platform_token_grants", statements = platformTokenGrantStatements()),
+    PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0032_platform_token_grants"
+  return "0034_ledger_detected"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1368,6 +1369,22 @@ func platformTokenGrantStatements(): slice[String] {
     "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_app_fallback_check",
     "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_app_fallback_check " +
       "CHECK (app_fallback IN ('', 'not_configured', 'no_installation', 'repos_not_covered', 'platform_unavailable'))"
+  ]
+}
+
+/// Migration 0034 (0033 is testamur#373's): ledger entries written by the behaviour rules
+/// (docs/sequence-detection.md). `detect_key` is "" for every other entry and unique per session
+/// otherwise, so one (run, rule, target) is one entry however often it is hit.
+func ledgerDetectedStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.ledger_entries DROP CONSTRAINT ledger_entries_source_check",
+    "ALTER TABLE public.ledger_entries ADD CONSTRAINT ledger_entries_source_check " +
+      "CHECK (source IN ('declared', 'observed', 'system', 'detected'))",
+    "ALTER TABLE public.ledger_entries ADD COLUMN detect_key text NOT NULL DEFAULT ''",
+    "CREATE UNIQUE INDEX ledger_entries_detect_key ON public.ledger_entries (tenant_id, session_id, detect_key) " +
+      "WHERE detect_key <> ''",
+    // The rules a profile pre-authorises to cancel a run, comma separated; "" = never.
+    "ALTER TABLE public.profiles ADD COLUMN detect_cancel_rules text NOT NULL DEFAULT ''"
   ]
 }
 

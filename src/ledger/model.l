@@ -51,10 +51,11 @@ pub func maxSeverity(a: in String, b: in String): String {
 }
 
 /// declared (the agent reported it), observed (an observer extracted it —
-/// reserved for the Phase 4 observer), system (written by the ledger itself,
+/// reserved for the Phase 4 observer), detected (a behaviour rule hit,
+/// docs/sequence-detection.md), system (written by the ledger itself,
 /// e.g. an auto-unblock note).
 pub func isValidEntrySource(s: in String): Bool {
-  return s == "declared" or s == "observed" or s == "system"
+  return s == "declared" or s == "observed" or s == "system" or s == "detected"
 }
 
 /// pending | approved | rejected | commented | not_required | resolved.

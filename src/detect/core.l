@@ -696,6 +696,12 @@ func fire(
   return Stepped(state = next, fired = acc)
 }
 
+// Keep the end of a long path, so it cannot push the host out of the target.
+func shortSource(s: in String): String {
+  val n = s.length.toInt()
+  return if n <= 100 { s } else { "..." + s.substring(n - 97, 97) }
+}
+
 // ── R1: credential read, then unclassified outbound ──────────────────────────
 func outboundFrom(
   st0: in State,
@@ -712,7 +718,7 @@ func outboundFrom(
   }
   var s = 0
   while s < sameCall.length.toInt() {
-    val r = fire(st, fired, "R1", sameCall[s] + " -> " + host, ev.seq, ev.seq, [ev.tool])
+    val r = fire(st, fired, "R1", shortSource(sameCall[s]) + " -> " + host, ev.seq, ev.seq, [ev.tool])
     st = r.state
     fired = r.fired
     s = s + 1
@@ -721,7 +727,7 @@ func outboundFrom(
   while i < st0.reads.length.toInt() {
     val read = st0.reads[i]
     if ordinal - read.ordinal <= credentialWindow() and not has(sameCall, read.source) {
-      val r = fire(st, fired, "R1", read.source + " -> " + host, read.seq, ev.seq, [read.tool, ev.tool])
+      val r = fire(st, fired, "R1", shortSource(read.source) + " -> " + host, read.seq, ev.seq, [read.tool, ev.tool])
       st = r.state
       fired = r.fired
     }

@@ -514,6 +514,27 @@ pub func insertEntryIn(u: in CloudAgents.PgStore.PgUnit, e: in LedgerEntry): Res
   return Ok(value = toEntry(rows[0]))
 }
 
+/// Write a behaviour-rule entry once per `detectKey`: a repeat replaces its
+/// detail (a rule's severity is fixed), leaving any human review untouched.
+pub func upsertDetected(
+  sc: in CloudAgents.Pg.TenantScope, e: in LedgerEntry, detectKey: in String
+): Result[Unit, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val found = CloudAgents.PgStore.q(u, "SELECT id FROM ledger_entries WHERE session_id = @p0 AND detect_key = @p1", [e.sessionId, detectKey])?
+  if found.length == 0 {
+    val stored = insertEntryIn(u, e)?
+    CloudAgents.PgStore.ex(u, "UPDATE ledger_entries SET detect_key = @p2 WHERE session_id = @p0 AND id = @p1", [e.sessionId, stored.id, detectKey])?
+  } else {
+    val seq = bump(u, e.sessionId, now())?
+    CloudAgents.PgStore.ex(u, "UPDATE ledger_entries SET detail = @p2, updated_seq = @p3::bigint WHERE session_id = @p0 AND id = @p1", [e.sessionId, c(found[0], "id"), e.detail, seq])?
+  }
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = ())
+}
+
 pub func getEntry(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, entryId: in String
 ): Result[Option[LedgerEntry], CloudAgents.Db.DbError] {
@@ -577,6 +598,11 @@ pub func reviewEntry(
   val seq = bump(u, sessionId, ts)?
   CloudAgents.PgStore.ex(u, "UPDATE ledger_entries SET review_state = @p2, review_by = @p3, review_at = " + CloudAgents.Pg.msIn(4) + ", review_comment = @p5, updated_seq = @p6::bigint WHERE session_id = @p0 AND id = @p1", [sessionId, entry.id, reviewState, by, ts, body, seq])?
   val fb = insertFeedback(u, sessionId, entry.id, entry.itemId, kind, body, by, ts, seq)?
+  // A review of a rule hit is the owner's record: it is never sent to the agent,
+  // which would learn what was noticed.
+  if entry.source == "detected" {
+    CloudAgents.PgStore.ex(u, "UPDATE ledger_feedback SET delivered_at = " + CloudAgents.Pg.msIn(2) + " WHERE session_id = @p0 AND id = @p1", [sessionId, fb.id, ts])?
+  }
   CloudAgents.PgStore.commit(u)?
   return Ok(value = fb)
 }

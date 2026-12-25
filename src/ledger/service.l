@@ -692,7 +692,12 @@ func recordDeclared(ctx: in SessionContext, e: in DraftEntry): Result[RecordRepl
   }
   if e.supersedes.length.toInt() > 0 {
     match getEntry(ctx.sessionId, ctx.tenantScope, e.supersedes) {
-      case Ok(Some(_)) -> ()
+      case Ok(Some(target)) -> {
+        // A rule hit is not the agent's to revise, and is not named to it.
+        if target.source == "detected" {
+          return Err(error = invalid("supersedes names an entry that does not exist in this session: " + e.supersedes))
+        }
+      }
       case Ok(None) -> return Err(error = invalid("supersedes names an entry that does not exist in this session: " + e.supersedes))
       case Err(err) -> return Err(error = dbFail(err))
     }

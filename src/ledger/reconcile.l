@@ -242,7 +242,7 @@ pub func findDeclaredMatch(
   var i = 0
   while i < declared.length.toInt() {
     val d = declared[i]
-    if d.source != "observed" and kindFamily(d.kind) == kindFamily(kind) and itemsCompatible(itemId, d.itemId) {
+    if d.source != "observed" and d.source != "detected" and kindFamily(d.kind) == kindFamily(kind) and itemsCompatible(itemId, d.itemId) {
       val distance = distanceTo(d.transcriptSeq, start, finish)
       var candidateDistance = -1.toLong()
       // Near in the transcript is necessary but not enough: two different
