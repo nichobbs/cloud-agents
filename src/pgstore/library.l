@@ -28,7 +28,7 @@ import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 import CloudAgents.NetworkPolicy
 import CloudAgents.ToolPolicy
@@ -117,7 +117,7 @@ func profileCols(): String {
   return "id, user_id, name, harness, network_policy, credential_mode, tool_mode, setup_script, delegate_allow, " + stamps("")
 }
 
-func toProfile(u: in PgUnit, r: in DbRow): Result[CloudAgents.Repository.Profile, CloudAgents.Db.DbError] {
+func toProfile(u: in PgUnit, r: in DbRow): Result[CloudAgents.Repository.Types.Profile, CloudAgents.Db.DbError] {
   val pid = col(r, "id")
   val uid = col(r, "user_id")
   // Hoisted: `?` inside a call argument can emit invalid IL (lyric-lang#6448).
@@ -127,7 +127,7 @@ func toProfile(u: in PgUnit, r: in DbRow): Result[CloudAgents.Repository.Profile
   val servers = grantValues(u, "profile_mcp_servers", pid, uid)?
   val tools = grantValues(u, "profile_tools", pid, uid)?
   return Ok(
-    value = CloudAgents.Repository.Profile(
+    value = CloudAgents.Repository.Types.Profile(
       id = pid,
       userId = uid,
       name = col(r, "name"),
@@ -150,7 +150,7 @@ func toProfile(u: in PgUnit, r: in DbRow): Result[CloudAgents.Repository.Profile
 
 func getProfileIn(
   u: in PgUnit, id: in String, userId: in String
-): Result[Option[CloudAgents.Repository.Profile], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Profile], CloudAgents.Db.DbError] {
   val rows = CloudAgents.PgStore.q(u, "SELECT " + profileCols() + " FROM profiles WHERE id = @p0 AND user_id = @p1", [id, userId])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -187,7 +187,7 @@ pub func addProfile(
   mcpServerIds: in slice[String],
   toolMode: in String,
   tools: in slice[String],
-): Result[CloudAgents.Repository.Profile, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Profile, CloudAgents.Db.DbError] {
   return addProfileWithRunnerSettings(sc, name, harness, networkPolicy, credentialMode, credentials, skillIds, subagentIds, mcpServerIds, toolMode, tools, "", "")
 }
 
@@ -207,9 +207,9 @@ pub func addProfileWithRunnerSettings(
   tools: in slice[String],
   setupScript: in String,
   delegateAllow: in String,
-): Result[CloudAgents.Repository.Profile, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Profile, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -218,7 +218,7 @@ pub func addProfileWithRunnerSettings(
   replaceAllGrants(u, id, sc.userId, credentials, skillIds, subagentIds, mcpServerIds, tools)?
   CloudAgents.PgStore.commit(u)?
   return Ok(
-    value = CloudAgents.Repository.Profile(
+    value = CloudAgents.Repository.Types.Profile(
       id = id,
       userId = sc.userId,
       name = name,
@@ -241,13 +241,13 @@ pub func addProfileWithRunnerSettings(
 
 pub func listProfiles(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Profile], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Profile], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT " + profileCols() + " FROM profiles WHERE user_id = @p0 ORDER BY name COLLATE \"C\"", [sc.userId])?
-  var acc: slice[CloudAgents.Repository.Profile] = []
+  var acc: slice[CloudAgents.Repository.Types.Profile] = []
   for r in rows {
     val p = toProfile(u, r)?
     acc = acc.append(p)
@@ -264,7 +264,7 @@ pub func profileIdByName(
 
 pub func getProfile(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.Profile], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Profile], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -294,7 +294,7 @@ pub func updateProfile(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val n = CloudAgents.PgStore.ex(u, "UPDATE profiles SET name = @p2, harness = @p3, network_policy = @p4, credential_mode = @p5, tool_mode = @p6, " + "updated_at = " + CloudAgents.Pg.msIn(7) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, harness, networkPolicy, credentialMode, toolMode, CloudAgents.Repository.nowMillis()])?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE profiles SET name = @p2, harness = @p3, network_policy = @p4, credential_mode = @p5, tool_mode = @p6, " + "updated_at = " + CloudAgents.Pg.msIn(7) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, harness, networkPolicy, credentialMode, toolMode, CloudAgents.Repository.Types.nowMillis()])?
   if n > 0 {
     replaceAllGrants(u, id, sc.userId, credentials, skillIds, subagentIds, mcpServerIds, tools)?
   }
@@ -322,7 +322,7 @@ pub func updateProfileWithRunnerSettings(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val n = CloudAgents.PgStore.ex(u, "UPDATE profiles SET name = @p2, harness = @p3, network_policy = @p4, credential_mode = @p5, tool_mode = @p6, setup_script = @p7, delegate_allow = @p8, " + "updated_at = " + CloudAgents.Pg.msIn(9) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, harness, networkPolicy, credentialMode, toolMode, setupScript, delegateAllow, CloudAgents.Repository.nowMillis()])?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE profiles SET name = @p2, harness = @p3, network_policy = @p4, credential_mode = @p5, tool_mode = @p6, setup_script = @p7, delegate_allow = @p8, " + "updated_at = " + CloudAgents.Pg.msIn(9) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, harness, networkPolicy, credentialMode, toolMode, setupScript, delegateAllow, CloudAgents.Repository.Types.nowMillis()])?
   if n > 0 {
     replaceAllGrants(u, id, sc.userId, credentials, skillIds, subagentIds, mcpServerIds, tools)?
   }
@@ -392,10 +392,6 @@ pub func setProfileRepoMcpTrust(
   return Ok(value = n)
 }
 
-/// The delegation allowlist a session's profile carries: "" (no limit) for no
-/// profile or one without a list. A profile that no longer resolves gets
-/// "none:", which matches no harness, consistent with credentials failing
-/// closed for a dangling profile.
 /// The behaviour rules a profile pre-authorises to cancel a run
 /// (docs/sequence-detection.md), "R1,R3"; "" = none. None for no such profile.
 pub func detectCancelRules(
@@ -426,6 +422,10 @@ pub func setDetectCancelRules(
   return Ok(value = n)
 }
 
+/// The delegation allowlist a session's profile carries: "" (no limit) for no
+/// profile or one without a list. A profile that no longer resolves gets
+/// "none:", which matches no harness, consistent with credentials failing
+/// closed for a dangling profile.
 pub func delegateAllowForProfile(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
 ): Result[String, CloudAgents.Db.DbError] {
@@ -497,8 +497,8 @@ func skillCols(): String {
   return "id, user_id, name, description, body, " + stamps("")
 }
 
-func toSkill(r: in DbRow): CloudAgents.Repository.Skill {
-  return CloudAgents.Repository.Skill(
+func toSkill(r: in DbRow): CloudAgents.Repository.Types.Skill {
+  return CloudAgents.Repository.Types.Skill(
     id = col(r, "id"),
     userId = col(r, "user_id"),
     name = col(r, "name"),
@@ -511,7 +511,7 @@ func toSkill(r: in DbRow): CloudAgents.Repository.Skill {
 
 func getSkillIn(
   u: in PgUnit, id: in String, userId: in String
-): Result[Option[CloudAgents.Repository.Skill], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Skill], CloudAgents.Db.DbError] {
   val rows = CloudAgents.PgStore.q(u, "SELECT " + skillCols() + " FROM skills WHERE id = @p0 AND user_id = @p1", [id, userId])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -521,9 +521,9 @@ func getSkillIn(
 
 pub func addSkill(
   sc: in CloudAgents.Pg.TenantScope, name: in String, description: in String, body: in String
-): Result[CloudAgents.Repository.Skill, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Skill, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -531,7 +531,7 @@ pub func addSkill(
   CloudAgents.PgStore.ex(u, "INSERT INTO skills (id, user_id, name, description, body, created_at, updated_at) VALUES (@p0, @p1, @p2, @p3, @p4, " + CloudAgents.Pg.msIn(5) + ", " + CloudAgents.Pg.msIn(5) + ")", [id, sc.userId, name, description, body, ts])?
   CloudAgents.PgStore.commit(u)?
   return Ok(
-    value = CloudAgents.Repository.Skill(
+    value = CloudAgents.Repository.Types.Skill(
       id = id,
       userId = sc.userId,
       name = name,
@@ -545,14 +545,14 @@ pub func addSkill(
 
 pub func listSkills(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Skill], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Skill], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT " + skillCols() + " FROM skills WHERE user_id = @p0 ORDER BY name COLLATE \"C\"", [sc.userId])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Skill] = []
+  var acc: slice[CloudAgents.Repository.Types.Skill] = []
   for r in rows {
     acc = acc.append(toSkill(r))
   }
@@ -567,7 +567,7 @@ pub func skillIdByName(
 
 pub func getSkill(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.Skill], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Skill], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -588,7 +588,7 @@ pub func updateSkill(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val n = CloudAgents.PgStore.ex(u, "UPDATE skills SET name = @p2, description = @p3, body = @p4, updated_at = " + CloudAgents.Pg.msIn(5) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, description, body, CloudAgents.Repository.nowMillis()])?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE skills SET name = @p2, description = @p3, body = @p4, updated_at = " + CloudAgents.Pg.msIn(5) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, description, body, CloudAgents.Repository.Types.nowMillis()])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = n)
 }
@@ -603,8 +603,8 @@ func subagentCols(): String {
   return "id, user_id, name, description, system_prompt, model, " + stamps("")
 }
 
-func toSubagent(r: in DbRow): CloudAgents.Repository.Subagent {
-  return CloudAgents.Repository.Subagent(
+func toSubagent(r: in DbRow): CloudAgents.Repository.Types.Subagent {
+  return CloudAgents.Repository.Types.Subagent(
     id = col(r, "id"),
     userId = col(r, "user_id"),
     name = col(r, "name"),
@@ -618,7 +618,7 @@ func toSubagent(r: in DbRow): CloudAgents.Repository.Subagent {
 
 func getSubagentIn(
   u: in PgUnit, id: in String, userId: in String
-): Result[Option[CloudAgents.Repository.Subagent], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Subagent], CloudAgents.Db.DbError] {
   val rows = CloudAgents.PgStore.q(u, "SELECT " + subagentCols() + " FROM subagents WHERE id = @p0 AND user_id = @p1", [id, userId])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -632,9 +632,9 @@ pub func addSubagent(
   description: in String,
   systemPrompt: in String,
   model: in String,
-): Result[CloudAgents.Repository.Subagent, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Subagent, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -642,7 +642,7 @@ pub func addSubagent(
   CloudAgents.PgStore.ex(u, "INSERT INTO subagents (id, user_id, name, description, system_prompt, model, created_at, updated_at) " + "VALUES (@p0, @p1, @p2, @p3, @p4, @p5, " + CloudAgents.Pg.msIn(6) + ", " + CloudAgents.Pg.msIn(6) + ")", [id, sc.userId, name, description, systemPrompt, model, ts])?
   CloudAgents.PgStore.commit(u)?
   return Ok(
-    value = CloudAgents.Repository.Subagent(
+    value = CloudAgents.Repository.Types.Subagent(
       id = id,
       userId = sc.userId,
       name = name,
@@ -657,14 +657,14 @@ pub func addSubagent(
 
 pub func listSubagents(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Subagent], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Subagent], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT " + subagentCols() + " FROM subagents WHERE user_id = @p0 ORDER BY name COLLATE \"C\"", [sc.userId])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Subagent] = []
+  var acc: slice[CloudAgents.Repository.Types.Subagent] = []
   for r in rows {
     acc = acc.append(toSubagent(r))
   }
@@ -679,7 +679,7 @@ pub func subagentIdByName(
 
 pub func getSubagent(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.Subagent], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Subagent], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -701,7 +701,7 @@ pub func updateSubagent(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val n = CloudAgents.PgStore.ex(u, "UPDATE subagents SET name = @p2, description = @p3, system_prompt = @p4, model = @p5, updated_at = " + CloudAgents.Pg.msIn(6) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, description, systemPrompt, model, CloudAgents.Repository.nowMillis()])?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE subagents SET name = @p2, description = @p3, system_prompt = @p4, model = @p5, updated_at = " + CloudAgents.Pg.msIn(6) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, description, systemPrompt, model, CloudAgents.Repository.Types.nowMillis()])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = n)
 }
@@ -758,14 +758,14 @@ func mcpCols(): String {
   return "id, user_id, name, transport, command, url, CASE WHEN enabled THEN '1' ELSE '0' END AS enabled, " + stamps("")
 }
 
-func toMcpServer(u: in PgUnit, r: in DbRow): Result[CloudAgents.Repository.McpServer, CloudAgents.Db.DbError] {
+func toMcpServer(u: in PgUnit, r: in DbRow): Result[CloudAgents.Repository.Types.McpServer, CloudAgents.Db.DbError] {
   val id = col(r, "id")
   val uid = col(r, "user_id")
   val args = mcpChildValues(u, "mcp_server_args", id, uid)?
   val env = mcpChildValues(u, "mcp_server_env", id, uid)?
   val headers = mcpChildValues(u, "mcp_server_headers", id, uid)?
   return Ok(
-    value = CloudAgents.Repository.McpServer(
+    value = CloudAgents.Repository.Types.McpServer(
       id = id,
       userId = uid,
       name = col(r, "name"),
@@ -784,7 +784,7 @@ func toMcpServer(u: in PgUnit, r: in DbRow): Result[CloudAgents.Repository.McpSe
 
 func getMcpServerIn(
   u: in PgUnit, id: in String, userId: in String
-): Result[Option[CloudAgents.Repository.McpServer], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.McpServer], CloudAgents.Db.DbError] {
   val rows = CloudAgents.PgStore.q(u, "SELECT " + mcpCols() + " FROM mcp_servers WHERE id = @p0 AND user_id = @p1", [id, userId])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -803,9 +803,9 @@ pub func addMcpServer(
   env: in slice[String],
   enabled: in String = "1",
   headers: in slice[String] = [],
-): Result[CloudAgents.Repository.McpServer, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.McpServer, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -814,7 +814,7 @@ pub func addMcpServer(
   replaceMcpChildren(u, id, sc.userId, args, env, headers)?
   CloudAgents.PgStore.commit(u)?
   return Ok(
-    value = CloudAgents.Repository.McpServer(
+    value = CloudAgents.Repository.Types.McpServer(
       id = id,
       userId = sc.userId,
       name = name,
@@ -833,13 +833,13 @@ pub func addMcpServer(
 
 pub func listMcpServers(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.McpServer], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.McpServer], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT " + mcpCols() + " FROM mcp_servers WHERE user_id = @p0 ORDER BY name COLLATE \"C\"", [sc.userId])?
-  var acc: slice[CloudAgents.Repository.McpServer] = []
+  var acc: slice[CloudAgents.Repository.Types.McpServer] = []
   for r in rows {
     val m = toMcpServer(u, r)?
     acc = acc.append(m)
@@ -856,7 +856,7 @@ pub func mcpServerIdByName(
 
 pub func getMcpServer(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.McpServer], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.McpServer], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -882,7 +882,7 @@ pub func updateMcpServer(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val n = CloudAgents.PgStore.ex(u, "UPDATE mcp_servers SET name = @p2, transport = @p3, command = @p4, url = @p5, enabled = (@p6 = '1'), updated_at = " + CloudAgents.Pg.msIn(7) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, transport, command, url, enabled, CloudAgents.Repository.nowMillis()])?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE mcp_servers SET name = @p2, transport = @p3, command = @p4, url = @p5, enabled = (@p6 = '1'), updated_at = " + CloudAgents.Pg.msIn(7) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, name, transport, command, url, enabled, CloudAgents.Repository.Types.nowMillis()])?
   if n > 0 {
     replaceMcpChildren(u, id, sc.userId, args, env, headers)?
   }
@@ -897,8 +897,8 @@ pub func deleteMcpServer(id: in String, sc: in CloudAgents.Pg.TenantScope): Resu
 // ─── A profile's granted library items ──────────────────────────────────────
 pub func skillsForProfile(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
-): Result[slice[CloudAgents.Repository.Skill], CloudAgents.Db.DbError] {
-  var acc: slice[CloudAgents.Repository.Skill] = []
+): Result[slice[CloudAgents.Repository.Types.Skill], CloudAgents.Db.DbError] {
+  var acc: slice[CloudAgents.Repository.Types.Skill] = []
   if profileId.length == 0 {
     return Ok(value = acc)
   }
@@ -921,8 +921,8 @@ pub func skillsForProfile(
 
 pub func subagentsForProfile(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
-): Result[slice[CloudAgents.Repository.Subagent], CloudAgents.Db.DbError] {
-  var acc: slice[CloudAgents.Repository.Subagent] = []
+): Result[slice[CloudAgents.Repository.Types.Subagent], CloudAgents.Db.DbError] {
+  var acc: slice[CloudAgents.Repository.Types.Subagent] = []
   if profileId.length == 0 {
     return Ok(value = acc)
   }
@@ -946,8 +946,8 @@ pub func subagentsForProfile(
 /// The profile's granted MCP servers, enabled ones only.
 pub func mcpServersForProfile(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
-): Result[slice[CloudAgents.Repository.McpServer], CloudAgents.Db.DbError] {
-  var acc: slice[CloudAgents.Repository.McpServer] = []
+): Result[slice[CloudAgents.Repository.Types.McpServer], CloudAgents.Db.DbError] {
+  var acc: slice[CloudAgents.Repository.Types.McpServer] = []
   if profileId.length == 0 {
     return Ok(value = acc)
   }
