@@ -35,7 +35,7 @@ import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 func newId(): String {
@@ -47,8 +47,8 @@ func messageCols(): String {
     " AS created_at"
 }
 
-func toMessage(r: in DbRow): CloudAgents.Repository.Message {
-  return CloudAgents.Repository.Message(
+func toMessage(r: in DbRow): CloudAgents.Repository.Types.Message {
+  return CloudAgents.Repository.Types.Message(
     id = CloudAgents.PgStore.col(r, "id"),
     sessionId = CloudAgents.PgStore.col(r, "session_id"),
     role = CloudAgents.PgStore.col(r, "role"),
@@ -62,13 +62,13 @@ func toMessage(r: in DbRow): CloudAgents.Repository.Message {
 /// session's next sequence number.
 pub func addMessage(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, role: in String, content: in String
-): Result[CloudAgents.Repository.Message, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Message, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   // Serialise appends to one session (#1170): without this, two concurrent
   // inserts would both count the same rows and take the same sequence
   // number. The lock is transaction-scoped, so it is released at commit.
@@ -76,7 +76,7 @@ pub func addMessage(
   val rows = CloudAgents.PgStore.q(u, "INSERT INTO messages (id, session_id, role, content, seq, created_at) " + "VALUES (@p0, @p1, @p2, @p3, (SELECT count(*) FROM messages WHERE session_id = @p1), " + CloudAgents.Pg.msIn(4) + ") RETURNING lpad(seq::text, 12, '0') AS seq", [id, sessionId, role, content, ts])?
   CloudAgents.PgStore.commit(u)?
   return Ok(
-    value = CloudAgents.Repository.Message(
+    value = CloudAgents.Repository.Types.Message(
       id = id,
       sessionId = sessionId,
       role = role,
@@ -90,14 +90,14 @@ pub func addMessage(
 /// All messages in a session, in sequence order.
 pub func listMessages(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Message], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Message], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT " + messageCols() + " FROM messages WHERE session_id = @p0 ORDER BY seq, id COLLATE \"C\"", [sessionId])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Message] = []
+  var acc: slice[CloudAgents.Repository.Types.Message] = []
   for r in rows {
     acc = acc.append(toMessage(r))
   }
@@ -110,14 +110,14 @@ pub func listMessages(
 /// reading the session through `CloudAgents.PgStore.Sessions.getSessionInSpace`.
 pub func listMessagesInSession(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Message], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Message], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT " + messageCols() + " FROM messages WHERE session_id = @p0 ORDER BY seq, id COLLATE \"C\"", [sessionId])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Message] = []
+  var acc: slice[CloudAgents.Repository.Types.Message] = []
   for r in rows {
     acc = acc.append(toMessage(r))
   }
@@ -128,7 +128,7 @@ pub func listMessagesInSession(
 /// order. `afterSeq` is a stored (zero-padded) seq, or "" for all of them.
 pub func agentMessagesAfterSeq(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, afterSeq: in String
-): Result[slice[CloudAgents.Repository.Message], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Message], CloudAgents.Db.DbError] {
   val after = if afterSeq.length == 0 { "0" } else { afterSeq }
   val u = CloudAgents.PgStore.open(sc)?
   defer {
@@ -136,7 +136,7 @@ pub func agentMessagesAfterSeq(
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT " + messageCols() + " FROM messages WHERE session_id = @p0 AND role = 'agent' " + "AND seq > @p1::integer ORDER BY seq", [sessionId, after])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Message] = []
+  var acc: slice[CloudAgents.Repository.Types.Message] = []
   for r in rows {
     acc = acc.append(toMessage(r))
   }
@@ -181,7 +181,7 @@ func prefixQuery(n: in Int): String {
 /// with no words matches nothing.
 pub func searchMessages(
   sc: in CloudAgents.Pg.TenantScope, term: in String, limit: in Int
-): Result[slice[CloudAgents.Repository.Message], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Message], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -198,7 +198,7 @@ pub func searchMessages(
     toString(limit)
   val rows = CloudAgents.PgStore.qOps(u, stmtText, [sc.userId, term])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Message] = []
+  var acc: slice[CloudAgents.Repository.Types.Message] = []
   for r in rows {
     acc = acc.append(toMessage(r))
   }
@@ -209,17 +209,17 @@ pub func searchMessages(
 /// Attach a comment to a message.
 pub func addComment(
   messageId: in String, sc: in CloudAgents.Pg.TenantScope, sessionId: in String, body: in String
-): Result[CloudAgents.Repository.Comment, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Comment, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   CloudAgents.PgStore.ex(u, "INSERT INTO comments (id, message_id, session_id, body, created_at) VALUES (@p0, @p1, @p2, @p3, " + CloudAgents.Pg.msIn(4) + ")", [id, messageId, sessionId, body, ts])?
   CloudAgents.PgStore.commit(u)?
   return Ok(
-    value = CloudAgents.Repository.Comment(
+    value = CloudAgents.Repository.Types.Comment(
       id = id,
       messageId = messageId,
       sessionId = sessionId,
@@ -232,17 +232,17 @@ pub func addComment(
 /// All comments on a message, oldest first.
 pub func listComments(
   messageId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Comment], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Comment], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT id, message_id, session_id, body, " + CloudAgents.Pg.msOut("created_at") + " AS created_at FROM comments " + "WHERE message_id = @p0 ORDER BY created_at, id COLLATE \"C\"", [messageId])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Comment] = []
+  var acc: slice[CloudAgents.Repository.Types.Comment] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.Comment(
+      CloudAgents.Repository.Types.Comment(
         id = CloudAgents.PgStore.col(r, "id"),
         messageId = CloudAgents.PgStore.col(r, "message_id"),
         sessionId = CloudAgents.PgStore.col(r, "session_id"),
@@ -268,17 +268,17 @@ func insertTodoSql(): String {
 /// start "pending".
 pub func addTodo(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, messageId: in String, note: in String
-): Result[CloudAgents.Repository.Todo, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Todo, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   CloudAgents.PgStore.ex(u, insertTodoSql(), [id, sessionId, messageId, note, "pending", ts, ""])?
   CloudAgents.PgStore.commit(u)?
   return Ok(
-    value = CloudAgents.Repository.Todo(
+    value = CloudAgents.Repository.Types.Todo(
       id = id,
       sessionId = sessionId,
       messageId = messageId,
@@ -305,7 +305,7 @@ pub func replacePlanTodos(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val baseMs = CloudAgents.Repository.nowMillisLong()
+  val baseMs = CloudAgents.Repository.Types.nowMillisLong()
   var count = notes.length.toInt()
   if statuses.length.toInt() < count {
     count = statuses.length.toInt()
@@ -342,7 +342,7 @@ pub func setTodoStatus(
     sc,
     "UPDATE todos SET status = @p1, done = (@p1 = 'done'), updated_at = " + CloudAgents.Pg.msIn(2) +
       " WHERE id = @p0",
-    [id, status, CloudAgents.Repository.nowMillis()]
+    [id, status, CloudAgents.Repository.Types.nowMillis()]
   )
 }
 
@@ -350,7 +350,7 @@ pub func setTodoStatus(
 /// initial cursor and matches every todo.
 pub func todosUpdatedAfter(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, afterUpdatedAt: in String
-): Result[slice[CloudAgents.Repository.TodoUpdate], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.TodoUpdate], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -365,10 +365,10 @@ pub func todosUpdatedAfter(
   }
   val rows = CloudAgents.PgStore.q(u, sql, params)?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.TodoUpdate] = []
+  var acc: slice[CloudAgents.Repository.Types.TodoUpdate] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.TodoUpdate(
+      CloudAgents.Repository.Types.TodoUpdate(
         id = CloudAgents.PgStore.col(r, "id"),
         note = CloudAgents.PgStore.col(r, "note"),
         status = CloudAgents.PgStore.col(r, "status"),
@@ -389,17 +389,17 @@ pub func getTodoSessionId(
 /// All todos for a session, newest first.
 pub func listTodos(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Todo], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Todo], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT id, session_id, message_id, note, CASE WHEN done THEN '1' ELSE '0' END AS done, " + CloudAgents.Pg.msOut("created_at") + " AS created_at, status FROM todos WHERE session_id = @p0 " + "ORDER BY created_at DESC, id COLLATE \"C\"", [sessionId])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Todo] = []
+  var acc: slice[CloudAgents.Repository.Types.Todo] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.Todo(
+      CloudAgents.Repository.Types.Todo(
         id = CloudAgents.PgStore.col(r, "id"),
         sessionId = CloudAgents.PgStore.col(r, "session_id"),
         messageId = CloudAgents.PgStore.col(r, "message_id"),
@@ -421,7 +421,7 @@ pub func toggleTodo(id: in String, sc: in CloudAgents.Pg.TenantScope): Result[Un
       "updated_at = " +
       CloudAgents.Pg.msIn(1) +
       " WHERE id = @p0",
-    [id, CloudAgents.Repository.nowMillis()]
+    [id, CloudAgents.Repository.Types.nowMillis()]
   )
 }
 

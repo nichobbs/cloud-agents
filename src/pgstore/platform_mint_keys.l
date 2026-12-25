@@ -13,7 +13,7 @@ import Db
 import CloudAgents.Crypto
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 func c(r: in DbRow, name: in String): String {
@@ -32,18 +32,18 @@ func exec(
   return Ok(value = n)
 }
 
-func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Crypto(error = e)
+func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Crypto(error = e)
 }
 
-func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Db(error = e)
+func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Db(error = e)
 }
 
 /// Store (or replace) the tenant's platform mint key, encrypted at rest.
 pub func putTenantPlatformMintKey(
   key: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Unit, CloudAgents.Repository.CredentialError] {
+): Result[Unit, CloudAgents.Repository.Types.CredentialError] {
   val encrypted = match CloudAgents.Crypto.encrypt(key) {
     case Ok(blob) -> blob
     case Err(e) -> return Err(error = cryptoErr(e))
@@ -77,7 +77,7 @@ pub func tenantPlatformMintKeyStatus(sc: in CloudAgents.Pg.TenantScope): Result[
 /// undecryptable value is an error (the caller refuses the run rather than start it unprotected).
 pub func tenantPlatformMintKey(
   sc: in CloudAgents.Pg.TenantScope
-): Result[Option[String], CloudAgents.Repository.CredentialError] {
+): Result[Option[String], CloudAgents.Repository.Types.CredentialError] {
   val u = match CloudAgents.PgStore.open(sc) { case Ok(x) -> x; case Err(e) -> return Err(error = dbErr(e)) }
   defer {
     CloudAgents.PgStore.release(u)

@@ -439,3 +439,18 @@ More generally: treat any `@externInstance` call whose target is itself reflecti
 **`await` works in test blocks with no extra setup.** The test runner initialises an async runtime automatically.
 
 **A `@test_module` cannot invoke *any* function it reaches by `import`-ing a package that contains `async func`s — even a pure, non-async one.** The call fails at runtime with `The signature is incorrect.` (not a compile error — the suite builds, then the test fails when it runs). This bit `CloudAgents.Handlers` handlers that reference `CloudAgents.Docker` (`cancelRun`, `getRunOutput`) and, confirmed in CI, a plain `pub func` like `networkModeForPolicy` when a test did `import CloudAgents.Docker` directly. Importing a package that *transitively* pulls in such a package is fine (e.g. `main_tests` imports `CloudAgents` and calls its pure funcs) — it's the direct import of the async-bearing package that breaks. To unit-test pure logic that currently lives in an async package, **extract it into its own package with no `async func`** and import that instead (see `CloudAgents.NetworkPolicy`, split out of `CloudAgents.Docker` for exactly this reason).
+
+## Lyric 0.7.17: packages may not import each other (B0020)
+
+A facade that delegates to an implementation package (`CloudAgents.Repository` -> `CloudAgents.PgStore.*`) cannot also be
+imported by it. What both need lives in a leaf package the facade re-exports with `pub use`
+(`CloudAgents.Repository.Types`, `CloudAgents.SessionStore.Types`, `CloudAgents.Ledger.Store.Types`,
+`CloudAgents.OrgSync.Core`), so callers keep the facade's names. Three things do not survive a re-export on 0.7.17; name
+the declaring package (and import it) instead:
+
+- a `pub val` read by its qualified name (`CloudAgents.SessionStore.strandedRunAfterMs`): `I0002`;
+- a record whose short name another package also declares (`Attachment`, also in the vendored checkpoint format): `I0004`;
+- an `extern type`: `I0004`. Keep it, and the functions over it, in the package whose signatures expose it.
+
+0.7.17 also refuses `.toLong()` on a literal that is already a `Long` (above `Int.MaxValue`), and returning one extern
+type where another is declared (the old `MemoryStream` as `Stream` narrowing).
