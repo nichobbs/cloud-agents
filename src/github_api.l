@@ -360,7 +360,6 @@ pub func githubApiGetFollowsRedirects(): Bool {
   return false
 }
 
-
 /// GET an api.github.com URL with `bearerToken`, for the server-side GitHub proxy
 /// (CloudAgents.Proxy), with the guarantees that surface needs: the URL must begin
 /// `https://api.github.com/` (checked here as well as by the proxy's own allowlist),

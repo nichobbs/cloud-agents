@@ -24,7 +24,6 @@ import CloudAgents.Db
 import CloudAgents.Streaming
 import CloudAgents.KeyCache
 
-
 @generate(Json)
 pub record ConnectGitHubOrgRequest {
   pub githubOrg: String

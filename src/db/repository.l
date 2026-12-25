@@ -38,10 +38,6 @@ import CloudAgents.PgStore.TenantGithubApps
 import CloudAgents.PgStore.TokenCache
 import CloudAgents.PgStore.Webhooks
 
-
-
-
-
 /// A liveness probe against the database.
 pub func ping(): Result[Unit, CloudAgents.Db.DbError] {
   return CloudAgents.PgStore.ping()

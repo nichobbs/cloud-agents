@@ -32,7 +32,6 @@ import CloudAgents.Ledger.Summary
 import CloudAgents.Ledger.ObserverPolicy
 import CloudAgents.PgStore.Ledger
 
-
 /// The session's current change cursor ("0" before the first write).
 pub func currentSeq(sessionId: in String, sc: in CloudAgents.Scope.TenantScope): Result[String, CloudAgents.Db.DbError] {
   return CloudAgents.PgStore.Ledger.currentSeq(sessionId, sc)

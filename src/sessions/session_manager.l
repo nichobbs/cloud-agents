@@ -14,10 +14,6 @@ import extern System.Environment as Env
 import extern System.String as DotNetString
 import CloudAgents.PgStore.Sessions
 
-
-
-
-
 /// Default model for each harness, used when a session is created without an
 /// explicit model or when deserialising a legacy session that predates this field.
 pub func defaultModelForHarness(harness: in String): String {

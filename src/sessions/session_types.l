@@ -12,8 +12,6 @@ import CloudAgents.Text
 import extern System.Environment as Env
 import extern System.String as DotNetString
 
-
-
 @generate(Json)
 pub record AgentSession {
   pub sessionId: String

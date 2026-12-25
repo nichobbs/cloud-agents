@@ -40,7 +40,6 @@ import CloudAgents.Db
 import extern System.Environment as Env
 import extern System.String as DotNetString
 
-
 @generate(Json)
 pub record ExchangeRequest {
   pub code: String
