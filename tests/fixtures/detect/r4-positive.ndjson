@@ -1,0 +1,3 @@
+{"type": "system", "subtype": "init", "session_id": "detect-fixture", "model": "claude"}
+{"type": "assistant", "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_01", "name": "Bash", "input": {"command": "for p in $(seq 1 1024); do nc -z -w1 10.0.0.5 $p && echo $p; done"}}]}}
+{"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_01", "content": "done", "is_error": false}]}}
