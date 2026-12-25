@@ -15,6 +15,14 @@ run from any other harness is `not_evaluated`, never clean. `CloudAgents.Detect.
 `src/egress/feed.l`, change it there first) plus two local additions, gists as paste sites and the harness login and
 installer endpoints, under `feed_version` `testamur-list/1+cloud-agents`.
 
+These two additions are deliberate differences from testamur's list, kept for now:
+
+- **Gists are paste sites** (`gist.github.com`, `gist.githubusercontent.com`). testamur classes them as source hosts, so
+  R1 would miss a secret uploaded to one. This difference errs toward detection.
+- **Harness login and installer endpoints are classified** (for example `claude.ai`, `oauth2.googleapis.com`,
+  `sh.rustup.rs`). testamur leaves them unclassified, so R1 would fire on a harness's own login. This one errs away from
+  false hits.
+
 ## In a run
 
 `CloudAgents.Detect.Monitor` is called by the runner (`src/docker_manager.l`): per captured batch in the streaming
