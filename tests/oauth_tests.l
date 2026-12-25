@@ -975,6 +975,8 @@ test "ensureFreshGitHubToken gives a clear reconnect message once the refresh to
     case Err(e) -> {
       assertEqualInt(e.status, 401, "dead refresh token -> 401")
       assertEqual(e.message, reconnectGitHubMessage(), "actionable reconnect message, not a generic failure")
+      assertEqualInt(e.detail.length.toInt(), 1, "one code")
+      assertEqual(e.detail[0], reconnectGitHubCode(), "the code the frontend matches")
     }
   }
 }

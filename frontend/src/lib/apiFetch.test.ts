@@ -45,7 +45,7 @@ describe('apiFetch 401 handling', () => {
     completeLogin('octocat', 'csrf-abc');
 
     const fetchMock = vi.fn().mockResolvedValueOnce(
-      new Response('Your GitHub connection has expired — please sign in with GitHub again.', { status: 401 }),
+      new Response(JSON.stringify({ message: 'any wording', detail: ['github_reconnect_required'] }), { status: 401 }),
     );
     vi.stubGlobal('fetch', fetchMock);
 
