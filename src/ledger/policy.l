@@ -17,7 +17,8 @@
 //! `kind`, `reversible` (bool), `tagsAny` (string[]), `filesGlob`
 //! (string[]; `**` crosses directories, `*` / `?` do not), `source`,
 //! `undeclared` (bool). Unknown keys are rejected so a typo surfaces instead
-//! of silently turning a narrow rule into a match-everything rule.
+//! of silently turning a narrow rule into a match-everything rule. The same holds
+//! one level up: a rule may only have `match` and `minSeverity`.
 package CloudAgents.Ledger.Policy
 
 import Std.Core
@@ -93,10 +94,19 @@ pub func effectiveSeverity(declared: in String, facts: in EntryFacts, rules: in 
     sev = declared
   }
   // Glob matching costs (pattern x path) per pair. When one entry's files
-  // against every glob would exceed the budget, file globs are treated as
-  // matching: the policy only ever raises severity, so the entry lands in
-  // review rather than the request thread doing unbounded work.
-  val globsAffordable = globWork(rules, facts.files) <= globWorkBudget
+  // against the globs that can still apply would exceed the budget, file globs
+  // are treated as matching: the policy only ever raises severity, so the entry
+  // lands in review rather than the request thread doing unbounded work. A rule
+  // ruled out by its other conditions never consumes the budget.
+  val applicable: List[PolicyRule] = newList()
+  var r = 0
+  while r < rules.length.toInt() {
+    if ruleMatchesWithin(rules[r], facts, false) {
+      applicable.add(rules[r])
+    }
+    r = r + 1
+  }
+  val globsAffordable = globWork(applicable.toArray(), facts.files) <= globWorkBudget
   var i = 0
   while i < rules.length.toInt() {
     if ruleMatchesWithin(rules[i], facts, globsAffordable) {
@@ -131,8 +141,11 @@ pub func globWork(rules: in slice[PolicyRule], files: in slice[String]): Int {
   if pathCells == 0 or patternCells == 0 {
     return 0
   }
-  // Both factors are capped by validation (policy globs, entry files), so
-  // the product stays well inside Int.
+  // Saturate rather than multiply past Int: the caps on globs and files live
+  // elsewhere, and a wrapped (negative) product would pass the budget check.
+  if patternCells > globWorkBudget / pathCells {
+    return globWorkBudget + 1
+  }
   return pathCells * patternCells
 }
 
@@ -343,6 +356,14 @@ func parseRoot(root: in JsonElement): Result[slice[PolicyRule], String] {
     val at = "rules[" + toString(idx) + "]"
     if Std.Json.valueKind(el) != jsonKindObject {
       return Err(error = at + " must be an object")
+    }
+    // A misspelt "match" would otherwise leave a rule with no conditions.
+    var rc = Std.Json.enumerateObject(el)
+    while Std.Json.objectMoveNext(rc) {
+      val ruleKey = Std.Json.propertyName(Std.Json.objectCurrent(rc))
+      if ruleKey != "match" and ruleKey != "minSeverity" {
+        return Err(error = at + " has unknown key \"" + ruleKey + "\"")
+      }
     }
     val minEl = match Std.Json.tryGetProperty(el, "minSeverity") {
       case Some(m) -> m
