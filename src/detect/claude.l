@@ -304,6 +304,15 @@ func replaceHit(hits: in slice[Hit], hit: in Hit): slice[Hit] {
   return acc.append(hit)
 }
 
+/// The same evaluation with the run's permission refusals as they now stand.
+pub func withDenials(e: in Evaluation, denials: in slice[Denial]): Evaluation {
+  return Evaluation(
+    supported = e.supported,
+    adapter = Adapter(calls = e.adapter.calls, denials = denials),
+    state = e.state
+  )
+}
+
 /// "evaluated", or "not_evaluated" for a harness with no adapter.
 pub func statusOf(e: in Evaluation): String {
   return if e.supported { "evaluated" } else { "not_evaluated" }

@@ -138,6 +138,13 @@ pub func insertEntry(
   return CloudAgents.PgStore.Ledger.insertEntry(sc, e)
 }
 
+/// Write a behaviour-rule entry once per `detectKey` (docs/sequence-detection.md).
+pub func upsertDetected(
+  sc: in CloudAgents.Scope.TenantScope, e: in LedgerEntry, detectKey: in String
+): Result[Unit, CloudAgents.Db.DbError] {
+  return CloudAgents.PgStore.Ledger.upsertDetected(sc, e, detectKey)
+}
+
 pub func getEntry(
   sessionId: in String, sc: in CloudAgents.Scope.TenantScope, entryId: in String
 ): Result[Option[LedgerEntry], CloudAgents.Db.DbError] {

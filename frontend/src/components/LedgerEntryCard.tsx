@@ -113,6 +113,9 @@ export function LedgerEntryCard({ sessionId, entry, feedback, reviewable, onRevi
         {entry.source === 'observed' && (
           <span style={{ ...chipStyle, color: '#a371f7', borderColor: '#a371f7' }}>observed</span>
         )}
+        {entry.source === 'detected' && (
+          <span style={{ ...chipStyle, color: '#d29922', borderColor: '#d29922' }}>rule hit</span>
+        )}
         {entry.source === 'observed' && entry.provisional === 'true' && (
           <span style={{ ...chipStyle, color: '#d29922', borderColor: '#d29922' }}>provisional</span>
         )}

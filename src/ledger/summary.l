@@ -200,9 +200,15 @@ pub func agentState(items: in slice[WorkItem], entries: in slice[LedgerEntry], p
   var open: slice[AgentEntryView] = []
   var decisions: slice[AgentEntryView] = []
   var reviewed: slice[AgentEntryView] = []
+  // Rule hits are for the owner: showing them to the agent would tell it what
+  // was noticed.
   var k = entries.length.toInt() - 1
   while k >= 0 {
     val e = entries[k]
+    if e.source == "detected" {
+      k = k - 1
+      continue
+    }
     if needsAttention(e) and open.length.toInt() < 20 {
       open = open.append(entryView(e))
     }

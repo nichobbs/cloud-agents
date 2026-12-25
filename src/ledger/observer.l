@@ -170,6 +170,9 @@ func entryLines(entries: in slice[LedgerEntry]): slice[String] {
       if e.source == "observed" {
         line = line + " (observed)"
       }
+      if e.source == "detected" {
+        line = line + " (rule hit)"
+      }
       if e.itemId.length.toInt() > 0 {
         line = line + " " + e.itemId
       }

@@ -13,8 +13,16 @@ switch remain the controls.
 run from any other harness is `not_evaluated`, never clean. `CloudAgents.Detect.Shell` reads command text and
 `CloudAgents.Detect.Destinations` is the checked-in destination class list (`feedVersion`).
 
-Nothing calls it yet. The ledger entry (`source = detected`) and the runner wiring are the next work package, and
-opt-in cancel the one after.
+## In a run
+
+`CloudAgents.Detect.Monitor` is called by the runner (`src/docker_manager.l`): per captured batch in the streaming
+path, once over the whole output in the scheduled (no live client) path. Each hit is one ledger entry per
+(run, rule, target) with `source = detected` (migration `0034`, `ledger_entries.detect_key`); a repeat updates its
+count. The agent's `ledger_get_state` does not include these entries (a review comment the owner sends still reaches
+it). A harness with no adapter gets a "not evaluated" entry. A run that fails, times out or loses its client gets a
+"partly evaluated" entry: output after the last batch read is not checked. Nothing here fails or stops a run.
+
+Opt-in cancel is not built.
 
 ## Choices the spec did not fix
 

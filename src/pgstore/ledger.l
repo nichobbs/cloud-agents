@@ -504,6 +504,27 @@ pub func insertEntryIn(u: in CloudAgents.PgStore.PgUnit, e: in LedgerEntry): Res
   return Ok(value = toEntry(rows[0]))
 }
 
+/// Write a behaviour-rule entry once per `detectKey`: a repeat replaces its
+/// detail and severity, leaving any human review untouched.
+pub func upsertDetected(
+  sc: in CloudAgents.Pg.TenantScope, e: in LedgerEntry, detectKey: in String
+): Result[Unit, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val found = CloudAgents.PgStore.q(u, "SELECT id FROM ledger_entries WHERE session_id = @p0 AND detect_key = @p1", [e.sessionId, detectKey])?
+  if found.length == 0 {
+    val stored = insertEntryIn(u, e)?
+    CloudAgents.PgStore.ex(u, "UPDATE ledger_entries SET detect_key = @p2 WHERE session_id = @p0 AND id = @p1", [e.sessionId, stored.id, detectKey])?
+  } else {
+    val seq = bump(u, e.sessionId, now())?
+    CloudAgents.PgStore.ex(u, "UPDATE ledger_entries SET detail = @p2, updated_seq = @p3::bigint WHERE session_id = @p0 AND id = @p1", [e.sessionId, c(found[0], "id"), e.detail, seq])?
+  }
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = ())
+}
+
 pub func getEntry(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope, entryId: in String
 ): Result[Option[LedgerEntry], CloudAgents.Db.DbError] {

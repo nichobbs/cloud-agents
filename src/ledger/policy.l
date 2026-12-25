@@ -387,7 +387,7 @@ func parseRoot(root: in JsonElement): Result[slice[PolicyRule], String] {
           } else if key == "source" {
             source = stringOf(v)
             if not isValidEntrySource(source) {
-              return Err(error = at + ".match.source must be declared, observed or system")
+              return Err(error = at + ".match.source must be declared, observed, detected or system")
             }
           } else if key == "tagsAny" {
             val parsed = stringList(v, at + ".match.tagsAny", maxTagsPerRule, 32)
