@@ -47,7 +47,14 @@ pub func apply(batch: in CloudAgents.EgressLines.EgressBatch): Result[Unit, Stri
           ids.add(id)
           owners.add(owner)
         }
-        case Ok(None) -> unknown.add(id)
+        case Ok(None) -> match Store.runScopeOf(id) {
+          case Ok(Some(owner)) -> {
+            ids.add(id)
+            owners.add(owner)
+          }
+          case Ok(None) -> unknown.add(id)
+          case Err(e) -> return Err(CloudAgents.Db.dbErrorMessage(e))
+        }
         case Err(e) -> return Err(CloudAgents.Db.dbErrorMessage(e))
       }
     }

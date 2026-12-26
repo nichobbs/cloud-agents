@@ -17,6 +17,7 @@ import CloudAgents.Scope
 import CloudAgents.PgStore
 import CloudAgents.PgStore.Egress as Store
 import CloudAgents.EgressLines
+import CloudAgents.EgressReport
 import CloudAgents.EgressCollectorHandlers
 import CloudAgents.PgStore.Tenancy
 import CloudAgents.SessionStore
@@ -171,6 +172,57 @@ test "a flood of failed made-up names cannot push a real destination out" {
       column(a, "SELECT attempts::text AS v FROM egress_contacts WHERE session_id = @p0 AND host = 'real.example.com'", sa),
       "1;",
       "recorded"
+    )
+  }
+}
+
+func dueFor(sessionId: in String): Option[Store.DueReport] {
+  val due = match Store.claimDueReports(100) {
+    case Ok(d) -> d
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  var i = 0
+  while i < due.count {
+    if due[i].sessionId == sessionId {
+      return Some(due[i])
+    }
+    i = i + 1
+  }
+  return None
+}
+
+test "an ended run is claimed once the log is past it, merged per destination, and re-sent for late lines" {
+  if live() {
+    val (a, sa) = seeded("report")
+    val run = CloudAgents.EgressReport.ReportRun(
+      sessionId = sa, runSeq = 1, harness = "claude", repoUrl = "https://github.com/acme/app", policy = "restricted",
+      otherPaths = false, startedAt = ""
+    )
+    match Store.recordRunStart(a, run) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    val ok = line(sa, "a.com", "allow")
+    post(uid(), ok + "," + ok.substring(0, ok.length - 1) + ",\"failed\":true}")
+    assertTrue(match dueFor(sa) { case Some(_) -> false; case None -> true }, "the log is not yet past the run")
+    val past = "{\"batch\":\"" + uid() + "\",\"readThrough\":\"2099-01-01T00:00:00Z\",\"gap\":false,\"lines\":[" + ok + "]}"
+    match CloudAgents.EgressLines.decodeBatch(past) {
+      case Ok(b) -> match apply(b) { case Ok(_) -> (); case Err(m) -> panic(m) }
+      case Err(m) -> panic(m)
+    }
+    val due = match dueFor(sa) { case Some(d) -> d; case None -> panic("not due") }
+    assertTrue(match dueFor(sa) { case Some(_) -> false; case None -> true }, "leased")
+    val data = match Store.loadReport(due) {
+      case Ok(Some(d)) -> d
+      case Ok(None) -> panic("no run")
+      case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+    }
+    assertEqual(toString(data.contacts.count), "1", "one entry per destination and decision")
+    assertEqual(data.contacts[0].attempts, "3", "failed and not, together")
+    assertTrue(data.readPastEnd, "read past the end")
+    match Store.markReported(due, data, "") { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    assertTrue(match dueFor(sa) { case Some(_) -> false; case None -> true }, "sent")
+    post(uid(), ok)
+    assertTrue(match dueFor(sa) { case Some(_) -> true; case None -> false }, "late lines")
+    assertTrue(
+      match Store.runScopeOf(sa) { case Ok(Some(s)) -> s.tenantId == a.tenantId; case _ -> false }, "owner kept on the run"
     )
   }
 }

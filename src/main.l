@@ -9,6 +9,7 @@ import CloudAgents.Credentials
 import CloudAgents.Crypto
 import CloudAgents.Docker
 import CloudAgents.EgressCollectorHandlers
+import CloudAgents.EgressReports
 import CloudAgents.GraphIngestDrain
 import CloudAgents.Groups
 import CloudAgents.Spaces
@@ -2977,6 +2978,10 @@ record RouteDrainGraphIngestOutbox {
 
 impl Web.Handler for RouteDrainGraphIngestOutbox {
   func handle(req: in Web.Request): Web.Response {
+    // Queue the egress reports that are due, so this poll delivers them too.
+    if CloudAgents.Auth.currentUserId() == CloudAgents.Auth.operatorUserId() {
+      CloudAgents.EgressReports.flush()
+    }
     return jsonStringResp(CloudAgents.GraphIngestDrain.drainGraphIngestHandler())
   }
 }
