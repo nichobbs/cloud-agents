@@ -52,7 +52,7 @@ val upsert = "INSERT INTO egress_contacts AS c (session_id, run_seq, host, port,
   "AND n.run_seq = @p1::integer AND (n.decision = 'allow' AND NOT n.failed) = (@p4 = 'allow' AND @p8 <> '1')) " +
   "< @p7::integer ON CONFLICT (tenant_id, session_id, run_seq, host, port, decision, failed) DO UPDATE SET " +
   "attempts = c.attempts + excluded.attempts, bytes = c.bytes + excluded.bytes, " +
-  "first_at = LEAST(c.first_at, excluded.first_at), last_at = GREATEST(c.last_at, excluded.last_at), updated_at = now() " +
+  "first_at = LEAST(c.first_at, excluded.first_at), last_at = GREATEST(c.last_at, excluded.last_at) " +
   "RETURNING 1 AS ok"
 
 // One upsert per destination, not per line, so a flood of one request costs one statement.
@@ -122,6 +122,13 @@ pub func addLines(
         "0", toString(g.attempts), g.lastAt
       ]
       val ignored = CloudAgents.PgStore.q(u, upsert, over)?
+    }
+    // Last, so a report that read before this commit sees an older revision and is sent again.
+    if i + 1 == groups.count or groups[i + 1].line.sessionId != l.sessionId or groups[i + 1].line.runSeq != l.runSeq {
+      val run: slice[String] = [l.sessionId, toString(l.runSeq)]
+      val bumped = CloudAgents.PgStore.q(
+        u, "UPDATE egress_runs SET revision = revision + 1 WHERE session_id = @p0 AND run_seq = @p1::integer RETURNING 1 AS ok", run
+      )?
     }
     i = i + 1
   }
@@ -237,6 +244,7 @@ pub record ReportData {
   pub lostData: Bool
   pub outboxId: String
   pub readAt: String
+  pub revision: String    // read before the contacts
 }
 
 val utc = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'"
@@ -250,7 +258,7 @@ pub func loadReport(due: in DueReport): Result[Option[ReportData], CloudAgents.D
   val heads = CloudAgents.PgStore.q(
     u,
     "SELECT r.harness, r.repo_url, r.policy, CASE WHEN r.other_paths THEN '1' ELSE '0' END AS other_paths, " +
-      "to_char(r.started_at AT TIME ZONE 'UTC', " + utc + ") AS started_at, r.outbox_id, now()::text AS read_at, " +
+      "to_char(r.started_at AT TIME ZONE 'UTC', " + utc + ") AS started_at, r.outbox_id, now()::text AS read_at, r.revision::text AS revision, " +
       "CASE WHEN EXISTS (SELECT 1 FROM egress_collector c WHERE c.read_through > r.ended_at + interval '5 seconds') " +
       "THEN '1' ELSE '0' END AS past_end, " +
       "CASE WHEN EXISTS (SELECT 1 FROM egress_collector c WHERE c.gap_at >= r.started_at) THEN '1' ELSE '0' END AS lost " +
@@ -306,21 +314,22 @@ pub func loadReport(due: in DueReport): Result[Option[ReportData], CloudAgents.D
         readPastEnd = CloudAgents.PgStore.col(h, "past_end") == "1",
         lostData = CloudAgents.PgStore.col(h, "lost") == "1",
         outboxId = CloudAgents.PgStore.col(h, "outbox_id"),
-        readAt = CloudAgents.PgStore.col(h, "read_at")
+        readAt = CloudAgents.PgStore.col(h, "read_at"),
+        revision = CloudAgents.PgStore.col(h, "revision")
       )
     )
   )
 }
 
-pub func markReported(due: in DueReport, readAt: in String, outboxId: in String): Result[Unit, CloudAgents.Db.DbError] {
+pub func markReported(due: in DueReport, data: in ReportData, outboxId: in String): Result[Unit, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(due.owner)?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val params: slice[String] = [due.sessionId, toString(due.runSeq), readAt, outboxId]
+  val params: slice[String] = [due.sessionId, toString(due.runSeq), data.readAt, outboxId, data.revision]
   val rows = CloudAgents.PgStore.q(
     u,
-    "UPDATE egress_runs SET sent_at = @p2::timestamptz, outbox_id = @p3, claimed_until = NULL " +
+    "UPDATE egress_runs SET sent_at = @p2::timestamptz, outbox_id = @p3, sent_revision = @p4::bigint, claimed_until = NULL " +
       "WHERE session_id = @p0 AND run_seq = @p1::integer RETURNING 1 AS ok",
     params,
   )?

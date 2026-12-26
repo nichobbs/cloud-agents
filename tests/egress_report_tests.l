@@ -8,13 +8,14 @@ import Std.Testing
 import CloudAgents.EgressReport
 
 test "coverage is complete only when nothing could have been missed" {
-  assertEqual(coverage("restricted", false, true, false, false), "complete", "all clear")
-  assertEqual(coverage("restricted", true, true, false, false), "partial", "another path")
-  assertEqual(coverage("restricted", false, false, false, false), "partial", "log not read past the end")
-  assertEqual(coverage("restricted", false, true, true, false), "partial", "lost data")
-  assertEqual(coverage("restricted", false, true, false, true), "partial", "truncated")
-  assertEqual(coverage("full", false, true, false, false), "none", "no log")
-  assertEqual(coverage("none", false, false, false, false), "complete", "no network")
+  assertEqual(coverage("restricted", false, true, false, false, 1), "complete", "all clear")
+  assertEqual(coverage("restricted", true, true, false, false, 1), "partial", "another path")
+  assertEqual(coverage("restricted", false, false, false, false, 1), "partial", "log not read past the end")
+  assertEqual(coverage("restricted", false, true, true, false, 1), "partial", "lost data")
+  assertEqual(coverage("restricted", false, true, false, true, 1), "partial", "truncated")
+  assertEqual(coverage("full", false, true, false, false, 1), "none", "no log")
+  assertEqual(coverage("none", false, false, false, false, 0), "complete", "no network")
+  assertEqual(coverage("restricted", false, true, false, false, 0), "partial", "nothing seen")
 }
 
 test "the egress URL sits beside the ingest URL" {
@@ -50,4 +51,12 @@ test "the document escapes, orders nothing itself, and stops at 1000 destination
   assertTrue(body.contains("\"workspace\":\"https://github.com/a/\\\"b\\\\\""), "workspace escaped, control dropped")
   assertTrue(body.contains("h999.com"), "the thousandth")
   assertTrue(not body.contains("h1000.com"), "no more")
+}
+
+test "credentials in a repository URL are not sent" {
+  assertEqual(withoutSecrets("https://x-access-token:ghp_s@github.com/a/b"), "https://github.com/a/b", "userinfo")
+  assertEqual(withoutSecrets("https://u:p@ss@github.com/a/b?token=s#f"), "https://github.com/a/b", "query and fragment")
+  assertEqual(withoutSecrets("https://u:p#s@github.com/a/b"), "", "ambiguous")
+  assertEqual(withoutSecrets("git@github.com:a/b.git"), "github.com:a/b.git", "scp form")
+  assertEqual(withoutSecrets("https://github.com/a/b"), "https://github.com/a/b", "plain")
 }

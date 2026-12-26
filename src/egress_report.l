@@ -33,15 +33,18 @@ pub record Contact {
 
 /// `full` has no log, so no coverage. `none` has no network. A restricted run is complete only
 /// when the log was read past its end with nothing lost, only the forward proxy was available
-/// to it, and every destination fits.
-pub func coverage(policy: in String, otherPaths: in Bool, readPastEnd: in Bool, lostData: in Bool, truncated: in Bool): String {
+/// to it, every destination fits, and something was seen: an agent that reached nothing through
+/// the proxy is more likely unlogged (or using another run's credential) than silent.
+pub func coverage(
+  policy: in String, otherPaths: in Bool, readPastEnd: in Bool, lostData: in Bool, truncated: in Bool, destinations: in Int,
+): String {
   if policy == "full" {
     return "none"
   }
   if policy == "none" {
     return "complete"
   }
-  return if otherPaths or not readPastEnd or lostData or truncated { "partial" } else { "complete" }
+  return if otherPaths or not readPastEnd or lostData or truncated or destinations == 0 { "partial" } else { "complete" }
 }
 
 /// `s` as JSON string contents: quotes, backslashes and control characters escaped.
@@ -67,14 +70,47 @@ pub func escapeJson(s: in String): String {
   return acc
 }
 
+/// The repository URL without userinfo, query or fragment, any of which can hold a token.
+pub func withoutSecrets(url: in String): String {
+  var start = 0
+  var i = 0
+  while i + 2 < url.length {
+    if url.substring(i, 3) == "://" {
+      start = i + 3
+      break
+    }
+    i = i + 1
+  }
+  var at = -1
+  var query = -1
+  var j = start
+  while j < url.length {
+    val code = url.codeUnitAt(j)
+    if code == 64 {
+      at = j
+    } else if (code == 63 or code == 35) and query < 0 {
+      query = j
+    }
+    j = j + 1
+  }
+  // An '@' after a '?' or '#' cannot be told from userinfo holding one, so nothing is sent.
+  if query >= 0 and at > query {
+    return ""
+  }
+  val from = if at < 0 { start } else { at + 1 }
+  val to = if query < 0 { url.length } else { query }
+  return url.substring(0, start) + url.substring(from, to - from)
+}
+
 // The platform bars control characters and caps the workspace at 512.
 func workspaceText(url: in String): String {
+  val clean = withoutSecrets(url)
   var text = ""
   var i = 0
-  while i < url.length and text.length < 500 {
-    val code = url.codeUnitAt(i)
+  while i < clean.length and text.length < 500 {
+    val code = clean.codeUnitAt(i)
     if code >= 32 and code < 127 {
-      text = text + url.substring(i, 1)
+      text = text + clean.substring(i, 1)
     }
     i = i + 1
   }

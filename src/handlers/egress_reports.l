@@ -1,4 +1,4 @@
-//! CloudAgents.EgressReports: sends each ended run's connections to the platform
+//! CloudAgents.EgressReports: queues each ended run's connections to the platform
 //! (docs/egress-policy.md "Reporting"), through the graph-ingest outbox, so delivery is
 //! retried and uses the organisation's ingest token.
 @runtime_checked
@@ -12,7 +12,6 @@ import CloudAgents.Pg
 import CloudAgents.Repository
 import CloudAgents.EgressAuth
 import CloudAgents.EgressReport
-import CloudAgents.GraphIngestDrain
 import CloudAgents.PgStore.Egress as Store
 
 val batchLimit = 20
@@ -59,7 +58,7 @@ func send(url: in String, due: in Store.DueReport): Unit {
   }
   val cover = CloudAgents.EgressReport.coverage(
     data.run.policy, data.run.otherPaths, data.readPastEnd, data.lostData,
-    data.contacts.count > CloudAgents.EgressReport.maxDestinations or overflowed(data.contacts),
+    data.contacts.count > CloudAgents.EgressReport.maxDestinations or overflowed(data.contacts), data.contacts.count,
   )
   val body = CloudAgents.EgressReport.document(data.run, data.contacts, cover)
   val row = match CloudAgents.Repository.enqueueGraphIngest(due.sessionId, body, url, due.owner) {
@@ -69,20 +68,14 @@ func send(url: in String, due: in Store.DueReport): Unit {
       return ()
     }
   }
-  match Store.markReported(due, data.readAt, row.id) {
+  // Delivery is the drain's: queuing only keeps this pass short.
+  match Store.markReported(due, data, row.id) {
     case Ok(_) -> ()
     case Err(e) -> println("WARNING: egress report not marked for " + due.sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
   }
-  match CloudAgents.Repository.claimGraphIngest(row.id, due.owner) {
-    case Ok(true) -> {
-      val delivered = CloudAgents.GraphIngestDrain.attemptDeliverRow(row, due.owner)
-    }
-    case Ok(false) -> ()
-    case Err(e) -> println("WARNING: egress report left for the drain: " + CloudAgents.Db.dbErrorMessage(e))
-  }
 }
 
-/// Send the reports that are due. Never fails the caller.
+/// Queue the reports that are due. Never fails the caller.
 pub func flush(): Unit {
   val url = match destination() {
     case Some(u) -> u

@@ -1463,16 +1463,15 @@ func egressReportStatements(): slice[String] {
           "repo_url text NOT NULL, policy text NOT NULL CHECK (policy IN ('restricted', 'none', 'full')), " +
           "other_paths boolean NOT NULL, started_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, " +
           "sent_at timestamptz, outbox_id text NOT NULL DEFAULT '', claimed_until timestamptz, " +
+          // Bumped by every batch of lines for the run; a report records the one it read.
+          "revision bigint NOT NULL DEFAULT 0, sent_revision bigint NOT NULL DEFAULT 0, " +
           "PRIMARY KEY (tenant_id, session_id, run_seq)"
       ),
       claimerPolicies("egress_runs"),
       [
-        "ALTER TABLE public.egress_contacts ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now()",
-        "CREATE POLICY claimer_select ON public.egress_contacts FOR SELECT TO cloudagents_claimer USING (true)",
-        "GRANT SELECT (tenant_id, session_id, run_seq, updated_at) ON public.egress_contacts TO cloudagents_claimer",
         "GRANT SELECT ON public.egress_collector TO cloudagents_claimer",
         "GRANT SELECT (run_seq) ON public.sessions TO cloudagents_claimer",
-        "GRANT SELECT (tenant_id, session_id, run_seq, user_id, ended_at, sent_at, claimed_until), " +
+        "GRANT SELECT (tenant_id, session_id, run_seq, user_id, ended_at, sent_at, claimed_until, revision, sent_revision), " +
           "UPDATE (ended_at, claimed_until) ON public.egress_runs TO cloudagents_claimer",
         "CREATE FUNCTION public.claim_egress_reports(p_limit integer, p_lease_seconds integer) " +
           "RETURNS TABLE (tenant_id text, session_id text, run_seq integer, user_id text) " +
@@ -1485,9 +1484,8 @@ func egressReportStatements(): slice[String] {
           "WHERE q.ended_at IS NOT NULL AND (q.claimed_until IS NULL OR q.claimed_until < now()) AND (" +
           "(q.sent_at IS NULL AND (q.ended_at < now() - interval '15 minutes' OR EXISTS (" +
           "SELECT 1 FROM public.egress_collector AS c WHERE c.read_through > q.ended_at + interval '5 seconds'))) " +
-          "OR (q.sent_at IS NOT NULL AND EXISTS (SELECT 1 FROM public.egress_contacts AS e " +
-          "WHERE e.tenant_id = q.tenant_id AND e.session_id = q.session_id AND e.run_seq = q.run_seq " +
-          "AND e.updated_at > q.sent_at))) ORDER BY q.ended_at LIMIT LEAST(GREATEST(p_limit, 0), 100) " +
+          "OR (q.sent_at IS NOT NULL AND q.revision > q.sent_revision)) " +
+          "ORDER BY q.ended_at LIMIT LEAST(GREATEST(p_limit, 0), 100) " +
           "FOR UPDATE SKIP LOCKED) AS d " +
           "WHERE r.tenant_id = d.tenant_id AND r.session_id = d.session_id AND r.run_seq = d.run_seq " +
           "RETURNING r.tenant_id, r.session_id, r.run_seq, r.user_id $fn$",

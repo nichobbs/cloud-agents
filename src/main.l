@@ -2978,8 +2978,10 @@ record RouteDrainGraphIngestOutbox {
 
 impl Web.Handler for RouteDrainGraphIngestOutbox {
   func handle(req: in Web.Request): Web.Response {
-    // Reports due while the collector is down go out (as partial) from this poll.
-    CloudAgents.EgressReports.flush()
+    // Queue the egress reports that are due, so this poll delivers them too.
+    if CloudAgents.Auth.currentUserId() == CloudAgents.Auth.operatorUserId() {
+      CloudAgents.EgressReports.flush()
+    }
     return jsonStringResp(CloudAgents.GraphIngestDrain.drainGraphIngestHandler())
   }
 }
@@ -2999,12 +3001,7 @@ record RouteEgressLines {
 impl Web.Handler for RouteEgressLines {
   func handle(req: in Web.Request): Web.Response {
     val auth = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
-    val response = CloudAgents.EgressCollectorHandlers.handle(auth, req.body)
-    // The collector posts every few seconds, which is what makes reports due.
-    if CloudAgents.EgressCollectorHandlers.authorised(auth, envText("CLOUD_AGENTS_EGRESS_COLLECTOR_TOKEN")) {
-      CloudAgents.EgressReports.flush()
-    }
-    return response
+    return CloudAgents.EgressCollectorHandlers.handle(auth, req.body)
   }
 }
 

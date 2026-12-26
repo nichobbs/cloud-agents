@@ -246,15 +246,19 @@ killed outright loses its open tunnels; a permitted request that failed (status 
 ## Reporting
 
 With attribution on and `CLOUDAGENTS_GRAPH_INGEST_URL` ending `/api/ingest`, each run is recorded when it starts
-and reported to `/api/egress` beside it once the session is no longer running it and the log has been read past that
+and queued for `/api/egress` beside it (delivered by `drain-graph-ingest`) once the session is no longer running it and the log has been read past that
 point (or 15 minutes have gone by, as `partial`). It uses the organisation's graph ingest token and the same outbox,
 retried the same way. Lines that arrive later cause the report to be sent again, replacing the earlier one.
 
 `coverage` is `none` for a `full` run, `complete` for a `none` run, and for a `restricted` run `complete` only when
 the log was read past the end with nothing lost, no model or registry proxy and no `CLOUD_AGENTS_EGRESS_NO_PROXY`
-host was available to it, and every destination fits; otherwise `partial`. Observer passes are not numbered runs and
+host was available to it, every destination fits and at least one was seen; otherwise `partial`. Observer passes are not numbered runs and
 are not reported. The report names the principal `agent:<harness>` and the repository as workspace; `sessionId` is
-empty.
+empty. Userinfo, query and fragment are removed from the repository URL.
+
+What `complete` cannot see: a run's credential stays valid for an hour and the user's home volume persists, so an
+agent that saves it can have a later run's traffic logged under the earlier run; the later run shows as `partial`
+only if it uses no credential of its own. A tunnel still open when the proxy is killed is never logged.
 
 Only the forward proxy is covered: the model proxy, the registry proxy, the callback gateway and
 `CLOUD_AGENTS_EGRESS_NO_PROXY` hosts do not pass through it, and `full` runs have no log.
