@@ -2,7 +2,7 @@
 """Ships the egress proxy's access log to the API (docs/egress-policy.md "Collection").
 
 Reads the log file squid writes into a shared volume and POSTs the lines of verified runs
-to the API's internal endpoint. Standard library only.
+to the API's collector endpoint. Standard library only.
 
 Delivery is at least once with stable batch names: the byte range of a batch is written to
 the state file BEFORE it is sent, and a retry sends the same range under the same name,
@@ -18,6 +18,7 @@ import re
 import sys
 import time
 import urllib.request
+import uuid
 
 MAX_BATCH_BYTES = 128 * 1024
 MAX_LINE_BYTES = 8 * 1024
@@ -143,19 +144,21 @@ class Collector:
             st["offset"], st["pending"] = 0, None
             self._save()
             return True
-        if data:
-            st["pending"] = end
+        if data and (st["pending"] is None or not st.get("name")):
+            # The name is remembered with the range: a retry is the same batch to the API,
+            # and a later file that reuses an inode never is.
+            st["pending"], st["name"] = end, str(uuid.uuid4())
             self._save()
         lines = [r for r in (parse_line(x.decode("latin-1")) for x in data.split(b"\n") if x) if r]
         body = {
-            "batch": "%d:%d" % (st["inode"], st["offset"]),
+            "batch": st["name"] if data else str(uuid.uuid4()),
             # Only a read that reached the end of the live log says how current we are.
             "readThrough": read_at if exhausted and newer is None else "",
             "gap": bool(st["gap"]),
             "lines": lines,
         }
         self.send(body)  # raises on failure: nothing below runs and the same batch is retried
-        st["offset"], st["pending"], st["gap"] = end, None, False
+        st["offset"], st["pending"], st["name"], st["gap"] = end, None, "", False
         self._save()
         return not exhausted or newer is not None
 
@@ -190,7 +193,7 @@ def main():
     collector = Collector(
         os.environ.get("EGRESS_LOG", "/var/log/egress/access.log"),
         os.environ.get("EGRESS_STATE", "/var/lib/egress-collector/state.json"),
-        http_sender(os.environ.get("EGRESS_API_URL", "http://api:8080/api/internal/egress/lines"), token),
+        http_sender(os.environ.get("EGRESS_API_URL", "http://api:8080/api/maintenance/egress-lines"), token),
     )
     interval = float(os.environ.get("EGRESS_POLL_SECONDS", "5"))
     delay = interval

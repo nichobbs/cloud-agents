@@ -247,6 +247,10 @@ jobs:
       # docker-proxy job in docker-build-ci.yml.
       - name: Test the Docker proxy
         run: python3 -m unittest test_policy test_proxy
+
+      - name: Egress log collector tests
+        working-directory: deploy/egress-collector
+        run: timeout 120 python3 -m unittest test_collector
         working-directory: deploy/docker-proxy
 
       # docker/github-credential-helper.sh (git's credential helper in every runner: renews the run's GitHub

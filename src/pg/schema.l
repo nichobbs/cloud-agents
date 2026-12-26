@@ -83,7 +83,8 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0030_tenant_ingress_keys", statements = tenantIngressKeyStatements()),
     PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements()),
     PgMigration(version = "0032_platform_token_grants", statements = platformTokenGrantStatements()),
-    PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements())
+    PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements()),
+    PgMigration(version = "0035_egress_contacts", statements = egressContactStatements())
   ]
 }
 
@@ -1386,6 +1387,45 @@ func ledgerDetectedStatements(): slice[String] {
     // The rules a profile pre-authorises to cancel a run, comma separated; "" = never.
     "ALTER TABLE public.profiles ADD COLUMN detect_cancel_rules text NOT NULL DEFAULT ''"
   ]
+}
+
+/// Migration 0035: what each run connected to (docs/egress-policy.md "Collection").
+/// `egress_contacts` holds one row per (run, host, port, decision) of counts from the proxy
+/// log; `egress_batches` makes a redelivered collector batch a no-op per tenant; both are
+/// tenant tables. `egress_collector` is one global row saying how far the log has been read.
+/// The collector knows a run only by its session id, so `egress_session_scope` (owned by
+/// the claimer, like the other cross-tenant lookups) gives the tenant and owner, nothing else.
+func egressContactStatements(): slice[String] {
+  return concat(
+    [
+      tenantTable(
+        "egress_contacts",
+        "session_id text NOT NULL, run_seq integer NOT NULL, host text NOT NULL, port integer NOT NULL, " +
+          "decision text NOT NULL CHECK (decision IN ('allow', 'deny', 'invalid')), " +
+          "attempts bigint NOT NULL, bytes bigint NOT NULL, first_at timestamptz NOT NULL, last_at timestamptz NOT NULL, " +
+          "PRIMARY KEY (tenant_id, session_id, run_seq, host, port, decision)"
+      ),
+      tenantTable(
+        "egress_batches",
+        "batch text NOT NULL, received_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, batch)"
+      ),
+      [
+        "CREATE TABLE public.egress_collector (id integer PRIMARY KEY CHECK (id = 1), " +
+          "read_through timestamptz, gap_at timestamptz, seen_at timestamptz NOT NULL DEFAULT now())",
+        "GRANT SELECT, INSERT, UPDATE ON public.egress_collector TO cloudagents_app",
+        "CREATE FUNCTION public.egress_session_scope(p_session text) " +
+          "RETURNS TABLE (tenant_id text, user_id text) LANGUAGE sql STABLE SECURITY DEFINER " +
+          "SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "SELECT s.tenant_id, s.user_id FROM public.sessions AS s WHERE s.id = p_session $fn$",
+        // Privileges first, while cloudagents_owner still owns the function (see claimFunctions).
+        "REVOKE ALL ON FUNCTION public.egress_session_scope(text) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION public.egress_session_scope(text) TO cloudagents_app",
+        "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_session_scope(text) OWNER TO cloudagents_claimer",
+        "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
+      ]
+    ]
+  )
 }
 
 /// Migration 0023: the durable outcome of the end-of-run push of a hand-off session's branch and its

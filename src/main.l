@@ -8,6 +8,7 @@ import CloudAgents.Callbacks
 import CloudAgents.Credentials
 import CloudAgents.Crypto
 import CloudAgents.Docker
+import CloudAgents.EgressCollectorHandlers
 import CloudAgents.GraphIngestDrain
 import CloudAgents.Groups
 import CloudAgents.Spaces
@@ -280,6 +281,12 @@ pub func admitRequestFull(
   // /api/maintenance/* is the operator control plane the maintenance poller
   // calls: it has its own scoped credential and never admits an OAuth
   // identity or open mode (CloudAgents.Auth.authorizeMaintenance).
+  // The egress log collector's own endpoint: it takes only the collector's token, which its
+  // handler checks. Under /api/maintenance/ so the public listener never serves it.
+  if path == CloudAgents.EgressCollectorHandlers.route {
+    CloudAgents.Auth.setCurrentUserId(CloudAgents.Auth.operatorUserId())
+    return None
+  }
   if CloudAgents.Auth.isMaintenanceRoute(path) {
     var maintToken = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN")
     if DotNetString.IsNullOrEmpty(maintToken) {
@@ -2983,6 +2990,16 @@ impl Web.Handler for RouteDrainHandoffPush {
   }
 }
 
+record RouteEgressLines {
+}
+
+impl Web.Handler for RouteEgressLines {
+  func handle(req: in Web.Request): Web.Response {
+    val auth = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
+    return CloudAgents.EgressCollectorHandlers.handle(auth, req.body)
+  }
+}
+
 record RoutePruneSecurityEvents {
 }
 
@@ -3879,6 +3896,7 @@ pub func main(): Unit {
   router = Web.addDelete(router, "/api/jobs/{jid}", RouteDeleteJob())
   router = Web.addPost(router, "/api/maintenance/trigger-jobs", RouteTriggerDueJobs())
   router = Web.addPost(router, "/api/maintenance/drain-graph-ingest", RouteDrainGraphIngestOutbox())
+  router = Web.addPost(router, "/api/maintenance/egress-lines", RouteEgressLines())
   // The queued end-of-run push of hand-off sessions (docs/runner-credentials.md "The push is queued").
   router = Web.addPost(router, "/api/maintenance/drain-handoff-push", RouteDrainHandoffPush())
   router = Web.addPost(router, "/api/sessions/{id}/callbacks/jobs", RouteScheduleJobCallback())

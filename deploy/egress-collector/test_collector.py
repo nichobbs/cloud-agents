@@ -74,6 +74,21 @@ class CollectorTests(unittest.TestCase):
         self.assertEqual(self.hosts(), ["a.com", "b.com"])
         self.assertNotEqual(self.sent[0]["batch"], self.sent[1]["batch"])
 
+    def test_a_retried_batch_keeps_its_name(self):
+        self.write(line("a.com"))
+        names = []
+
+        def failing(body):
+            names.append(body["batch"])
+            raise RuntimeError("down")
+
+        for _ in range(2):
+            with self.assertRaises(RuntimeError):
+                collector.Collector(self.log, self.state, failing, clock=lambda: 1800000001).step()
+        self.drain(self.make())
+        self.assertEqual(names[0], names[1])
+        self.assertEqual(self.sent[0]["batch"], names[0])
+
     def test_rotation_finishes_the_old_file_first(self):
         self.write(line("a.com"))
         c = self.make()
