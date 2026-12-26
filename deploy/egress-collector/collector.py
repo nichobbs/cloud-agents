@@ -26,6 +26,7 @@ MAX_LINE_BYTES = 8 * 1024
 
 FIELD = re.compile(r"(\w+)=(\S*)")
 RUN = re.compile(r"r1\.[A-Za-z0-9_-]{1,64}\.(?:-1|[0-9]{1,9})\.[0-9]{10,12}\Z")
+THROUGH = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z\Z")
 TS = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
 
 
@@ -88,23 +89,28 @@ class Collector:
         os.replace(tmp, self.state_path)
 
     def _applied(self):
-        """The revoked credentials the proxy is enforcing: what is on disk, if it reads it."""
+        """The `through` of the list the proxy is enforcing, "" if it enforces none."""
         if not self.revoked_dir or not os.path.exists(os.path.join(self.revoked_dir, "proxy-enforces")):
-            return []
+            return ""
         try:
             with open(os.path.join(self.revoked_dir, "revoked"), encoding="ascii") as f:
-                return f.read().split()
+                first = f.readline().split()
         except FileNotFoundError:
-            return []
+            return ""
+        return first[2] if len(first) == 3 and first[:2] == ["#", "through"] else ""
 
     def _revoke(self, reply):
         """Write the API's list for the proxy's helper."""
         refs = (reply or {}).get("revoked")
-        if not self.revoked_dir or not os.path.isdir(self.revoked_dir) or not isinstance(refs, list):
+        through = (reply or {}).get("through")
+        if not self.revoked_dir or not os.path.isdir(self.revoked_dir):
+            return
+        if not isinstance(refs, str) or not isinstance(through, str) or not THROUGH.match(through):
             return
         path = os.path.join(self.revoked_dir, "revoked")
         with open(path + ".tmp", "w", encoding="ascii") as f:
-            f.write("".join(r + "\n" for r in refs if isinstance(r, str) and RUN.match(r)))
+            f.write("# through %s\n" % through)
+            f.write("".join(r + "\n" for r in refs.split() if RUN.match(r)))
             f.flush()
             os.fsync(f.fileno())
             os.fchmod(f.fileno(), 0o644)
@@ -212,7 +218,7 @@ class Collector:
             "readThrough": read_at if exhausted and newer is None else "",
             "gap": bool(st["gap"]),
             "lines": lines,
-            "applied": self._applied(),
+            "appliedThrough": self._applied(),
         }
         self._revoke(self.send(body))  # raises on failure: the same batch is retried
         st["offset"], st["pending"], st["name"], st["gap"] = end, None, "", False

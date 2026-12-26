@@ -99,17 +99,6 @@ pub func apply(batch: in CloudAgents.EgressLines.EgressBatch): Result[Unit, Stri
   }
 }
 
-// Refs are letters, digits, '.', '-' and '_', so they need no escaping.
-func refList(refs: in List[String]): String {
-  var acc = "["
-  var i = 0
-  while i < refs.count {
-    acc = acc + (if i == 0 { "\"" } else { ",\"" }) + refs[i] + "\""
-    i = i + 1
-  }
-  return acc + "]"
-}
-
 /// `POST /api/maintenance/egress-lines`: 404 with no token configured, 401 for a wrong one.
 pub func handle(authHeader: in String, body: in String): Web.Response {
   val configured = Std.Environment.getVarOrDefault(tokenEnv, "")
@@ -127,8 +116,9 @@ pub func handle(authHeader: in String, body: in String): Web.Response {
     case Err(msg) -> return Web.errorResponse(Web.badRequest(msg))
   }
   return match apply(batch) {
-    case Ok(_) -> match Store.revocations(batch.applied) {
-      case Ok(refs) -> Web.json(200, "{\"ok\":true,\"revoked\":" + refList(refs) + "}")
+    case Ok(_) -> match Store.revocations(batch.appliedThrough) {
+      // Refs and the time are letters, digits, punctuation and spaces: nothing to escape.
+      case Ok(list) -> Web.json(200, "{\"ok\":true,\"through\":\"" + list.through + "\",\"revoked\":\"" + list.refs + "\"}")
       case Err(e) -> {
         println("WARNING: egress revocations not read: " + CloudAgents.Db.dbErrorMessage(e))
         Web.errorResponse(Web.internalError("database unavailable"))

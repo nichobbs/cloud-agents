@@ -337,7 +337,7 @@ pub func markReported(due: in DueReport, data: in ReportData, outboxId: in Strin
     params,
   )?
   val expired = CloudAgents.PgStore.q(
-    u, "DELETE FROM egress_credentials WHERE expires_at < now() - interval '30 days' RETURNING 1 AS ok", emptyParams()
+    u, "DELETE FROM egress_credentials WHERE expires_at < now() - interval '90 days' RETURNING 1 AS ok", emptyParams()
   )?
   // Reported runs are kept 30 days, in case late lines change them.
   val none: slice[String] = []
@@ -416,37 +416,34 @@ pub func recordCredential(
   return Ok(value = ())
 }
 
-/// Revoke the credentials of a session's pushes and observer passes: their container is gone.
-pub func revokeUnnumbered(sessionId: in String): Result[Unit, CloudAgents.Db.DbError] {
+/// Revoke one credential: its container is gone.
+pub func revokeCredential(ref: in String): Result[Unit, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val rows = CloudAgents.PgStore.q(u, "SELECT 1 AS ok FROM public.egress_revoke_unnumbered(@p0)", [sessionId])?
+  val rows = CloudAgents.PgStore.q(u, "SELECT 1 AS ok FROM public.egress_revoke(@p0)", [ref])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = ())
 }
 
-/// Revoke what has ended, mark `applied` (the refs the collector has written to the proxy's
-/// list) as confirmed, and return the list it should write.
-pub func revocations(applied: in List[String]): Result[List[String], CloudAgents.Db.DbError] {
+/// The list the proxy should enforce: space-separated refs, and the time to report back once
+/// it is written.
+pub record RevocationList {
+  pub through: String
+  pub refs: String
+}
+
+/// Revoke the runs that are over, record what the proxy is enforcing (`appliedThrough`, "" for
+/// nothing) and return the list it should.
+pub func revocations(appliedThrough: in String): Result[RevocationList, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  var joined = ""
-  var i = 0
-  while i < applied.count {
-    joined = if i == 0 { applied[i] } else { joined + "," + applied[i] }
-    i = i + 1
-  }
-  val rows = CloudAgents.PgStore.q(u, "SELECT ref FROM public.egress_revocations(@p0)", [joined])?
+  val rows = CloudAgents.PgStore.q(u, "SELECT through, refs FROM public.egress_revocations(@p0)", [appliedThrough])?
   CloudAgents.PgStore.commit(u)?
-  val refs: List[String] = newList()
-  var r = 0
-  while r < rows.length {
-    refs.add(CloudAgents.PgStore.col(rows[r], "ref"))
-    r = r + 1
-  }
-  return Ok(value = refs)
+  return Ok(
+    value = RevocationList(through = CloudAgents.PgStore.col(rows[0], "through"), refs = CloudAgents.PgStore.col(rows[0], "refs"))
+  )
 }

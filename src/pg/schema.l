@@ -1526,20 +1526,27 @@ func egressCredentialStatements(): slice[String] {
       [
         "CREATE INDEX egress_credentials_user ON public.egress_credentials (user_id, harness, expires_at)",
         "GRANT SELECT, UPDATE (revoked_at, confirmed_at) ON public.egress_credentials TO cloudagents_claimer",
-        "CREATE FUNCTION public.egress_revocations(p_applied text) RETURNS TABLE (ref text) " +
+        // `p_applied_through`: the `through` of the list the proxy is enforcing, "" when it has none,
+        // which undoes every confirmation. `through` is a little in the past so that a revocation
+        // still committing is not counted as listed. The list is never cut short: a credential that
+        // dropped off it would work again.
+        "CREATE FUNCTION public.egress_revocations(p_applied_through text) RETURNS TABLE (through text, refs text) " +
           "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
           "UPDATE public.egress_credentials AS c SET revoked_at = now() WHERE c.revoked_at IS NULL " +
           "AND c.run_seq >= 0 AND c.expires_at > now() AND NOT EXISTS (SELECT 1 FROM public.sessions AS s " +
           "WHERE s.tenant_id = c.tenant_id AND s.id = c.session_id AND s.status = 'RUNNING' AND s.run_seq <= c.run_seq); " +
+          "UPDATE public.egress_credentials AS c SET confirmed_at = NULL WHERE p_applied_through = '' " +
+          "AND c.confirmed_at IS NOT NULL AND c.expires_at > now(); " +
           "UPDATE public.egress_credentials AS c SET confirmed_at = now() WHERE c.confirmed_at IS NULL " +
-          "AND c.revoked_at IS NOT NULL AND c.ref = ANY (string_to_array(p_applied, ',')); " +
-          "SELECT c.ref FROM public.egress_credentials AS c WHERE c.revoked_at IS NOT NULL AND c.expires_at > now() " +
-          "ORDER BY c.revoked_at DESC LIMIT 1000 $fn$",
-        // A push and an observer pass are not numbered runs: theirs end with their container.
-        "CREATE FUNCTION public.egress_revoke_unnumbered(p_session text) RETURNS void " +
+          "AND c.revoked_at <= NULLIF(p_applied_through, '')::timestamptz; " +
+          "SELECT to_char((now() - interval '5 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), " +
+          "COALESCE(string_agg(c.ref, ' '), '') FROM public.egress_credentials AS c " +
+          "WHERE c.revoked_at IS NOT NULL AND c.expires_at > now() $fn$",
+        // A push is not a numbered run: its credential ends with its container.
+        "CREATE FUNCTION public.egress_revoke(p_ref text) RETURNS void " +
           "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
           "UPDATE public.egress_credentials AS c SET revoked_at = now() " +
-          "WHERE c.session_id = p_session AND c.run_seq = -1 AND c.revoked_at IS NULL $fn$",
+          "WHERE c.ref = p_ref AND c.revoked_at IS NULL $fn$",
         "CREATE FUNCTION public.egress_stale_credential(p_user text, p_harness text, p_session text, " +
           "p_run_seq integer, p_from timestamptz, p_to timestamptz) RETURNS boolean " +
           "LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
@@ -1549,14 +1556,14 @@ func egressCredentialStatements(): slice[String] {
           // Two seconds: the proxy may remember a verified credential for one.
           "AND (c.confirmed_at IS NULL OR c.confirmed_at + interval '2 seconds' > p_from)) $fn$",
         "REVOKE ALL ON FUNCTION public.egress_revocations(text) FROM PUBLIC",
-        "REVOKE ALL ON FUNCTION public.egress_revoke_unnumbered(text) FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION public.egress_revoke(text) FROM PUBLIC",
         "REVOKE ALL ON FUNCTION public.egress_stale_credential(text, text, text, integer, timestamptz, timestamptz) FROM PUBLIC",
         "GRANT EXECUTE ON FUNCTION public.egress_revocations(text) TO cloudagents_app",
-        "GRANT EXECUTE ON FUNCTION public.egress_revoke_unnumbered(text) TO cloudagents_app",
+        "GRANT EXECUTE ON FUNCTION public.egress_revoke(text) TO cloudagents_app",
         "GRANT EXECUTE ON FUNCTION public.egress_stale_credential(text, text, text, integer, timestamptz, timestamptz) TO cloudagents_app",
         "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
         "ALTER FUNCTION public.egress_revocations(text) OWNER TO cloudagents_claimer",
-        "ALTER FUNCTION public.egress_revoke_unnumbered(text) OWNER TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_revoke(text) OWNER TO cloudagents_claimer",
         "ALTER FUNCTION public.egress_stale_credential(text, text, text, integer, timestamptz, timestamptz) OWNER TO cloudagents_claimer",
         "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
       ]

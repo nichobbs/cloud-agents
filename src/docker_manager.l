@@ -976,13 +976,6 @@ async func cleanupRunnerContainer(
     case Ok(_) -> ()
     case Err(e) -> println("WARNING: failed to remove container " + containerId + ": " + e)
   }
-  if CloudAgents.EgressAuth.isUsableSecret(CloudAgents.EgressAuth.configuredSecret()) {
-    match CloudAgents.PgStore.Egress.revokeUnnumbered(sessionId) {
-      case Ok(_) -> ()
-      // Unrevoked, later reports of this user's runs say "partial".
-      case Err(e) -> println("WARNING: egress credential not revoked: " + CloudAgents.Db.dbErrorMessage(e))
-    }
-  }
   val _ = CloudAgents.SessionStore.clearSessionContainerIfMatchesFor(
     sessionId,
     runScope(sessionId, userId),
@@ -2393,12 +2386,27 @@ pub func runPushContainer(
     if cell.containerId.length > 0 {
       val _ = terminateSessionContainer(cell.containerId)
     }
+    revokePushCredential(sessionId, policy, pushIssuedAt)
     return Err(error = "Push container timed out after " + toString(pushWallClockCapMs / 1000) + " seconds")
   }
+  revokePushCredential(sessionId, policy, pushIssuedAt)
   if cell.isSuccess {
     return Ok(value = cell.output)
   }
   return Err(error = cell.error)
+}
+
+// Unrevoked, later reports of this session's user would say "partial" until it expires.
+func revokePushCredential(sessionId: in String, policy: in String, issuedAt: in Long): Unit {
+  match CloudAgents.EgressAuth.issuedRef(
+    CloudAgents.EgressAuth.configuredSecret(), CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), sessionId, -1, issuedAt
+  ) {
+    case Some(ref) -> match CloudAgents.PgStore.Egress.revokeCredential(ref) {
+      case Ok(_) -> ()
+      case Err(e) -> println("WARNING: push egress credential not revoked: " + CloudAgents.Db.dbErrorMessage(e))
+    }
+    case None -> ()
+  }
 }
 
 /// create, start, wait, logs, remove: the same chain and the same lyric-lang#6249 discipline as

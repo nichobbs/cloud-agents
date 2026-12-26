@@ -228,54 +228,62 @@ test "an ended run is claimed once the log is past it, merged per destination, a
   }
 }
 
-test "a credential is revoked when its run is over, confirmed by the collector, and only then a later run is clean" {
+test "a credential is revoked when its run is over, and a push credential only by name" {
   if live() {
     val (a, sa) = seeded("revoke")
     val ref = "r1." + sa + ".1.1900000000"
     val push = "r1." + sa + ".-1.1900000000"
-    match Store.recordCredential(a, ref, "claude", sa, 1, 3600) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
-    match Store.recordCredential(a, push, "push", sa, -1, 3600) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    record(a, ref, "claude", sa, 1)
+    record(a, push, "push", sa, -1)
     // The seeded session is not running, so run 1 is over; the push is until its container goes.
-    assertTrue(listOf(newList()).contains(ref), "revoked")
-    assertTrue(not listOf(newList()).contains(push), "a push is not revoked by the sweep")
-    match Store.revokeUnnumbered(sa) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
-    assertTrue(listOf(newList()).contains(push), "revoked with its container")
-    val later = CloudAgents.EgressReport.ReportRun(
-      sessionId = sa, runSeq = 2, harness = "claude", repoUrl = "https://github.com/acme/app", policy = "restricted",
-      otherPaths = false, startedAt = ""
-    )
-    match Store.recordRunStart(a, later) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    assertTrue(listed("").refs.contains(ref), "revoked")
+    assertTrue(not listed("").refs.contains(push), "a push is not revoked by the sweep")
+    match Store.revokeCredential(push) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    assertTrue(listed("").refs.contains(push), "revoked by name")
+    startRun(a, sa)
     assertTrue(staleFor(a, sa), "run 1's credential not yet confirmed")
-    val applied: List[String] = newList()
-    applied.add(ref)
-    val again = listOf(applied)
-    assertTrue(again.contains(ref), "still listed until it expires")
-    // Confirmed only after run 2 started, so run 2 stays doubtful.
+    Std.Time.sleepMillis(6000)
+    val through = listed("").through
+    val after = listed(through)
+    assertTrue(after.refs.contains(ref), "still listed until it expires")
     assertTrue(staleFor(a, sa), "confirmed too late for a run already started")
   }
 }
 
-test "a credential confirmed revoked before a run starts does not count against it" {
+test "only a confirmation the proxy still holds before a run starts clears it" {
   if live() {
     val (a, sa) = seeded("clean")
-    val ref = "r1." + sa + ".1.1900000000"
-    match Store.recordCredential(a, ref, "claude", sa, 1, 3600) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
-    val applied: List[String] = newList()
-    val first = listOf(applied)
-    applied.add(ref)
-    val second = listOf(applied)
+    record(a, "r1." + sa + ".1.1900000000", "claude", sa, 1)
+    val first = listed("")
+    Std.Time.sleepMillis(6000)
+    val through = listed("").through
+    val confirmed = listed(through)
     Std.Time.sleepMillis(3000)
-    val run = CloudAgents.EgressReport.ReportRun(
-      sessionId = sa, runSeq = 2, harness = "claude", repoUrl = "https://github.com/acme/app", policy = "restricted",
-      otherPaths = false, startedAt = ""
-    )
-    match Store.recordRunStart(a, run) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    startRun(a, sa)
     assertTrue(not staleFor(a, sa), "clean")
+    // The proxy lost its list: nothing is confirmed any more.
+    val lost = listed("")
+    assertTrue(staleFor(a, sa), "undone")
   }
 }
 
-func listOf(applied: in List[String]): List[String] {
-  return match Store.revocations(applied) {
+func record(sc: in CloudAgents.Scope.TenantScope, ref: in String, harness: in String, sessionId: in String, runSeq: in Int): Unit {
+  match Store.recordCredential(sc, ref, harness, sessionId, runSeq, 3600) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+func startRun(sc: in CloudAgents.Scope.TenantScope, sessionId: in String): Unit {
+  val run = CloudAgents.EgressReport.ReportRun(
+    sessionId = sessionId, runSeq = 2, harness = "claude", repoUrl = "https://github.com/acme/app", policy = "restricted",
+    otherPaths = false, startedAt = ""
+  )
+  match Store.recordRunStart(sc, run) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+}
+
+func listed(through: in String): Store.RevocationList {
+  return match Store.revocations(through) {
     case Ok(l) -> l
     case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
   }

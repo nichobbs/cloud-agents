@@ -245,16 +245,23 @@ killed outright loses its open tunnels; a permitted request that failed (status 
 
 ## Revocation
 
-Each credential is recorded (`egress_credentials`) before its container is created. It is revoked when its run is
-over (the collector's next post), or, for a push or observer pass, when its container is removed. The API answers
-each collector post with the revoked, unexpired credentials; the collector writes them to the `egress_revoked`
-volume, where the proxy's helper reads them on every check (squid remembers an accepted one for a second). The
-next post says which the collector wrote, and only if the proxy left its `proxy-enforces` marker there does the
-API count them as revoked. A list the helper cannot read refuses everyone.
+Each credential is recorded (`egress_credentials`) before its container is created. A run's is revoked when the
+run is over (on the collector's next post), a hand-off push's when its container is done. The API answers each
+collector post with every revoked, unexpired credential; the collector writes them to the `egress_revoked` volume,
+where the proxy's helper reads them on every check (squid remembers an accepted one for a second). The next post
+says which list is on disk, and only if the proxy left its `proxy-enforces` marker there does the API count those
+as revoked. If the list or the marker goes, every confirmation is undone. A list the helper cannot read refuses
+everyone.
 
 A report is `complete` only if every other credential of the same user and harness was confirmed revoked before
 the run started. So a run is `partial` when another of that user's runs on the harness overlaps it, when it starts
-within about ten seconds of one ending, and for up to an hour after a run whenever the collector is not running.
+within about twenty seconds of one ending, and for up to an hour after a run whenever the collector is not running.
+
+`complete` does not cover runs working together while both are live: containers on the runner network can reach
+each other, so one can carry another's traffic with or without its credential.
+
+On the upgrade that adds revocation, rotate `CLOUD_AGENTS_EGRESS_AUTH_SECRET`: credentials issued before it are
+not recorded and stay valid for their hour.
 
 ## Reporting
 

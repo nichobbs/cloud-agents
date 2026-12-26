@@ -47,18 +47,18 @@ class CollectorTests(unittest.TestCase):
 
         def send(body):
             self.sent.append(body)
-            return {"ok": True, "revoked": [RUN, "not a ref"]}
+            return {"ok": True, "through": "2026-12-26T10:00:00.000000Z", "revoked": RUN + " junk"}
 
         self.write(line("a.com"))
         c = collector.Collector(self.log, self.state, send, clock=lambda: 1800000001, revoked_dir=revoked)
         c.step()
         with open(os.path.join(revoked, "revoked")) as f:
-            self.assertEqual(f.read(), RUN + "\n")
+            self.assertEqual(f.read(), "# through 2026-12-26T10:00:00.000000Z\n" + RUN + "\n")
         c.step()
-        self.assertEqual(self.sent[-1]["applied"], [], "no marker: the proxy may not read it")
+        self.assertEqual(self.sent[-1]["appliedThrough"], "", "no marker: the proxy may not read it")
         open(os.path.join(revoked, "proxy-enforces"), "w").close()
         c.step()
-        self.assertEqual(self.sent[-1]["applied"], [RUN])
+        self.assertEqual(self.sent[-1]["appliedThrough"], "2026-12-26T10:00:00.000000Z")
 
     def test_only_verified_runs_are_sent_and_partial_lines_wait(self):
         self.write(line("a.com") + line("b.com", run="-") + "ts=junk\n" + line("c.com")[:20])

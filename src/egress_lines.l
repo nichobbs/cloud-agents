@@ -34,7 +34,7 @@ pub record EgressBatch {
   pub readThrough: String
   pub gap: Bool
   pub lines: List[EgressLine]
-  pub applied: List[String]    // revoked refs the collector has written for the proxy
+  pub appliedThrough: String    // of the revocation list the proxy enforces, "" for none
 }
 
 extern type IpAddr = "System.Net.IPAddress"
@@ -248,6 +248,23 @@ func isBatchName(s: in String): Bool {
 
 /// Decode `{"batch":"…","readThrough":"…","gap":false,"lines":[…]}`. Lines that name no run
 /// are dropped; a malformed envelope is an error.
+// `YYYY-MM-DDTHH:MM:SS.ffffffZ`, as the API wrote it.
+func isThrough(s: in String): Bool {
+  if s.length != 27 {
+    return false
+  }
+  var i = 0
+  while i < s.length {
+    val c = s.codeUnitAt(i)
+    val ok = if i == 4 or i == 7 { c == 45 } else if i == 10 { c == 84 } else if i == 13 or i == 16 { c == 58 } else if i == 19 { c == 46 } else if i == 26 { c == 90 } else { c >= 48 and c <= 57 }
+    if not ok {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
 pub func decodeBatch(body: in String): Result[EgressBatch, String] {
   val doc = match Std.Json.tryParseJson(body) {
     case Ok(d) -> d
@@ -286,23 +303,6 @@ pub func decodeBatch(body: in String): Result[EgressBatch, String] {
       case None -> ()
     }
   }
-  // The revoked refs the collector has written for the proxy.
-  val applied: List[String] = newList()
-  match Std.Json.tryGetProperty(root, "applied") {
-    case Some(v) -> if Std.Json.valueKind(v) == 2 {
-      var refs = Std.Json.enumerateArray(v)
-      while Std.Json.arrayMoveNext(refs) and applied.count < 1000 {
-        val item = Std.Json.arrayCurrent(refs)
-        if Std.Json.valueKind(item) == 3 {
-          val ref = Std.Json.getString(item)
-          match parseRunRef(ref) {
-            case Some(_) -> applied.add(ref)
-            case None -> ()
-          }
-        }
-      }
-    }
-    case None -> ()
-  }
-  return Ok(EgressBatch(batch = batch, readThrough = readThrough, gap = gap, lines = lines, applied = applied))
+  val through = textOf(root, "appliedThrough")
+  return Ok(EgressBatch(batch = batch, readThrough = readThrough, gap = gap, lines = lines, appliedThrough = if isThrough(through) { through } else { "" }))
 }
