@@ -328,6 +328,27 @@ serialize + POST (new). All synchronous, all best-effort.
   `docs/capture-ingest-outbox.md` for the full design. The happy path (POST
   succeeds immediately) is unchanged; only the failure path gained durability.
 
+## 6.1 The `run` object (testamur#375)
+
+When the mapping has a terminal checkpoint the body also carries `run`: the facts testamur signs as
+`governed-run/v1` (testamur `docs/specs/governed-run-attestation.md`, which records the decisions). They are reported,
+not verified, and anything the runner does not hold is `"unknown"`.
+
+| Field | Source |
+|---|---|
+| `ref` | `<session id>/<run number>` |
+| `scope.network` | `run_postures` (migration 0035), written at run start: `none` if the container gets no egress network |
+| `oversight.mode` | `run_postures`: `bypassed` for codex, gemini and antigravity; `prompted` for claude only with the permission-prompt tool and delegation limited to nothing; otherwise `unknown` |
+| `oversight.approved` / `denied` | `permission_requests` and `secret_requests` created since the run started (timed out counts as denied) |
+| `oversight.autoAllowed` | captured tool uses minus those, only when `prompted` |
+| `scope.repos`, `scope.credentialNames` | the run's `run_credential_grants` rows (a vault token's repositories are unknown) |
+| `control.cancellable` | `true` |
+| everything else | `unknown` |
+
+Known limits: `prompted` is decided from what the container is given at start. An allow-list in the repository or the
+home volume can still auto-allow calls (they show in `autoAllowed`), and an allow-always rule counts as an approval.
+Delegation is unlimited unless a profile turns it off, so most claude runs report `unknown`.
+
 ## 7. Test strategy
 
 Honest split — the pure pieces are unit-tested on real fixtures; the Docker glue

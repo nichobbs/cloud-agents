@@ -33,6 +33,9 @@ import CloudAgents.Streaming
 import CloudAgents.Capture
 import CloudAgents.Capture.Render
 import CloudAgents.CheckpointBridge
+import CloudAgents.RunPosture
+import CloudAgents.PgStore.RunPostures
+import Testamur.CheckpointFormat.Canon.{JsonValue}
 import CloudAgents.Detect.Monitor
 import CloudAgents.RunCancel
 import CloudAgents.GraphIngestDrain
@@ -702,6 +705,15 @@ pub async func createRunnerContainer(
       case Err(msg) -> return Err(error = msg)
     }
   }
+  // How this run is started, for its provenance (testamur#375). Read from the final environment, so it matches
+  // what the container gets. Not a control: a failure only leaves those facts unknown.
+  if not isObserver {
+    recordRunPosture(
+      sessionId, grantRunSeq, routeScope.tenantId,
+      CloudAgents.RunPosture.recordedNetwork(CloudAgents.NetworkPolicy.effectivePolicy(policy), networkMode),
+      CloudAgents.RunPosture.oversightMode(harness, envs)
+    )
+  }
   val createRes = await createContainerWithNetworkAndDns(client, image, envs, binds, networkMode, dnsServers)
   match createRes {
     case Ok(id) -> Ok(value = id.toString())
@@ -1182,6 +1194,31 @@ func queueHandoffPush(
   CloudAgents.HandoffPushDrain.enqueueRun(sc, sessionId, repoUrl, branch, harness, profileId)
 }
 
+func recordRunPosture(sessionId: in String, runSeq: in Int, tenantId: in String, network: in String, mode: in String): Unit {
+  match CloudAgents.PgStore.RunPostures.record(sessionId, runSeq, tenantId, network, mode) {
+    case Ok(_) -> ()
+    case Err(e) -> println(
+      "WARNING: could not record how the run of session " + sessionId + " was started: " + CloudAgents.Db.dbErrorMessage(e)
+    )
+  }
+}
+
+// The finished run's `run` object, or None (no attestation of run facts) when they cannot be read.
+func runObjectFor(sessionId: in String, harness: in String, userId: in String, toolUses: in Int): Option[JsonValue] {
+  val sc = runScope(sessionId, userId)
+  val runSeq = match CloudAgents.PgStore.Sessions.latestRunSeq(sessionId, sc) {
+    case Ok(Some(n)) -> n
+    case _ -> return None
+  }
+  return match CloudAgents.PgStore.RunPostures.factsFor(sessionId, runSeq, sc, if harness == "" { "claude" } else { harness }) {
+    case Ok(facts) -> Some(value = CloudAgents.RunPosture.runObject(facts, toolUses))
+    case Err(e) -> {
+      println("WARNING: could not read the run facts of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      None
+    }
+  }
+}
+
 func emitRunnerCheckpoint(
   sessionId: in String,
   harness: in String,
@@ -1265,7 +1302,12 @@ func emitRunnerCheckpoint(
       // destination configured" no-op live inside
       // CloudAgents.GraphIngestDrain.enqueueAndAttemptDelivery — see its doc
       // comment — so this call site no longer duplicates that logic.
-      match objectsToIngestJson(mapping.objects) {
+      // The reported `run` facts (testamur#375) go with a checkpoint only: there is nothing to attest without one.
+      val runFacts = match mapping.checkpointId {
+        case Some(_) -> runObjectFor(sessionId, harness, userId, CloudAgents.RunPosture.toolUseCount(mapping.objects))
+        case None -> None
+      }
+      match objectsToIngestJsonWithRun(mapping.objects, runFacts) {
         case Err(se) -> println(
           "WARNING: checkpoint serialize failed for session " + sessionId + ": " + bridgeErrorMessage(se)
         )
