@@ -692,11 +692,16 @@ pub async func createRunnerContainer(
     case Err(e) -> return Err(error = "could not determine the run's number, so its credential grant was not recorded and the run was not started: " + CloudAgents.Db.dbErrorMessage(e))
   }
   // Name this run to the egress proxy (CloudAgents.EgressAuth), so its destinations are attributable.
+  val issuedAt = CloudAgents.Repository.nowMillisLong() / 1000i64
   match CloudAgents.EgressAuth.credentialEnvs(
     envs, CloudAgents.EgressAuth.configuredSecret(), CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), sessionId,
-    grantRunSeq, CloudAgents.Repository.nowMillisLong() / 1000i64,
+    grantRunSeq, issuedAt,
   ) {
     case Ok(withRun) -> envs = withRun
+    case Err(msg) -> return Err(error = msg)
+  }
+  match recordEgressCredential(routeScope, harness, sessionId, grantRunSeq, CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), issuedAt) {
+    case Ok(_) -> ()
     case Err(msg) -> return Err(error = msg)
   }
   // Remember the run, so what it connected to is reported however it ends (CloudAgents.EgressReports).
@@ -707,7 +712,7 @@ pub async func createRunnerContainer(
     match CloudAgents.PgStore.Egress.recordRunStart(
       routeScope,
       CloudAgents.EgressReport.ReportRun(
-        sessionId = sessionId, runSeq = grantRunSeq, harness = harness, repoUrl = repoUrl, policy = effective,
+        sessionId = sessionId, runSeq = grantRunSeq, harness = harness, repoUrl = CloudAgents.EgressReport.withoutSecrets(repoUrl), policy = effective,
         otherPaths = otherPaths, startedAt = "",
       ),
     ) {
@@ -976,6 +981,22 @@ async func cleanupRunnerContainer(
     runScope(sessionId, userId),
     containerId
   )
+}
+
+// A credential that cannot be recorded could never be revoked, so the container is not started.
+func recordEgressCredential(
+  sc: in CloudAgents.Pg.TenantScope, harness: in String, sessionId: in String, runSeq: in Int, proxyUrl: in String,
+  issuedAt: in Long,
+): Result[Unit, String] {
+  return match CloudAgents.EgressAuth.issuedRef(CloudAgents.EgressAuth.configuredSecret(), proxyUrl, sessionId, runSeq, issuedAt) {
+    case None -> Ok(())
+    case Some(ref) -> match CloudAgents.PgStore.Egress.recordCredential(
+      sc, ref, harness, sessionId, runSeq, CloudAgents.EgressAuth.lifetimeSeconds
+    ) {
+      case Ok(_) -> Ok(())
+      case Err(e) -> Err("the run's egress credential could not be recorded, so it was not started: " + CloudAgents.Db.dbErrorMessage(e))
+    }
+  }
 }
 
 /// Retrieve output logs of the runner container.
@@ -2335,11 +2356,19 @@ pub func runPushContainer(
     pi = pi + 1
   }
   // A push is not a numbered run (-1); it still has to authenticate to the proxy.
+  val pushIssuedAt = CloudAgents.Repository.nowMillisLong() / 1000i64
   match CloudAgents.EgressAuth.credentialEnvs(
     envs, CloudAgents.EgressAuth.configuredSecret(), CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), sessionId,
-    -1, CloudAgents.Repository.nowMillisLong() / 1000i64,
+    -1, pushIssuedAt,
   ) {
     case Ok(withRun) -> envs = withRun
+    case Err(msg) -> return Err(error = msg)
+  }
+  // Labelled "push": it mounts no home volume, so no run can have kept it.
+  match recordEgressCredential(
+    runScope(sessionId, userId), "push", sessionId, -1, CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), pushIssuedAt
+  ) {
+    case Ok(_) -> ()
     case Err(msg) -> return Err(error = msg)
   }
   val dnsServers = CloudAgents.NetworkPolicy.runnerDnsServers(policy)
@@ -2357,12 +2386,27 @@ pub func runPushContainer(
     if cell.containerId.length > 0 {
       val _ = terminateSessionContainer(cell.containerId)
     }
+    revokePushCredential(sessionId, policy, pushIssuedAt)
     return Err(error = "Push container timed out after " + toString(pushWallClockCapMs / 1000) + " seconds")
   }
+  revokePushCredential(sessionId, policy, pushIssuedAt)
   if cell.isSuccess {
     return Ok(value = cell.output)
   }
   return Err(error = cell.error)
+}
+
+// Unrevoked, later reports of this session's user would say "partial" until it expires.
+func revokePushCredential(sessionId: in String, policy: in String, issuedAt: in Long): Unit {
+  match CloudAgents.EgressAuth.issuedRef(
+    CloudAgents.EgressAuth.configuredSecret(), CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), sessionId, -1, issuedAt
+  ) {
+    case Some(ref) -> match CloudAgents.PgStore.Egress.revokeCredential(ref) {
+      case Ok(_) -> ()
+      case Err(e) -> println("WARNING: push egress credential not revoked: " + CloudAgents.Db.dbErrorMessage(e))
+    }
+    case None -> ()
+  }
 }
 
 /// create, start, wait, logs, remove: the same chain and the same lyric-lang#6249 discipline as

@@ -20,7 +20,22 @@ sub valid {
     return 0 unless length($pass) == length($want);
     my $diff = 0;
     $diff |= ord(substr($pass, $_, 1)) ^ ord(substr($want, $_, 1)) for 0 .. length($want) - 1;
-    return $diff == 0;
+    return $diff == 0 && !revoked($user);
+}
+
+# Credentials of runs that have ended, one per line, written by the log collector
+# (docs/egress-policy.md "Revocation"). No file: nothing revoked. A file that cannot be read
+# refuses everyone.
+sub revoked {
+    my ($user) = @_;
+    my $path = $ENV{EGRESS_REVOKED_LIST} // '/var/lib/egress-revoked/revoked';
+    return 0 unless -e $path;
+    open(my $list, '<', $path) or return 1;
+    while (my $line = <$list>) {
+        chomp $line;
+        return 1 if $line eq $user;
+    }
+    return 0;
 }
 
 while (my $line = <STDIN>) {
