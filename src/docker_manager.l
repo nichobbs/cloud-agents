@@ -1204,12 +1204,15 @@ func recordRunPosture(sessionId: in String, runSeq: in Int, tenantId: in String,
 }
 
 // The finished run's `run` object, or None (no attestation of run facts) when they cannot be read.
-func runObjectFor(sessionId: in String, harness: in String, userId: in String, toolUses: in Int): Option[JsonValue] {
-  val sc = runScope(sessionId, userId)
-  val runSeq = match CloudAgents.PgStore.Sessions.latestRunSeq(sessionId, sc) {
-    case Ok(Some(n)) -> n
-    case _ -> return None
+// `runSeq` is this run's own number, read while it was in progress (-1 if it could not be), so a
+// later run of the session can never lend this checkpoint its posture.
+func runObjectFor(
+  sessionId: in String, harness: in String, userId: in String, runSeq: in Int, toolUses: in Int
+): Option[JsonValue] {
+  if runSeq < 0 {
+    return None
   }
+  val sc = runScope(sessionId, userId)
   return match CloudAgents.PgStore.RunPostures.factsFor(sessionId, runSeq, sc, if harness == "" { "claude" } else { harness }) {
     case Ok(facts) -> Some(value = CloudAgents.RunPosture.runObject(facts, toolUses))
     case Err(e) -> {
@@ -1226,6 +1229,7 @@ func emitRunnerCheckpoint(
   model: in String,
   prompt: in String,
   rawNdjson: in String,
+  runSeq: in Int,
 ): Unit {
   // Opt-in only (#1020): no cost on the hot path unless provenance capture is on.
   if not captureCheckpointsEnabled() {
@@ -1304,7 +1308,7 @@ func emitRunnerCheckpoint(
       // comment — so this call site no longer duplicates that logic.
       // The reported `run` facts (testamur#375) go with a checkpoint only: there is nothing to attest without one.
       val runFacts = match mapping.checkpointId {
-        case Some(_) -> runObjectFor(sessionId, harness, userId, CloudAgents.RunPosture.toolUseCount(mapping.objects))
+        case Some(_) -> runObjectFor(sessionId, harness, userId, runSeq, CloudAgents.RunPosture.toolUseCount(mapping.objects))
         case None -> None
       }
       match objectsToIngestJsonWithRun(mapping.objects, runFacts) {
@@ -1854,7 +1858,7 @@ pub func streamSessionMessage(
     // it starts with a fresh heartbeat (#1194).
     renewRunHeartbeat(sessionId, userId)
     writeBackClaudeLogin(sessionId, harness, userId)
-    emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs)
+    emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs, detectRunSeq)
     queueHandoffPush(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }
@@ -2172,7 +2176,7 @@ pub func runSessionMessageBlocking(
     CloudAgents.Detect.Monitor.observe(detector, CloudAgents.Capture.parseStreamJson(finalLogs, 0.toLong(), "").events)
     CloudAgents.Detect.Monitor.finish(detector)
     writeBackClaudeLogin(sessionId, harness, userId)
-    emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs)
+    emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs, detectRunSeq)
     queueHandoffPush(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }

@@ -39,6 +39,10 @@ test "oversight mode: bypass-flag harnesses, and claude is prompted only when no
   assertEqual(oversightMode("claude", envsOf("X=1", "CLOUD_AGENTS_DELEGATE_ALLOW=none:")), "unknown", "no prompt tool")
   assertEqual(oversightMode("claude", envsOf("CLOUD_AGENTS_OBSERVER=1", "CLOUD_AGENTS_CALLBACK_TOKEN=t")), "unknown", "observer")
   assertEqual(oversightMode("opencode", both), "unknown", "a harness with no rule")
+  val script: slice[String] = ["CLOUD_AGENTS_CALLBACK_TOKEN=t", "CLOUD_AGENTS_DELEGATE_ALLOW=none:", "CLOUD_AGENTS_SETUP_SCRIPT_B64=eA=="]
+  assertEqual(oversightMode("claude", script), "unknown", "a setup script runs unprompted")
+  val trusted: slice[String] = ["CLOUD_AGENTS_CALLBACK_TOKEN=t", "CLOUD_AGENTS_DELEGATE_ALLOW=none:", "CLOUD_AGENTS_TRUST_REPO_MCP=1"]
+  assertEqual(oversightMode("claude", trusted), "unknown", "so do trusted repository MCP servers")
 }
 
 test "network: what the container really gets" {
@@ -46,6 +50,7 @@ test "network: what the container really gets" {
   assertEqual(recordedNetwork("restricted", "none"), "none", "restricted with no egress network")
   assertEqual(recordedNetwork("full", "full-net"), "full", "full")
   assertEqual(recordedNetwork("none", "callback-only-net"), "none", "none plus the callback network")
+  assertEqual(recordedNetwork("restricted", "bridge"), "full", "the default bridge restricts nothing")
 }
 
 func row(names: in String, source: in String, repos: in String, model: in String): RunGrantRow {
@@ -54,7 +59,7 @@ func row(names: in String, source: in String, repos: in String, model: in String
 
 func facts(mode: in String, network: in String, grants: in List[RunGrantRow], known: in Bool): RunFacts {
   return RunFacts(runRef = "s/1", harness = "claude", networkPolicy = network, oversightMode = mode, grants = grants,
-    decisionsKnown = known, approved = 2, denied = 1)
+    decisionsKnown = known, approved = 2, denied = 1, promptDecisions = 3)
 }
 
 func rows(a: in RunGrantRow): List[RunGrantRow] {
@@ -85,6 +90,12 @@ test "what is not held is unknown: no posture, no grants, a vault token, an org 
   assertTrue(bypassed.contains("\"repos\":[]"), "no repository credential")
   val vault = encodeCanonical(runObject(facts("bypassed", "full", rows(row("[\"GITHUB_TOKEN\"]", "vault", "[]", "")), true), 0))
   assertTrue(vault.contains("\"repos\":\"unknown\""), "a vault token's reach is not known")
+  val pat = encodeCanonical(runObject(facts("bypassed", "full", rows(row("[\"GH_TOKEN\"]", "none", "[]", "")), true), 0))
+  assertTrue(pat.contains("\"repos\":\"unknown\""), "a vault GitHub token under another name is not \"no repositories\"")
+  val requested = encodeCanonical(runObject(facts("bypassed", "full", rows(row("[\"GITHUB_PAT\"]", "request_secret", "[]", "")), true), 0))
+  assertTrue(requested.contains("\"repos\":\"unknown\""), "nor a requested one")
+  val both = rows(row("[\"GITHUB_TOKEN\",\"GH_TOKEN\"]", "app_token", "[\"acme/web\"]", ""))
+  assertTrue(encodeCanonical(runObject(facts("bypassed", "full", both, true), 0)).contains("\"repos\":\"unknown\""), "nor one beside the App token")
   val proxied = encodeCanonical(runObject(
     facts("bypassed", "full", rows(row("[\"ANTHROPIC_API_KEY\",\"CLOUD_AGENTS_CALLBACK_TOKEN\"]", "none", "[]", "org_proxy")), true), 0))
   assertTrue(proxied.contains("\"credentialNames\":[\"CLOUD_AGENTS_CALLBACK_TOKEN\"]"), "scope-only model keys are not delivered")
@@ -181,6 +192,7 @@ test "live PG: a run's facts come from its own posture, grants and decisions" {
   assertTrue(f.decisionsKnown, "counts known")
   assertEqual(toString(f.approved), "3", "two allowed and one approved, not the earlier run's")
   assertEqual(toString(f.denied), "2", "one denied and one timed out")
+  assertEqual(toString(f.promptDecisions), "3", "only the decided permission prompts")
   assertEqual(toString(f.grants.count), "1", "this run's grant")
 
   val other = factsOf(session, 3, sc)

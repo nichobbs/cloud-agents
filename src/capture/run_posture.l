@@ -13,6 +13,7 @@ package CloudAgents.RunPosture
 import Std.Core
 import Std.Collections
 import CloudAgents.OrgModelSelection
+import CloudAgents.RunnerCredentials
 import Testamur.CheckpointFormat.Model
 import Testamur.CheckpointFormat.Canon
 
@@ -23,9 +24,10 @@ val maxListLength = 100
 /// The oversight mode a run can honestly claim, decided from what its container is
 /// about to receive (E2). Codex, Gemini and Antigravity are started with their
 /// approval-bypass flags. Claude is `prompted` only when the permission-prompt
-/// tool is wired up (a callback token, not an observer) and `delegate-task`, which
-/// starts children with bypass flags, is limited to nothing. Anything else is
-/// `unknown`.
+/// tool is wired up (a callback token, not an observer), `delegate-task`, which
+/// starts children with bypass flags, is limited to nothing, and nothing else of
+/// the run's runs code unprompted (a profile setup script, trusted repository MCP
+/// servers). Anything else is `unknown`.
 pub func oversightMode(harness: in String, envs: in slice[String]): String {
   if hasEnv(envs, "CLOUD_AGENTS_OBSERVER=1") {
     return "unknown"
@@ -40,6 +42,11 @@ pub func oversightMode(harness: in String, envs: in slice[String]): String {
   for e in envs {
     if e.startsWith("CLOUD_AGENTS_CALLBACK_TOKEN=") and e.length > "CLOUD_AGENTS_CALLBACK_TOKEN=".length {
       hasToken = true
+    }
+  }
+  for e in envs {
+    if e.startsWith("CLOUD_AGENTS_SETUP_SCRIPT_B64=") or e == "CLOUD_AGENTS_TRUST_REPO_MCP=1" {
+      return "unknown"
     }
   }
   if hasToken and hasEnv(envs, "CLOUD_AGENTS_DELEGATE_ALLOW=none:") {
@@ -58,10 +65,14 @@ func hasEnv(envs: in slice[String], entry: in String): Bool {
 }
 
 /// The network policy the container really gets (E1): `none` whenever it is started
-/// with no egress network, else the effective policy.
+/// with no egress network, else the effective policy. A `restricted` run attached to
+/// one of Docker's own networks is not restricted, so it is recorded as `full`.
 pub func recordedNetwork(effectivePolicy: in String, networkMode: in String): String {
   if networkMode == "none" or effectivePolicy == "none" {
     return "none"
+  }
+  if networkMode == "default" or networkMode == "bridge" or networkMode == "host" or networkMode.startsWith("container:") {
+    return "full"
   }
   if effectivePolicy == "restricted" or effectivePolicy == "full" {
     return effectivePolicy
@@ -88,6 +99,9 @@ pub record RunFacts {
   pub decisionsKnown: Bool
   pub approved: Int
   pub denied: Int
+  /// The decisions that were permission prompts (`approved` and `denied` also count
+  /// secret requests, whose tool call is prompted too and must not be counted twice).
+  pub promptDecisions: Int
 }
 
 /// The number of `tool_use` steps among the captured objects.
@@ -174,13 +188,37 @@ func unionOf(grants: in List[RunGrantRow], repos: in Bool): Option[List[String]]
   return Some(value = acc)
 }
 
-// The App token's repositories (E4): unknown once any row delivered a vault token,
-// whose reach the runner does not know; empty when no repository credential was given.
+// Whether a row hands the container a GitHub credential other than the App token:
+// any GitHub-looking name (a vault PAT under `GH_TOKEN`, a requested secret).
+func otherGitHubCredential(g: in RunGrantRow): Bool {
+  val names = match stringArray(g.credentialNames) {
+    case Some(n) -> n
+    case None -> return true
+  }
+  val appToken = g.repoSource == "app_token" or g.repoSource == "app_token_renewal" or g.repoSource == "platform_token"
+  var i = 0
+  while i < names.count {
+    val name = names[i]
+    if CloudAgents.RunnerCredentials.isGitHubCredentialName(name) and
+      not (appToken and name == CloudAgents.RunnerCredentials.repoCredentialName) {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
+// The App token's repositories (E4): unknown once the run held any other GitHub
+// credential, whose reach the runner does not know; empty when it held none.
 func repositories(grants: in List[RunGrantRow]): Option[List[String]] {
   var i = 0
   while i < grants.count {
     val source = grants[i].repoSource
-    if source != "app_token" and source != "app_token_renewal" and source != "none" and source != "request_secret" {
+    if source != "app_token" and source != "app_token_renewal" and source != "platform_token" and source != "none" and
+      source != "request_secret" {
+      return None
+    }
+    if otherGitHubCredential(grants[i]) {
       return None
     }
     i = i + 1
@@ -257,7 +295,7 @@ pub func runObject(facts: in RunFacts, toolUses: in Int): JsonValue {
   oversight.add(ent("denied", if facts.decisionsKnown { count(facts.denied) } else { unknown() }))
   var auto = unknown()
   if mode == "prompted" and facts.decisionsKnown {
-    val rest = toolUses - facts.approved - facts.denied
+    val rest = toolUses - facts.promptDecisions
     auto = count(if rest < 0 { 0 } else { rest })
   }
   oversight.add(ent("autoAllowed", auto))

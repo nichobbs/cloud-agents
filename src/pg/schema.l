@@ -1384,7 +1384,8 @@ func runPostureStatements(): slice[String] {
       "run_seq integer NOT NULL, " +
       "tenant_id text NOT NULL CHECK (tenant_id <> ''), " +
       "network_policy text NOT NULL CHECK (network_policy IN ('none', 'restricted', 'full')), " +
-      "oversight_mode text NOT NULL CHECK (oversight_mode IN ('prompted', 'bypassed', 'unknown')))",
+      "oversight_mode text NOT NULL CHECK (oversight_mode IN ('prompted', 'bypassed', 'unknown')), " +
+      "started_at timestamptz NOT NULL)",
     "CREATE INDEX run_postures_session ON public.run_postures (tenant_id, session_id, run_seq)",
     "REVOKE ALL ON public.run_postures FROM PUBLIC",
     "GRANT SELECT, INSERT ON public.run_postures TO cloudagents_app"

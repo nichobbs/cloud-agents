@@ -338,16 +338,21 @@ not verified, and anything the runner does not hold is `"unknown"`.
 |---|---|
 | `ref` | `<session id>/<run number>` |
 | `scope.network` | `run_postures` (migration 0035), written at run start: `none` if the container gets no egress network |
-| `oversight.mode` | `run_postures`: `bypassed` for codex, gemini and antigravity; `prompted` for claude only with the permission-prompt tool and delegation limited to nothing; otherwise `unknown` |
+| `oversight.mode` | `run_postures`: `bypassed` for codex, gemini and antigravity; `prompted` for claude only with the permission-prompt tool, delegation limited to nothing, no setup script and no trusted repository MCP servers; otherwise `unknown` |
 | `oversight.approved` / `denied` | `permission_requests` and `secret_requests` created since the run started (timed out counts as denied) |
-| `oversight.autoAllowed` | captured tool uses minus those, only when `prompted` |
-| `scope.repos`, `scope.credentialNames` | the run's `run_credential_grants` rows (a vault token's repositories are unknown) |
+| `oversight.autoAllowed` | captured tool uses minus the permission prompts (not the secret requests, whose tool call is already a prompt), only when `prompted` |
+| `scope.repos`, `scope.credentialNames` | the run's `run_credential_grants` rows (not handoff pushes); `repos` is unknown once the run held any GitHub credential besides the App token |
 | `control.cancellable` | `true` |
 | everything else | `unknown` |
 
-Known limits: `prompted` is decided from what the container is given at start. An allow-list in the repository or the
-home volume can still auto-allow calls (they show in `autoAllowed`), and an allow-always rule counts as an approval.
-Delegation is unlimited unless a profile turns it off, so most claude runs report `unknown`.
+Known limits:
+
+- **Claude runs are in practice always `unknown`.** A profile cannot turn delegation off (`delegateAllow` accepts only
+  harness names, and empty means no limit), so `none:` occurs only for a deleted profile or a failed read.
+- `prompted` is decided from what the container is given at start. Settings persisted on the home volume (a permissive
+  `defaultMode`, allow lists, hooks) and allow lists in the repository can still run calls unprompted.
+- `credentialNames` is what this run was given. A login persisted on the home volume by an earlier run is not listed.
+- An allow-always rule counts as an approval.
 
 ## 7. Test strategy
 

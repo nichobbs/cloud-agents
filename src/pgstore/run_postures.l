@@ -15,6 +15,7 @@ import CloudAgents.Pg
 import CloudAgents.Db
 import CloudAgents.PgStore
 import CloudAgents.PgStore.CredentialGrants
+import CloudAgents.Repository.Types
 import CloudAgents.RunPosture
 
 /// Record how one run was started. Its own committed connection, like the grant.
@@ -25,11 +26,14 @@ pub func record(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val params: slice[String] = [sessionId, toString(runSeq), tenantId, networkPolicy, oversightMode]
+  // `started_at` is the application clock, as the request rows' `created_at` is.
+  val params: slice[String] = [
+    sessionId, toString(runSeq), tenantId, networkPolicy, oversightMode, CloudAgents.Repository.Types.nowMillis()
+  ]
   CloudAgents.PgStore.ex(
     u,
-    "INSERT INTO run_postures (session_id, run_seq, tenant_id, network_policy, oversight_mode) " +
-      "VALUES (@p0, @p1::integer, @p2, @p3, @p4)",
+    "INSERT INTO run_postures (session_id, run_seq, tenant_id, network_policy, oversight_mode, started_at) " +
+      "VALUES (@p0, @p1::integer, @p2, @p3, @p4, " + CloudAgents.Pg.msIn(5) + ")",
     params
   )?
   CloudAgents.PgStore.commit(u)?
@@ -59,7 +63,8 @@ pub func factsFor(
   val all = CloudAgents.PgStore.CredentialGrants.listForSession(sessionId, sc.tenantId)?
   val grants: List[CloudAgents.RunPosture.RunGrantRow] = newList()
   for g in all {
-    if g.runSeq == runSeq {
+    // A handoff push's credential never reaches the agent's container.
+    if g.runSeq == runSeq and g.repoSource != "handoff_push" {
       grants.add(CloudAgents.RunPosture.RunGrantRow(
         credentialNames = g.credentialNames, repoSource = g.repoSource, appRepos = g.appRepos, modelSource = g.modelSource))
     }
@@ -75,7 +80,7 @@ pub func factsFor(
   val postureParams: slice[String] = [sessionId, sc.tenantId, toString(runSeq)]
   val postures = CloudAgents.PgStore.q(
     unscoped,
-    "SELECT network_policy, oversight_mode, occurred_at::text AS occurred_at FROM run_postures " +
+    "SELECT network_policy, oversight_mode, started_at::text AS started_at FROM run_postures " +
       "WHERE session_id = @p0 AND tenant_id = @p1 AND run_seq = @p2::integer ORDER BY id DESC LIMIT 1",
     postureParams
   )?
@@ -83,11 +88,12 @@ pub func factsFor(
   if postures.length > 0 {
     network = CloudAgents.PgStore.col(postures[0], "network_policy")
     mode = CloudAgents.PgStore.col(postures[0], "oversight_mode")
-    startedAt = CloudAgents.PgStore.col(postures[0], "occurred_at")
+    startedAt = CloudAgents.PgStore.col(postures[0], "started_at")
   }
 
   var approved = 0
   var denied = 0
+  var prompts = 0
   if startedAt.length > 0 {
     val u = CloudAgents.PgStore.open(sc)?
     defer {
@@ -97,19 +103,22 @@ pub func factsFor(
     val rows = CloudAgents.PgStore.q(
       u,
       "SELECT count(*) FILTER (WHERE d.status IN ('allowed', 'approved'))::text AS approved, " +
-        "count(*) FILTER (WHERE d.status IN ('denied', 'timed_out'))::text AS denied FROM (" +
-        "SELECT status FROM permission_requests WHERE session_id = @p0 AND created_at >= @p1::timestamptz " +
-        "UNION ALL SELECT status FROM secret_requests WHERE session_id = @p0 AND created_at >= @p1::timestamptz) d",
+        "count(*) FILTER (WHERE d.status IN ('denied', 'timed_out'))::text AS denied, " +
+        "count(*) FILTER (WHERE d.prompt AND d.status <> 'pending')::text AS prompts FROM (" +
+        "SELECT status, true AS prompt FROM permission_requests WHERE session_id = @p0 AND created_at >= @p1::timestamptz " +
+        "UNION ALL SELECT status, false FROM secret_requests WHERE session_id = @p0 AND created_at >= @p1::timestamptz) d",
       params
     )?
     CloudAgents.PgStore.commit(u)?
     if rows.length > 0 {
       approved = toInt(CloudAgents.PgStore.col(rows[0], "approved"))
       denied = toInt(CloudAgents.PgStore.col(rows[0], "denied"))
+      prompts = toInt(CloudAgents.PgStore.col(rows[0], "prompts"))
     }
   }
 
   return Ok(value = CloudAgents.RunPosture.RunFacts(
     runRef = sessionId + "/" + toString(runSeq), harness = harness, networkPolicy = network, oversightMode = mode,
-    grants = grants, decisionsKnown = startedAt.length > 0, approved = approved, denied = denied))
+    grants = grants, decisionsKnown = startedAt.length > 0, approved = approved, denied = denied,
+    promptDecisions = prompts))
 }
