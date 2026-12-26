@@ -41,6 +41,25 @@ class CollectorTests(unittest.TestCase):
     def hosts(self):
         return [r["host"] for b in self.sent for r in b["lines"]]
 
+    def test_revoked_credentials_are_written_and_confirmed_only_if_the_proxy_reads_them(self):
+        revoked = os.path.join(self.dir.name, "revoked-dir")
+        os.mkdir(revoked)
+
+        def send(body):
+            self.sent.append(body)
+            return {"ok": True, "through": "2026-12-26T10:00:00.000000Z", "revoked": RUN + " junk"}
+
+        self.write(line("a.com"))
+        c = collector.Collector(self.log, self.state, send, clock=lambda: 1800000001, revoked_dir=revoked)
+        c.step()
+        with open(os.path.join(revoked, "revoked")) as f:
+            self.assertEqual(f.read(), "# through 2026-12-26T10:00:00.000000Z\n" + RUN + "\n")
+        c.step()
+        self.assertEqual(self.sent[-1]["appliedThrough"], "", "no marker: the proxy may not read it")
+        open(os.path.join(revoked, "proxy-enforces"), "w").close()
+        c.step()
+        self.assertEqual(self.sent[-1]["appliedThrough"], "2026-12-26T10:00:00.000000Z")
+
     def test_only_verified_runs_are_sent_and_partial_lines_wait(self):
         self.write(line("a.com") + line("b.com", run="-") + "ts=junk\n" + line("c.com")[:20])
         c = self.make()

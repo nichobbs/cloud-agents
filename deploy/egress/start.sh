@@ -33,7 +33,7 @@ else
 auth_param basic program /usr/bin/perl /etc/squid/run-auth.pl
 auth_param basic children 10 startup=2 idle=2
 auth_param basic casesensitive on
-auth_param basic credentialsttl 5 minutes
+auth_param basic credentialsttl 1 second
 auth_param basic realm egress
 acl egress_run proxy_auth REQUIRED
 http_access deny !egress_run
@@ -41,6 +41,19 @@ CONF
     echo "egress-proxy: per-run proxy authentication is ON"
 fi
 chmod 644 "$auth"
+
+# Revocation (docs/egress-policy.md "Revocation"): the collector writes the list here. The marker
+# says this proxy reads it; without it the collector confirms nothing.
+revdir=/var/lib/egress-revoked
+if [ -d "$revdir" ]; then
+    chmod 1777 "$revdir"
+    if [ -n "$secret" ]; then
+        : >"$revdir/proxy-enforces"
+        chmod 644 "$revdir/proxy-enforces"
+    else
+        rm -f "$revdir/proxy-enforces"
+    fi
+fi
 
 # The collector's copy of the log (docs/egress-policy.md "Collection"): only when its volume is mounted,
 # and only lines that name a verified run, so refused credentials cannot fill the disk. Rotated by size:

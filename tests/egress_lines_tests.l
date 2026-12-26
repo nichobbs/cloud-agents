@@ -74,3 +74,11 @@ test "a malformed envelope is refused" {
   }
   assertTrue(not isTimestamp("2026-02-29T00:00:00Z"), "not a leap year")
 }
+
+test "appliedThrough is the exact form the API wrote, else nothing" {
+  val head = "{\"batch\":\"3f0c2b1e-aaaa-bbbb-cccc-1234567890ab\",\"readThrough\":\"\",\"gap\":false,\"lines\":[],"
+  val good = match decodeBatch(head + "\"appliedThrough\":\"2026-12-26T10:00:00.000001Z\"}") { case Ok(x) -> x; case Err(m) -> panic(m) }
+  assertEqual(good.appliedThrough, "2026-12-26T10:00:00.000001Z", "kept")
+  val bad = match decodeBatch(head + "\"appliedThrough\":\"infinity\"}") { case Ok(x) -> x; case Err(m) -> panic(m) }
+  assertEqual(bad.appliedThrough, "", "dropped")
+}

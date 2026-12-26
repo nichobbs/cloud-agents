@@ -153,3 +153,12 @@ pub func credentialEnvs(
     case None -> Err("CLOUD_AGENTS_EGRESS_PROXY must be a URL with no user part for egress authentication")
   }
 }
+
+/// The user name `credentialEnvs` gives a container started at `nowSeconds`, `None` when it
+/// gives none.
+pub func issuedRef(secret: in String, proxyUrl: in String, sessionId: in String, runSeq: in Int, nowSeconds: in Long): Option[String] {
+  if not isUsableSecret(secret) or proxyUrl.length == 0 {
+    return None
+  }
+  return runRef(sessionId, runSeq, nowSeconds + lifetimeSeconds.toLong())
+}

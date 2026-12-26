@@ -116,7 +116,14 @@ pub func handle(authHeader: in String, body: in String): Web.Response {
     case Err(msg) -> return Web.errorResponse(Web.badRequest(msg))
   }
   return match apply(batch) {
-    case Ok(_) -> Web.json(200, "{\"ok\":true}")
+    case Ok(_) -> match Store.revocations(batch.appliedThrough) {
+      // Refs and the time are letters, digits, punctuation and spaces: nothing to escape.
+      case Ok(list) -> Web.json(200, "{\"ok\":true,\"through\":\"" + list.through + "\",\"revoked\":\"" + list.refs + "\"}")
+      case Err(e) -> {
+        println("WARNING: egress revocations not read: " + CloudAgents.Db.dbErrorMessage(e))
+        Web.errorResponse(Web.internalError("database unavailable"))
+      }
+    }
     case Err(msg) -> {
       println("WARNING: an egress batch was not stored: " + msg)
       Web.errorResponse(Web.internalError("database unavailable"))
