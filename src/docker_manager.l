@@ -27,6 +27,7 @@ import CloudAgents.WebSessionHandlers
 import CloudAgents.Audit
 import CloudAgents.SecurityEvents
 import CloudAgents.Repository
+import CloudAgents.EgressAuth
 import CloudAgents.RunnerEnv
 import CloudAgents.SessionStore
 import CloudAgents.Streaming
@@ -681,6 +682,14 @@ pub async func createRunnerContainer(
     case Ok(Some(n)) -> n
     case Ok(None) -> -1
     case Err(e) -> return Err(error = "could not determine the run's number, so its credential grant was not recorded and the run was not started: " + CloudAgents.Db.dbErrorMessage(e))
+  }
+  // Name this run to the egress proxy (CloudAgents.EgressAuth), so its destinations are attributable.
+  match CloudAgents.EgressAuth.credentialEnvs(
+    envs, CloudAgents.EgressAuth.configuredSecret(), CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), sessionId,
+    grantRunSeq, CloudAgents.Repository.nowMillisLong() / 1000i64,
+  ) {
+    case Ok(withRun) -> envs = withRun
+    case Err(msg) -> return Err(error = msg)
   }
   if orgPlan.applies {
     // Mint the per-run proxy token, then record the grant (model_source = org_proxy), in that order; a grant that cannot
@@ -2257,6 +2266,14 @@ pub func runPushContainer(
   while pi < proxyEnv.length {
     envs = envs.append(proxyEnv[pi])
     pi = pi + 1
+  }
+  // A push is not a numbered run (-1); it still has to authenticate to the proxy.
+  match CloudAgents.EgressAuth.credentialEnvs(
+    envs, CloudAgents.EgressAuth.configuredSecret(), CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), sessionId,
+    -1, CloudAgents.Repository.nowMillisLong() / 1000i64,
+  ) {
+    case Ok(withRun) -> envs = withRun
+    case Err(msg) -> return Err(error = msg)
   }
   val dnsServers = CloudAgents.NetworkPolicy.runnerDnsServers(policy)
   val cell = ResultCell(isSuccess = false, output = "", error = "")

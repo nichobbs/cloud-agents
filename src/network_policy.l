@@ -214,6 +214,15 @@ pub func noProxyList(callbackUrl: in String, proxyUrl: in String, extra: in Stri
   return joined
 }
 
+/// The egress proxy URL a container of this policy is pointed at, "" when it gets none.
+pub func proxyUrlForPolicy(policyRaw: in String): String {
+  if effectivePolicy(policyRaw) != "restricted" {
+    return ""
+  }
+  val proxy = Env.GetEnvironmentVariable("CLOUD_AGENTS_EGRESS_PROXY")
+  return if DotNetString.IsNullOrEmpty(proxy) { "" } else { proxy }
+}
+
 /// Proxy env vars for the 'restricted' network policy: point the container at
 /// the egress proxy named by CLOUD_AGENTS_EGRESS_PROXY, if configured, with a
 /// NO_PROXY that keeps the callback API direct, and NODE_USE_ENV_PROXY=1 so Node's
@@ -224,11 +233,8 @@ pub func noProxyList(callbackUrl: in String, proxyUrl: in String, extra: in Stri
 /// configured the container gets no proxy vars.
 pub func proxyEnvForPolicy(policyRaw: in String): slice[String] {
   val empty: slice[String] = []
-  if effectivePolicy(policyRaw) != "restricted" {
-    return empty
-  }
-  val proxy = Env.GetEnvironmentVariable("CLOUD_AGENTS_EGRESS_PROXY")
-  if DotNetString.IsNullOrEmpty(proxy) {
+  val proxy = proxyUrlForPolicy(policyRaw)
+  if proxy.length == 0 {
     return empty
   }
   var extra = Env.GetEnvironmentVariable("CLOUD_AGENTS_EGRESS_NO_PROXY")
