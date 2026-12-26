@@ -225,6 +225,27 @@ Without the secret, `src` is the only link to a session: while a runner is alive
 `docker network inspect cloud-agents-egress` lists each member's address and container id, to join on
 `sessions.container_id`.
 
+## Collection
+
+With the secret above and `CLOUD_AGENTS_EGRESS_COLLECTOR_TOKEN` set, what each run connected to is stored
+by the API:
+
+- squid writes a second copy of the lines of verified runs to the `egress_log` volume (at most five old files
+  of about 20 MB).
+- `egress-collector` (`deploy/egress-collector/`, standard-library Python) reads it and posts batches to
+  `POST /api/maintenance/egress-lines`, which takes only the collector's token and is never served by the
+  public listener. It is on an internal network with the API and nothing else.
+- Delivery is at least once and a batch is applied once per tenant. If log data is lost the collector says so.
+- The API stores counts per run, host, port and decision (`egress_contacts`, row-level security per tenant).
+  A host the platform would refuse is stored as `invalid-host.invalid`. Past 1000 refused destinations in a
+  run (5000 allowed) the rest are counted as `egress-overflow.invalid`.
+
+Limits: a tunnel is logged when it closes, so a warm container's open connection appears later; a proxy
+killed outright loses its open tunnels; a permitted request that failed (status 5xx) is counted apart.
+
+Only the forward proxy is covered: the model proxy, the registry proxy, the callback gateway and
+`CLOUD_AGENTS_EGRESS_NO_PROXY` hosts do not pass through it, and `full` runs have no log.
+
 ## Upgrading
 
 - **Behaviour change.** Sessions with no profile used to have unrestricted internet.

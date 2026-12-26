@@ -220,7 +220,7 @@ test "migration 0028 is recorded once, 0030 has since become the latest; its two
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0035_run_postures", "0035 is the latest migration")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0036_egress_contacts", "0036 is the latest migration")
   assertEqual(ownerScalar("SELECT count(*)::text AS v FROM public.schema_migrations WHERE version = '0028_model_caps'"), "1", "0028 once")
   for name in ["run_credential_grants_org_proxy_user", "run_credential_grants_org_proxy_tenant"] {
     assertEqual(

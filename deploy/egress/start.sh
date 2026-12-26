@@ -42,6 +42,38 @@ CONF
 fi
 chmod 644 "$auth"
 
+# The collector's copy of the log (docs/egress-policy.md "Collection"): only when its volume is mounted,
+# and only lines that name a verified run, so refused credentials cannot fill the disk. Rotated by size:
+# at most five old files of about 20 MB.
+filelog=/run/egress-file-log.conf
+logdir=/var/log/egress
+if [ -d "$logdir" ]; then
+    chown proxy "$logdir"
+    chmod 755 "$logdir"
+    cat >"$filelog" <<CONF
+# World-readable: the collector runs as another user and mounts the volume read-only.
+umask 022
+logfile_rotate 5
+# ONE access_log per file: two directives on one path are rotated twice, and squid then keeps writing
+# into a renamed file. The collector reads allow or deny from the result code.
+logformat egress_collect ts=%{%Y-%m-%dT%H:%M:%SZ}tg run=%{egress_run}note host=%>rd port=%>rP result=%Ss status=%>Hs bytes=%<st sent=%>st
+# Only lines the helper vouched for: anyone can fill a log with requests that name no run.
+acl verified_run note egress_run
+access_log stdio:$logdir/access.log rotate=5 logformat=egress_collect verified_run !unauthenticated
+CONF
+    (
+        while sleep "${EGRESS_LOG_CHECK_SECONDS:-5}"; do
+            size=$(stat -c %s "$logdir/access.log" 2>/dev/null || echo 0)
+            if [ "$size" -gt "${EGRESS_LOG_MAX_BYTES:-20971520}" ]; then
+                squid -k rotate -f /etc/squid/squid.conf || true
+            fi
+        done
+    ) &
+else
+    echo "# no /var/log/egress volume: no file copy of the log" >"$filelog"
+fi
+chmod 644 "$filelog"
+
 # squid drops to the unprivileged `proxy` user, which cannot open the container's stdout pipe: hand the
 # pipe to it first. The access log goes to stdout (docker compose logs egress-proxy).
 chown proxy /dev/stdout

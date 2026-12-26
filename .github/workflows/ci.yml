@@ -246,8 +246,12 @@ jobs:
       # to end against a fake daemon. Standard library only; the live checks against a real dockerd are the
       # docker-proxy job in docker-build-ci.yml.
       - name: Test the Docker proxy
-        run: python3 -m unittest test_policy test_proxy
         working-directory: deploy/docker-proxy
+        run: python3 -m unittest test_policy test_proxy
+
+      - name: Egress log collector tests
+        working-directory: deploy/egress-collector
+        run: timeout 120 python3 -m unittest test_collector
 
       # docker/github-credential-helper.sh (git's credential helper in every runner: renews the run's GitHub
       # App token through the callback endpoint, falls back to GITHUB_TOKEN). Fake endpoint, no Docker.

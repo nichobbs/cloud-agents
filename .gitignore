@@ -24,3 +24,4 @@ docker/extra-ca-certs/*.cer
 # live MCP callback token into a git-tracked opencode.json.
 /.cloud-agents/
 /opencode.json
+__pycache__/
