@@ -89,7 +89,7 @@ pub func migrations(): slice[PgMigration] {
 }
 
 pub func latestVersion(): String {
-  return "0034_ledger_detected"
+  return "0035_egress_contacts"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
