@@ -83,12 +83,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0030_tenant_ingress_keys", statements = tenantIngressKeyStatements()),
     PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements()),
     PgMigration(version = "0032_platform_token_grants", statements = platformTokenGrantStatements()),
-    PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements())
+    PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements()),
+    PgMigration(version = "0035_run_postures", statements = runPostureStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0034_ledger_detected"
+  return "0035_run_postures"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1369,6 +1370,25 @@ func platformTokenGrantStatements(): slice[String] {
     "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_app_fallback_check",
     "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_app_fallback_check " +
       "CHECK (app_fallback IN ('', 'not_configured', 'no_installation', 'repos_not_covered', 'platform_unavailable'))"
+  ]
+}
+
+/// Migration 0035 (testamur#375): how each run was STARTED (network policy and oversight mode), for the
+/// `run` object of its provenance ingest. Its own table rather than columns on `run_credential_grants`,
+/// which gets further rows during a run (renewals, `request_secret`). Global and append-only like it.
+func runPostureStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.run_postures (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " +
+      "occurred_at timestamptz NOT NULL DEFAULT now(), " +
+      "session_id text NOT NULL CHECK (session_id <> ''), " +
+      "run_seq integer NOT NULL, " +
+      "tenant_id text NOT NULL CHECK (tenant_id <> ''), " +
+      "network_policy text NOT NULL CHECK (network_policy IN ('none', 'restricted', 'full')), " +
+      "oversight_mode text NOT NULL CHECK (oversight_mode IN ('prompted', 'bypassed', 'unknown')), " +
+      "started_at timestamptz NOT NULL)",
+    "CREATE INDEX run_postures_session ON public.run_postures (tenant_id, session_id, run_seq)",
+    "REVOKE ALL ON public.run_postures FROM PUBLIC",
+    "GRANT SELECT, INSERT ON public.run_postures TO cloudagents_app"
   ]
 }
 

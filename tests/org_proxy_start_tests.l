@@ -234,7 +234,7 @@ test "migration 0030 is the latest" {
   if not live() {
     return
   }
-  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0034_ledger_detected", "latest")
+  assertEqual(CloudAgents.Pg.Schema.latestVersion(), "0035_run_postures", "latest")
 }
 
 test "a token is minted without the flag by default and with it when asked, and both show in the list" {
