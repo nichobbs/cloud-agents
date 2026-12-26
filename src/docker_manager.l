@@ -28,6 +28,9 @@ import CloudAgents.Audit
 import CloudAgents.SecurityEvents
 import CloudAgents.Repository
 import CloudAgents.EgressAuth
+import CloudAgents.EgressReport
+import CloudAgents.EgressReports
+import CloudAgents.PgStore.Egress
 import CloudAgents.RunnerEnv
 import CloudAgents.SessionStore
 import CloudAgents.Streaming
@@ -635,12 +638,14 @@ pub async func createRunnerContainer(
   // not a vault credential, so a profile's grants do not govern it, and it is recorded in the run's grant. A stored
   // key that cannot be read refuses the run: starting it without the proxy would quietly lose the protection the
   // tenant asked for. An observer runs no package manager and a `none` run cannot reach the proxy.
+  var registryProxied = false
   val ingressUrl = CloudAgents.IngressRegistry.configuredUrl()
   if ingressUrl.length > 0 and not isObserver and CloudAgents.NetworkPolicy.effectivePolicy(policy) != "none" {
     match CloudAgents.Repository.tenantIngressKey(routeScope) {
       case Ok(Some(ingressKey)) -> {
         if CloudAgents.IngressRegistry.isValidKey(ingressKey) {
           envs = CloudAgents.IngressRegistry.withRegistry(envs, ingressUrl, ingressKey)
+          registryProxied = true
           deliveredNames = deliveredNames.append(CloudAgents.IngressRegistry.keyEnvName)
         } else {
           return Err(error = "the organisation's ingress key is not usable, so the run was not started; set it again")
@@ -690,6 +695,22 @@ pub async func createRunnerContainer(
   ) {
     case Ok(withRun) -> envs = withRun
     case Err(msg) -> return Err(error = msg)
+  }
+  // Remember the run, so what it connected to is reported however it ends (CloudAgents.EgressReports).
+  if grantRunSeq >= 0 and CloudAgents.EgressReports.destination() != None {
+    val effective = CloudAgents.NetworkPolicy.effectivePolicy(policy)
+    val otherPaths = orgPlan.applies or registryProxied or
+      Std.Environment.getVarOrDefault("CLOUD_AGENTS_EGRESS_NO_PROXY", "").length > 0
+    match CloudAgents.PgStore.Egress.recordRunStart(
+      routeScope,
+      CloudAgents.EgressReport.ReportRun(
+        sessionId = sessionId, runSeq = grantRunSeq, harness = harness, repoUrl = repoUrl, policy = effective,
+        otherPaths = otherPaths, startedAt = "",
+      ),
+    ) {
+      case Ok(_) -> ()
+      case Err(e) -> return Err(error = "the run could not be recorded for egress reporting, so it was not started: " + CloudAgents.Db.dbErrorMessage(e))
+    }
   }
   if orgPlan.applies {
     // Mint the per-run proxy token, then record the grant (model_source = org_proxy), in that order; a grant that cannot

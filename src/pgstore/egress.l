@@ -11,6 +11,7 @@ import CloudAgents.Pg
 import CloudAgents.PgStore
 import CloudAgents.Scope
 import CloudAgents.EgressLines
+import CloudAgents.EgressReport
 
 /// Distinct destinations kept per run before further ones are folded into `overflowHost`.
 /// Allowed destinations have their own, far larger, bound: a run that floods refused junk
@@ -51,7 +52,7 @@ val upsert = "INSERT INTO egress_contacts AS c (session_id, run_seq, host, port,
   "AND (n.decision = 'allow') = (@p4 = 'allow')) < @p7::integer " +
   "ON CONFLICT (tenant_id, session_id, run_seq, host, port, decision) DO UPDATE SET attempts = c.attempts + 1, " +
   "bytes = c.bytes + excluded.bytes, first_at = LEAST(c.first_at, excluded.first_at), " +
-  "last_at = GREATEST(c.last_at, excluded.last_at) RETURNING 1 AS ok"
+  "last_at = GREATEST(c.last_at, excluded.last_at), updated_at = now() RETURNING 1 AS ok"
 
 /// Add one tenant's lines of a batch, once: a batch name already recorded for this tenant
 /// changes nothing. Returns whether the batch was new.
@@ -118,4 +119,192 @@ pub func pruneBatches(sc: in CloudAgents.Pg.TenantScope): Result[Unit, CloudAgen
   val rows = CloudAgents.PgStore.q(u, "DELETE FROM egress_batches WHERE received_at < now() - interval '1 day' RETURNING 1 AS ok", none)?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = ())
+}
+
+/// Note a run that started, so its connections are reported however it ends.
+pub func recordRunStart(sc: in CloudAgents.Pg.TenantScope, run: in CloudAgents.EgressReport.ReportRun): Result[Unit, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val params: slice[String] = [
+    run.sessionId, toString(run.runSeq), sc.userId, run.harness, run.repoUrl, run.policy, if run.otherPaths { "1" } else { "0" }
+  ]
+  val rows = CloudAgents.PgStore.q(
+    u,
+    "INSERT INTO egress_runs (session_id, run_seq, user_id, harness, repo_url, policy, other_paths) " +
+      "VALUES (@p0, @p1::integer, @p2, @p3, @p4, @p5, @p6 = '1') ON CONFLICT (tenant_id, session_id, run_seq) " +
+      "DO NOTHING RETURNING 1 AS ok",
+    params,
+  )?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = ())
+}
+
+/// A run whose report is due.
+pub record DueReport {
+  pub owner: CloudAgents.Scope.TenantScope
+  pub sessionId: String
+  pub runSeq: Int
+}
+
+/// Lease up to `limit` due reports, in every tenant.
+pub func claimDueReports(limit: in Int): Result[List[DueReport], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(
+    u,
+    "SELECT tenant_id, session_id, run_seq::text AS run_seq, user_id FROM public.claim_egress_reports(@p0::integer, 120)",
+    [toString(limit)],
+  )?
+  CloudAgents.PgStore.commit(u)?
+  val acc: List[DueReport] = newList()
+  var i = 0
+  while i < rows.length {
+    acc.add(
+      DueReport(
+        owner = CloudAgents.Scope.TenantScope(
+          tenantId = CloudAgents.PgStore.col(rows[i], "tenant_id"), userId = CloudAgents.PgStore.col(rows[i], "user_id")
+        ),
+        sessionId = CloudAgents.PgStore.col(rows[i], "session_id"),
+        runSeq = digitsOf(CloudAgents.PgStore.col(rows[i], "run_seq"))
+      )
+    )
+    i = i + 1
+  }
+  return Ok(value = acc)
+}
+
+func digitsOf(s: in String): Int {
+  var acc = 0
+  var i = 0
+  while i < s.length {
+    acc = acc * 10 + (s.codeUnitAt(i) - 48)
+    i = i + 1
+  }
+  return acc
+}
+
+/// What one report is built from. `readAt` is the database time the rows were read, recorded
+/// as the send time so that lines arriving after it cause another send.
+pub record ReportData {
+  pub run: CloudAgents.EgressReport.ReportRun
+  pub contacts: List[CloudAgents.EgressReport.Contact]
+  pub readPastEnd: Bool
+  pub lostData: Bool
+  pub outboxId: String
+  pub readAt: String
+}
+
+val utc = "'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'"
+
+pub func loadReport(due: in DueReport): Result[Option[ReportData], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(due.owner)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val key: slice[String] = [due.sessionId, toString(due.runSeq)]
+  val heads = CloudAgents.PgStore.q(
+    u,
+    "SELECT r.harness, r.repo_url, r.policy, CASE WHEN r.other_paths THEN '1' ELSE '0' END AS other_paths, " +
+      "to_char(r.started_at AT TIME ZONE 'UTC', " + utc + ") AS started_at, r.outbox_id, now()::text AS read_at, " +
+      "CASE WHEN EXISTS (SELECT 1 FROM egress_collector c WHERE c.read_through > r.ended_at + interval '5 seconds') " +
+      "THEN '1' ELSE '0' END AS past_end, " +
+      "CASE WHEN EXISTS (SELECT 1 FROM egress_collector c WHERE c.gap_at >= r.started_at) THEN '1' ELSE '0' END AS lost " +
+      "FROM egress_runs r WHERE r.session_id = @p0 AND r.run_seq = @p1::integer",
+    key,
+  )?
+  if heads.length == 0 {
+    return Ok(value = None)
+  }
+  // Allowed first: only the first 1000 are sent.
+  val rows = CloudAgents.PgStore.q(
+    u,
+    "SELECT host, port::text AS port, decision, attempts::text AS attempts, bytes::text AS bytes, " +
+      "to_char(first_at AT TIME ZONE 'UTC', " + utc + ") AS first_at, " +
+      "to_char(last_at AT TIME ZONE 'UTC', " + utc + ") AS last_at FROM egress_contacts " +
+      "WHERE session_id = @p0 AND run_seq = @p1::integer " +
+      "ORDER BY (decision = 'allow') DESC, attempts DESC, host, port, decision LIMIT 1001",
+    key,
+  )?
+  CloudAgents.PgStore.commit(u)?
+  val contacts: List[CloudAgents.EgressReport.Contact] = newList()
+  var i = 0
+  while i < rows.length {
+    contacts.add(
+      CloudAgents.EgressReport.Contact(
+        host = CloudAgents.PgStore.col(rows[i], "host"),
+        port = CloudAgents.PgStore.col(rows[i], "port"),
+        decision = CloudAgents.PgStore.col(rows[i], "decision"),
+        attempts = CloudAgents.PgStore.col(rows[i], "attempts"),
+        bytes = CloudAgents.PgStore.col(rows[i], "bytes"),
+        firstAt = CloudAgents.PgStore.col(rows[i], "first_at"),
+        lastAt = CloudAgents.PgStore.col(rows[i], "last_at")
+      )
+    )
+    i = i + 1
+  }
+  val h = heads[0]
+  return Ok(
+    value = Some(
+      ReportData(
+        run = CloudAgents.EgressReport.ReportRun(
+          sessionId = due.sessionId,
+          runSeq = due.runSeq,
+          harness = CloudAgents.PgStore.col(h, "harness"),
+          repoUrl = CloudAgents.PgStore.col(h, "repo_url"),
+          policy = CloudAgents.PgStore.col(h, "policy"),
+          otherPaths = CloudAgents.PgStore.col(h, "other_paths") == "1",
+          startedAt = CloudAgents.PgStore.col(h, "started_at")
+        ),
+        contacts = contacts,
+        readPastEnd = CloudAgents.PgStore.col(h, "past_end") == "1",
+        lostData = CloudAgents.PgStore.col(h, "lost") == "1",
+        outboxId = CloudAgents.PgStore.col(h, "outbox_id"),
+        readAt = CloudAgents.PgStore.col(h, "read_at")
+      )
+    )
+  )
+}
+
+pub func markReported(due: in DueReport, readAt: in String, outboxId: in String): Result[Unit, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(due.owner)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val params: slice[String] = [due.sessionId, toString(due.runSeq), readAt, outboxId]
+  val rows = CloudAgents.PgStore.q(
+    u,
+    "UPDATE egress_runs SET sent_at = @p2::timestamptz, outbox_id = @p3, claimed_until = NULL " +
+      "WHERE session_id = @p0 AND run_seq = @p1::integer RETURNING 1 AS ok",
+    params,
+  )?
+  // Reported runs are kept 30 days, in case late lines change them.
+  val none: slice[String] = []
+  val gone = CloudAgents.PgStore.q(
+    u,
+    "WITH r AS (DELETE FROM egress_runs WHERE sent_at < now() - interval '30 days' RETURNING session_id, run_seq) " +
+      "DELETE FROM egress_contacts c USING r WHERE c.session_id = r.session_id AND c.run_seq = r.run_seq RETURNING 1 AS ok",
+    none,
+  )?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = ())
+}
+
+/// Whether the outbox row is neither delivered nor given up.
+pub func outboxPending(sc: in CloudAgents.Pg.TenantScope, outboxId: in String): Result[Bool, CloudAgents.Db.DbError] {
+  if outboxId.length == 0 {
+    return Ok(value = false)
+  }
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(
+    u, "SELECT 1 AS ok FROM graph_ingest_outbox WHERE id = @p0 AND delivered_at IS NULL AND given_up_at IS NULL", [outboxId]
+  )?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = rows.length > 0)
 }

@@ -84,12 +84,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements()),
     PgMigration(version = "0032_platform_token_grants", statements = platformTokenGrantStatements()),
     PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements()),
-    PgMigration(version = "0035_egress_contacts", statements = egressContactStatements())
+    PgMigration(version = "0035_egress_contacts", statements = egressContactStatements()),
+    PgMigration(version = "0036_egress_reports", statements = egressReportStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0035_egress_contacts"
+  return "0036_egress_reports"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1422,6 +1423,58 @@ func egressContactStatements(): slice[String] {
         "GRANT EXECUTE ON FUNCTION public.egress_session_scope(text) TO cloudagents_app",
         "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
         "ALTER FUNCTION public.egress_session_scope(text) OWNER TO cloudagents_claimer",
+        "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
+      ]
+    ]
+  )
+}
+
+/// Migration 0036: the runs whose connections are reported to the platform (docs/egress-policy.md
+/// "Reporting"). A row is written when a run starts, so every outcome is reported; `ended_at` is
+/// set by `claim_egress_reports` once the session is no longer running that run. The claim (owned
+/// by the claimer) returns runs whose report is due: ended and the log read past the end (or 15
+/// minutes gone by), or reported already and more lines have arrived since.
+func egressReportStatements(): slice[String] {
+  return concat(
+    [
+      tenantTable(
+        "egress_runs",
+        "session_id text NOT NULL, run_seq integer NOT NULL, user_id text NOT NULL, harness text NOT NULL, " +
+          "repo_url text NOT NULL, policy text NOT NULL CHECK (policy IN ('restricted', 'none', 'full')), " +
+          "other_paths boolean NOT NULL, started_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, " +
+          "sent_at timestamptz, outbox_id text NOT NULL DEFAULT '', claimed_until timestamptz, " +
+          "PRIMARY KEY (tenant_id, session_id, run_seq)"
+      ),
+      claimerPolicies("egress_runs"),
+      [
+        "ALTER TABLE public.egress_contacts ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now()",
+        "CREATE POLICY claimer_select ON public.egress_contacts FOR SELECT TO cloudagents_claimer USING (true)",
+        "GRANT SELECT (tenant_id, session_id, run_seq, updated_at) ON public.egress_contacts TO cloudagents_claimer",
+        "GRANT SELECT ON public.egress_collector TO cloudagents_claimer",
+        "GRANT SELECT (run_seq) ON public.sessions TO cloudagents_claimer",
+        "GRANT SELECT (tenant_id, session_id, run_seq, user_id, ended_at, sent_at, claimed_until), " +
+          "UPDATE (ended_at, claimed_until) ON public.egress_runs TO cloudagents_claimer",
+        "CREATE FUNCTION public.claim_egress_reports(p_limit integer, p_lease_seconds integer) " +
+          "RETURNS TABLE (tenant_id text, session_id text, run_seq integer, user_id text) " +
+          "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "UPDATE public.egress_runs AS r SET ended_at = now() WHERE r.ended_at IS NULL AND NOT EXISTS (" +
+          "SELECT 1 FROM public.sessions AS s WHERE s.tenant_id = r.tenant_id AND s.id = r.session_id " +
+          "AND s.status = 'RUNNING' AND s.run_seq <= r.run_seq); " +
+          "UPDATE public.egress_runs AS r SET claimed_until = now() + make_interval(secs => p_lease_seconds) " +
+          "FROM (SELECT q.tenant_id, q.session_id, q.run_seq FROM public.egress_runs AS q " +
+          "WHERE q.ended_at IS NOT NULL AND (q.claimed_until IS NULL OR q.claimed_until < now()) AND (" +
+          "(q.sent_at IS NULL AND (q.ended_at < now() - interval '15 minutes' OR EXISTS (" +
+          "SELECT 1 FROM public.egress_collector AS c WHERE c.read_through > q.ended_at + interval '5 seconds'))) " +
+          "OR (q.sent_at IS NOT NULL AND EXISTS (SELECT 1 FROM public.egress_contacts AS e " +
+          "WHERE e.tenant_id = q.tenant_id AND e.session_id = q.session_id AND e.run_seq = q.run_seq " +
+          "AND e.updated_at > q.sent_at))) ORDER BY q.ended_at LIMIT LEAST(GREATEST(p_limit, 0), 100) " +
+          "FOR UPDATE SKIP LOCKED) AS d " +
+          "WHERE r.tenant_id = d.tenant_id AND r.session_id = d.session_id AND r.run_seq = d.run_seq " +
+          "RETURNING r.tenant_id, r.session_id, r.run_seq, r.user_id $fn$",
+        "REVOKE ALL ON FUNCTION public.claim_egress_reports(integer, integer) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION public.claim_egress_reports(integer, integer) TO cloudagents_app",
+        "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
+        "ALTER FUNCTION public.claim_egress_reports(integer, integer) OWNER TO cloudagents_claimer",
         "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
       ]
     ]
