@@ -142,6 +142,12 @@ pub func sha256Hex(s: in String): String {
   return toHexLower(sha256(encGetBytes(utf8(), s)))
 }
 
+/// Lowercase hex HMAC-SHA256 of `message` under `key`, both as UTF-8. Used for the
+/// per-run egress proxy credential, which `deploy/egress/run-auth.pl` recomputes.
+pub func hmacSha256Hex(key: in String, message: in String): String {
+  return toHexLower(hmacHashData(encGetBytes(utf8(), key), encGetBytes(utf8(), message)))
+}
+
 /// Constant-time equality of two base64 strings (the two 44-char MAC tags).
 /// Comparing the base64 encodings sidesteps byte-slice indexing (which needs
 /// Nat indices, and Int.toNat() is broken at runtime — see

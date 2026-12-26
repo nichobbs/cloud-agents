@@ -62,10 +62,12 @@ if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
   exit 2
 fi
 
-# start_proxy <CLOUD_AGENTS_NPM_PROXY_ONLY>: the proxy with the compose files' own entrypoint and mounts.
+# start_proxy <CLOUD_AGENTS_NPM_PROXY_ONLY> [CLOUD_AGENTS_EGRESS_AUTH_SECRET]: the proxy with the compose files' own entrypoint and mounts.
 start_proxy() {
   docker run -d --name "$PROXY_CTR" --network "$NET_INTERNAL" --network-alias egress-proxy \
     -e CLOUD_AGENTS_NPM_PROXY_ONLY="$1" \
+    -e CLOUD_AGENTS_EGRESS_AUTH_SECRET="${2:-}" \
+    -v "$REPO_ROOT/deploy/egress/run-auth.pl:/etc/squid/run-auth.pl:ro" \
     -v "$REPO_ROOT/deploy/egress/squid.conf:/etc/squid/squid.conf:ro" \
     -v "$REPO_ROOT/deploy/egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro" \
     -v "$REPO_ROOT/deploy/egress/start.sh:/etc/squid/start.sh:ro" \
@@ -167,6 +169,13 @@ refused() {
 
 echo "mode=$MODE network=$NET_INTERNAL proxy=$PROXY_URL image=$SQUID_IMAGE"
 
+# A live stack with per-run authentication on refuses a client with no credential, so mint one.
+if [ "$MODE" = live ] && [ -n "${CLOUD_AGENTS_EGRESS_AUTH_SECRET:-}" ]; then
+  LIVE_REF="r1.check-egress.-1.$(($(date +%s) + 900))"
+  LIVE_MAC="$(printf '%s' "cloudagents-egress:v1:$LIVE_REF" | openssl dgst -sha256 -hmac "$CLOUD_AGENTS_EGRESS_AUTH_SECRET" | sed 's/^.* //')"
+  PROXY_URL="${PROXY_URL%%://*}://$LIVE_REF:$LIVE_MAC@${PROXY_URL#*://}"
+fi
+
 # Positive control: a peer on the network answers with NO proxy. Without this the
 # "unreachable" assertions below could pass on a broken client or network.
 if [ "$(client -sS --noproxy '*' --max-time 8 http://egress-check-peer:8080/ 2>/dev/null)" = "peer-ok" ]; then
@@ -229,7 +238,7 @@ if [ "$MODE" = standalone ]; then
   LOG="$(docker logs "$PROXY_CTR" 2>&1)"
   DENIED_HOST="$(printf '%s' "$DENIED_URL" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')"
   ALLOWED_HOST="$(printf '%s' "$ALLOWED_URL" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')"
-  echo "$LOG" | grep -q "decision=deny src=[0-9.]* .*host=$DENIED_HOST " && pass "log: deny line for $DENIED_HOST with a source address" || fail "log: no deny line for $DENIED_HOST"
+  echo "$LOG" | grep -q "decision=deny src=[0-9.]* run=- .*host=$DENIED_HOST " && pass "log: deny line for $DENIED_HOST with a source address" || fail "log: no deny line for $DENIED_HOST"
   echo "$LOG" | grep -q "decision=deny src=[0-9.]* .*host=1.1.1.1 " && pass "log: deny line for the bare IP" || fail "log: no deny line for the bare IP"
   if [ "${OFFLINE:-0}" != "1" ]; then
     echo "$LOG" | grep -q "decision=allow src=[0-9.]* .*host=$ALLOWED_HOST " && pass "log: allow line for $ALLOWED_HOST with a source address" || fail "log: no allow line for $ALLOWED_HOST"
@@ -256,6 +265,56 @@ if [ "$MODE" = standalone ]; then
     CODE="$(client -sS -o /dev/null -w '%{http_code}' --max-time 20 "$ALLOWED_URL" 2>"$ERR")"
     if [ -n "$CODE" ] && [ "$CODE" != "000" ]; then pass "npm proxy only: $ALLOWED_URL still reached"; else fail "npm proxy only: $ALLOWED_URL NOT reachable: $(cat "$ERR")"; fi
   fi
+fi
+
+# 8. Per-run authentication (docs/egress-policy.md "Attribution"): without a valid credential every
+# request is refused with 407; with one, the log names the run, for allowed and denied destinations.
+if [ "$MODE" = standalone ]; then
+  SECRET="check-egress-secret-0123456789abcdef"
+  docker rm -f "$PROXY_CTR" >/dev/null 2>&1
+  start_proxy "" "$SECRET"
+  REF="r1.11111111-1111-1111-1111-111111111111.3.$(($(date +%s) + 600))"
+  OTHER="r1.22222222-2222-2222-2222-222222222222.1.$(($(date +%s) + 600))"
+  OLD="r1.11111111-1111-1111-1111-111111111111.3.1000000000"
+  # The same function CloudAgents.EgressAuth.password computes.
+  mac() { printf '%s' "cloudagents-egress:v1:$1" | openssl dgst -sha256 -hmac "$SECRET" | sed 's/^.* //'; }
+  unauthorised() {
+    local label="$1" proxy="$2"
+    client -sS -o /dev/null --max-time 20 -x "$proxy" "$DENIED_URL" 2>"$ERR"
+    local rc=$?
+    if [ "$rc" != 0 ] && grep -q "407" "$ERR"; then pass "$label (proxy 407)"; else fail "$label: curl exit $rc: $(cat "$ERR")"; fi
+  }
+  unauthorised "no credential refused" "http://egress-proxy:3128"
+  unauthorised "wrong password refused" "http://$REF:$(mac "$OTHER")@egress-proxy:3128"
+  unauthorised "another run's password refused" "http://$OTHER:$(mac "$REF")@egress-proxy:3128"
+  unauthorised "expired credential refused" "http://$OLD:$(mac "$OLD")@egress-proxy:3128"
+  client -sS -o /dev/null --max-time 20 -x "http://$REF:$(mac "$REF")@egress-proxy:3128" "$DENIED_URL" 2>"$ERR"
+  grep -q "403" "$ERR" && pass "with a credential a denied host is still refused (403)" || fail "with a credential: $(cat "$ERR")"
+  client -sS -o /dev/null --max-time 20 -x "http://$REF:$(mac "$REF")@egress-proxy:3128" "${DENIED_URL%/}:8443/" 2>"$ERR"
+  if [ "${OFFLINE:-0}" != "1" ]; then
+    CODE="$(client -sS -o /dev/null -w '%{http_code}' --max-time 20 -x "http://$REF:$(mac "$REF")@egress-proxy:3128" "$ALLOWED_URL" 2>"$ERR")"
+    if [ -n "$CODE" ] && [ "$CODE" != "000" ]; then pass "with a credential $ALLOWED_URL is reached"; else fail "with a credential $ALLOWED_URL NOT reached: $(cat "$ERR")"; fi
+  fi
+  # A forwarded request stays attributed whatever the origin answers, and a wrong password for a
+  # user squid has cached names no run. Needs the internet (a real origin that answers an error).
+  client -sS -o /dev/null --max-time 20 -x "http://$REF:wrong@egress-proxy:3128" "$DENIED_URL" 2>/dev/null
+  if [ "${OFFLINE:-0}" != "1" ]; then
+    client -sS -o /dev/null --max-time 20 -x "http://$REF:$(mac "$REF")@egress-proxy:3128" -X BOGUS http://github.com/ 2>/dev/null
+  fi
+  sleep 1
+  LOG="$(docker logs "$PROXY_CTR" 2>&1)"
+  echo "$LOG" | grep "status=407" | grep -q "run=r1" && fail "log: a 407 refusal names a run" || pass "log: no 407 refusal names a run"
+  if [ "${OFFLINE:-0}" != "1" ]; then
+    echo "$LOG" | grep "method=BOGUS" | grep -q "run=$REF " && pass "log: a forwarded request with an error status keeps its run" || fail "log: an origin error status dropped the run"
+  fi
+  DENIED_HOST="$(printf '%s' "$DENIED_URL" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')"
+  echo "$LOG" | grep -q "decision=deny src=[0-9.]* run=$REF .*host=$DENIED_HOST port=443 " && pass "log: the denied host names the run" || fail "log: no deny line naming the run"
+  echo "$LOG" | grep -q "decision=deny src=[0-9.]* run=$REF .*host=$DENIED_HOST port=8443 " && pass "log: a refused port names the run too" || fail "log: the refused port is not attributed"
+  if [ "${OFFLINE:-0}" != "1" ]; then
+    echo "$LOG" | grep -q "decision=allow src=[0-9.]* run=$REF " && pass "log: the allowed host names the run" || fail "log: no allow line naming the run"
+  fi
+  echo "$LOG" | grep -q "run=$OTHER" && fail "log: a refused credential was recorded as that run" || pass "log: a refused credential names no run"
+  echo "$LOG" | grep -q "$(mac "$REF")" && fail "log: the password appears in the log" || pass "log: no password in the log"
 fi
 
 if [ "$FAILS" -gt 0 ]; then

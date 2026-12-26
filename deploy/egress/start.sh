@@ -17,6 +17,31 @@ else
 fi
 chmod 644 "$rules"
 
+# CLOUD_AGENTS_EGRESS_AUTH_SECRET (docs/egress-policy.md "Attribution"): set, every request needs the
+# run's credential and is logged with the run; unset, no authentication. The API applies the same
+# rule (CloudAgents.EgressAuth.isUsableSecret). An unusable value stops the proxy, never turns it off.
+auth=/run/egress-auth.conf
+secret="${CLOUD_AGENTS_EGRESS_AUTH_SECRET:-}"
+if [ -z "$secret" ]; then
+    echo "# CLOUD_AGENTS_EGRESS_AUTH_SECRET is unset: no proxy authentication" >"$auth"
+else
+    if [ "${#secret}" -lt 32 ] || [ "${#secret}" -gt 256 ] || printf '%s' "$secret" | LC_ALL=C grep -q '[^!-~]'; then
+        echo "egress-proxy: CLOUD_AGENTS_EGRESS_AUTH_SECRET must be 32 to 256 printable characters with no spaces" >&2
+        exit 1
+    fi
+    cat >"$auth" <<'CONF'
+auth_param basic program /usr/bin/perl /etc/squid/run-auth.pl
+auth_param basic children 10 startup=2 idle=2
+auth_param basic casesensitive on
+auth_param basic credentialsttl 5 minutes
+auth_param basic realm egress
+acl egress_run proxy_auth REQUIRED
+http_access deny !egress_run
+CONF
+    echo "egress-proxy: per-run proxy authentication is ON"
+fi
+chmod 644 "$auth"
+
 # squid drops to the unprivileged `proxy` user, which cannot open the container's stdout pipe: hand the
 # pipe to it first. The access log goes to stdout (docker compose logs egress-proxy).
 chown proxy /dev/stdout

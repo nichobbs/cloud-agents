@@ -107,6 +107,9 @@ services:
       - CLOUD_AGENTS_NPM_PROXY_ONLY=${CLOUD_AGENTS_NPM_PROXY_ONLY:-}
       # Extra hosts restricted containers reach directly instead of through the proxy.
       - CLOUD_AGENTS_EGRESS_NO_PROXY=${CLOUD_AGENTS_EGRESS_NO_PROXY:-}
+      # Per-run egress proxy credential (docs/egress-policy.md "Attribution"): optional, shared
+      # with egress-proxy below. 32 to 256 characters.
+      - CLOUD_AGENTS_EGRESS_AUTH_SECRET=${CLOUD_AGENTS_EGRESS_AUTH_SECRET:-}
       # Where the runner containers (on the internal network) reach the API for the MCP
       # callbacks: the callback-only gateway below, NOT the API itself (which is not on
       # that network). It also goes into the containers' NO_PROXY.
@@ -495,8 +498,10 @@ services:
     entrypoint: ["sh", "/etc/squid/start.sh"]
     environment:
       - CLOUD_AGENTS_NPM_PROXY_ONLY=${CLOUD_AGENTS_NPM_PROXY_ONLY:-}
+      - CLOUD_AGENTS_EGRESS_AUTH_SECRET=${CLOUD_AGENTS_EGRESS_AUTH_SECRET:-}
     volumes:
       - ./deploy/egress/start.sh:/etc/squid/start.sh:ro
+      - ./deploy/egress/run-auth.pl:/etc/squid/run-auth.pl:ro
       - ./deploy/egress/squid.conf:/etc/squid/squid.conf:ro
       - ./deploy/egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
     networks:

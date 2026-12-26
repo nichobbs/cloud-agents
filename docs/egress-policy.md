@@ -184,8 +184,8 @@ entrypoint hands `/dev/stdout` to the unprivileged squid user), so
 is capped at 5 files of 10 MB:
 
 ```
-ts=2026-12-03T10:15:02Z decision=allow src=172.20.0.5 method=CONNECT host=api.github.com port=443 status=200 result=TCP_TUNNEL bytes=4812
-ts=2026-12-03T10:15:09Z decision=deny src=172.20.0.5 method=CONNECT host=example.com port=443 status=403 result=TCP_DENIED bytes=0
+ts=2026-12-03T10:15:02Z decision=allow src=172.20.0.5 run=- method=CONNECT host=api.github.com port=443 status=200 result=TCP_TUNNEL bytes=4812
+ts=2026-12-03T10:15:09Z decision=deny src=172.20.0.5 run=- method=CONNECT host=example.com port=443 status=403 result=TCP_DENIED bytes=0
 ```
 
 `decision` is `deny` exactly when an access rule refused the request (squid's
@@ -195,14 +195,35 @@ allowlist entry) is `invalid`. `src` is the container's address
 on the agent network. HTTPS destinations are the CONNECT target (the host and port,
 not the URL or the contents).
 
-**Mapping `src` to a session.** The API knows each session's container id
-(`sessions.container_id`). While a runner is alive,
-`docker network inspect cloud-agents-egress --format '{{range .Containers}}{{.IPv4Address}} {{.ID}} {{.Name}}{{"\n"}}{{end}}'`
-lists the address, container id and name of every member; join on the container id.
-The address is reused once the container is gone, so a later recorder should capture
-the pair at container start. This change does not add that to the API (it needs a
-container inspect call in the async Docker package, which the offline tests cannot
-exercise), so mapping is operational today.
+## Attribution
+
+With `CLOUD_AGENTS_EGRESS_AUTH_SECRET` set (32 to 256 printable characters, no spaces; for example
+`openssl rand -hex 32`), each restricted container's proxy URL carries a credential for that run, and `run=`
+in the log names it: `r1.<session id>.<run seq>.<expiry>` (`-1` for a hand-off push).
+
+```
+ts=2026-12-26T10:15:02Z decision=allow src=172.20.0.5 run=r1.<session>.3.1798365302 method=CONNECT host=api.github.com port=443 status=200 result=TCP_TUNNEL bytes=4812
+```
+
+- The password is `HMAC-SHA256(secret, "cloudagents-egress:v1:<user>")`. The API makes it
+  (`src/egress_auth.l`); the proxy checks it with `deploy/egress/run-auth.pl`. Neither needs the other or the
+  database, and a run cannot make another run's credential. It expires an hour after the run starts (squid
+  caches an accepted credential for 5 minutes).
+- A request without a valid credential is refused with 407, and that line always has `run=-`. `run=` is only
+  the note the helper sets on a credential it verified, so a rejected user name is never logged as a run, and an
+  origin's error status never removes one.
+- A run can read its own credential. One kept in the session's workspace and used by a later run of the same
+  session is logged as the earlier run.
+- Off (unset): no authentication and `run=-`. A value that is set but unusable stops the proxy, and the API
+  refuses restricted runs, rather than running unattributed.
+- Checked on 2026-12-26 that each sends the credential from the proxy URL: curl, git, npm, pip, Node's fetch
+  with `NODE_USE_ENV_PROXY`, and the Claude Code, Codex, Gemini, OpenCode and Antigravity CLIs (their
+  newest versions then, against a proxy that demands it). Java tools ignore these variables altogether, with
+  or without authentication.
+
+Without the secret, `src` is the only link to a session: while a runner is alive,
+`docker network inspect cloud-agents-egress` lists each member's address and container id, to join on
+`sessions.container_id`.
 
 ## Upgrading
 
