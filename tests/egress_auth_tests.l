@@ -54,6 +54,11 @@ test "credential envs: off without a secret, on with one, refused when unusable"
     }
     case Err(m) -> assertTrue(false, m)
   }
+  val bare: slice[String] = ["NO_PROXY=api"]
+  assertTrue(
+    match credentialEnvs(bare, secret, "http://egress-proxy:3128", sid, 1, 1000i64) { case Ok(_) -> false; case Err(_) -> true },
+    "nothing to carry the credential refuses the run"
+  )
   assertTrue(
     match credentialEnvs(envs, "short", "http://egress-proxy:3128", sid, 1, 1000i64) { case Ok(_) -> false; case Err(_) -> true },
     "a bad secret refuses the run"

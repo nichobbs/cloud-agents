@@ -112,6 +112,17 @@ pub func applyCredential(envs: in slice[String], proxyUrl: in String, credential
   return acc
 }
 
+func sameEnvs(a: in slice[String], b: in slice[String]): Bool {
+  var i = 0
+  while i < a.length {
+    if a[i] != b[i] {
+      return false
+    }
+    i = i + 1
+  }
+  return true
+}
+
 /// The envs a container gets: unchanged when authentication is off (no secret), with the
 /// run's credential when it is on. `Err` when it is on and a credential cannot be made:
 /// the proxy would refuse every request, so the run must not start.
@@ -130,7 +141,15 @@ pub func credentialEnvs(
     case None -> return Err("this session's id cannot be used in an egress credential")
   }
   return match withCredential(proxyUrl, ref, password(secret, ref)) {
-    case Some(url) -> Ok(applyCredential(envs, proxyUrl, url))
+    case Some(url) -> {
+      val withRun = applyCredential(envs, proxyUrl, url)
+      // No proxy variable to carry it: every request would be refused with no sign why.
+      if sameEnvs(envs, withRun) {
+        Err("no proxy variable of this container takes the egress credential")
+      } else {
+        Ok(withRun)
+      }
+    }
     case None -> Err("CLOUD_AGENTS_EGRESS_PROXY must be a URL with no user part for egress authentication")
   }
 }
