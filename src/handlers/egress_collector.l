@@ -82,7 +82,11 @@ pub func apply(batch: in CloudAgents.EgressLines.EgressBatch): Result[Unit, Stri
     }
     s = s + 1
   }
-  return match Store.recordProgress(batch.readThrough, batch.gap) {
+  // Lines of a session that no longer exists cannot be attributed: the record has a hole.
+  if unknown.count > 0 {
+    println("WARNING: egress lines of " + toString(unknown.count) + " unknown session(s) were dropped")
+  }
+  return match Store.recordProgress(batch.readThrough, batch.gap or unknown.count > 0) {
     case Ok(_) -> Ok(())
     case Err(e) -> Err(CloudAgents.Db.dbErrorMessage(e))
   }

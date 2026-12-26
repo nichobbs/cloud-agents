@@ -25,6 +25,7 @@ pub record EgressLine {
   pub port: Int
   pub bytes: Long
   pub at: String
+  pub failed: Bool
 }
 
 /// One batch from the collector. `readThrough` is "" when the read did not reach the end.
@@ -222,7 +223,8 @@ func lineOf(el: in JsonElement): Option[EgressLine] {
       host = host,
       port = if port >= 0i64 and port <= 65535i64 { port.toInt() } else { 0 },
       bytes = if size >= 0i64 and size <= 1000000000000000i64 { size } else { 0i64 },
-      at = at
+      at = at,
+      failed = match Std.Json.tryGetProperty(el, "failed") { case Some(v) -> Std.Json.valueKind(v) == 5; case None -> false }
     )
   )
 }

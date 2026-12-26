@@ -240,6 +240,9 @@ by the API:
   A host the platform would refuse is stored as `invalid-host.invalid`. Past 1000 refused destinations in a
   run (5000 allowed) the rest are counted as `egress-overflow.invalid`.
 
+Limits: a tunnel is logged when it closes, so a warm container's open connection appears later; a proxy
+killed outright loses its open tunnels; a permitted request that failed (status 5xx) is counted apart.
+
 Only the forward proxy is covered: the model proxy, the registry proxy, the callback gateway and
 `CLOUD_AGENTS_EGRESS_NO_PROXY` hosts do not pass through it, and `full` runs have no log.
 

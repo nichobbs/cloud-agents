@@ -1401,9 +1401,9 @@ func egressContactStatements(): slice[String] {
       tenantTable(
         "egress_contacts",
         "session_id text NOT NULL, run_seq integer NOT NULL, host text NOT NULL, port integer NOT NULL, " +
-          "decision text NOT NULL CHECK (decision IN ('allow', 'deny', 'invalid')), " +
+          "decision text NOT NULL CHECK (decision IN ('allow', 'deny', 'invalid')), failed boolean NOT NULL, " +
           "attempts bigint NOT NULL, bytes bigint NOT NULL, first_at timestamptz NOT NULL, last_at timestamptz NOT NULL, " +
-          "PRIMARY KEY (tenant_id, session_id, run_seq, host, port, decision)"
+          "PRIMARY KEY (tenant_id, session_id, run_seq, host, port, decision, failed)"
       ),
       tenantTable(
         "egress_batches",

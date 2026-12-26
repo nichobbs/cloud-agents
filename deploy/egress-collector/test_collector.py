@@ -110,6 +110,30 @@ class CollectorTests(unittest.TestCase):
         self.drain(c)
         self.assertTrue(any(b["gap"] for b in self.sent))
 
+    def test_a_reused_inode_is_not_mistaken_for_the_file_being_read(self):
+        self.write(line("a.com"))
+        c = self.make()
+        self.drain(c)
+        # Same inode, different file: rewritten in place.
+        with open(self.log, "r+") as f:
+            f.truncate(0)
+            f.write(line("b.com") + line("c.com") + line("d.com"))
+        self.drain(c)
+        self.assertEqual(self.hosts(), ["a.com", "b.com", "c.com", "d.com"])
+        self.assertTrue(any(b["gap"] for b in self.sent))
+
+    def test_a_fresh_start_reads_the_rotated_files_oldest_first(self):
+        self.write(line("a.com"), self.log + ".1")
+        self.write(line("b.com"), self.log + ".0")
+        self.write(line("c.com"))
+        self.drain(self.make())
+        self.assertEqual(self.hosts(), ["a.com", "b.com", "c.com"])
+
+    def test_failed_permitted_requests_are_marked(self):
+        self.write(line("a.com").replace("bytes=7", "bytes=7 status=503 sent=3"))
+        self.drain(self.make())
+        self.assertEqual((self.sent[0]["lines"][0]["failed"], self.sent[0]["lines"][0]["bytes"]), (True, 10))
+
     def test_heartbeat_carries_read_through_only_at_the_end(self):
         self.write("".join(line("h%d.com" % i) for i in range(3000)))
         c = self.make()
