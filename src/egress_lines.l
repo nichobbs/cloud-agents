@@ -34,6 +34,7 @@ pub record EgressBatch {
   pub readThrough: String
   pub gap: Bool
   pub lines: List[EgressLine]
+  pub applied: List[String]    // revoked refs the collector has written for the proxy
 }
 
 extern type IpAddr = "System.Net.IPAddress"
@@ -285,5 +286,23 @@ pub func decodeBatch(body: in String): Result[EgressBatch, String] {
       case None -> ()
     }
   }
-  return Ok(EgressBatch(batch = batch, readThrough = readThrough, gap = gap, lines = lines))
+  // The revoked refs the collector has written for the proxy.
+  val applied: List[String] = newList()
+  match Std.Json.tryGetProperty(root, "applied") {
+    case Some(v) -> if Std.Json.valueKind(v) == 2 {
+      var refs = Std.Json.enumerateArray(v)
+      while Std.Json.arrayMoveNext(refs) and applied.count < 1000 {
+        val item = Std.Json.arrayCurrent(refs)
+        if Std.Json.valueKind(item) == 3 {
+          val ref = Std.Json.getString(item)
+          match parseRunRef(ref) {
+            case Some(_) -> applied.add(ref)
+            case None -> ()
+          }
+        }
+      }
+    }
+    case None -> ()
+  }
+  return Ok(EgressBatch(batch = batch, readThrough = readThrough, gap = gap, lines = lines, applied = applied))
 }

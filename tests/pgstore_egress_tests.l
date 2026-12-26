@@ -8,6 +8,7 @@ import Std.Core
 import Std.Collections
 import Std.Environment
 import Std.Testing
+import Std.Time
 import Std.Uuid
 import Db as LyricDb
 import CloudAgents.Db
@@ -225,4 +226,67 @@ test "an ended run is claimed once the log is past it, merged per destination, a
       match Store.runScopeOf(sa) { case Ok(Some(s)) -> s.tenantId == a.tenantId; case _ -> false }, "owner kept on the run"
     )
   }
+}
+
+test "a credential is revoked when its run is over, confirmed by the collector, and only then a later run is clean" {
+  if live() {
+    val (a, sa) = seeded("revoke")
+    val ref = "r1." + sa + ".1.1900000000"
+    val push = "r1." + sa + ".-1.1900000000"
+    match Store.recordCredential(a, ref, "claude", sa, 1, 3600) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    match Store.recordCredential(a, push, "push", sa, -1, 3600) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    // The seeded session is not running, so run 1 is over; the push is until its container goes.
+    assertTrue(listOf(newList()).contains(ref), "revoked")
+    assertTrue(not listOf(newList()).contains(push), "a push is not revoked by the sweep")
+    match Store.revokeUnnumbered(sa) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    assertTrue(listOf(newList()).contains(push), "revoked with its container")
+    val later = CloudAgents.EgressReport.ReportRun(
+      sessionId = sa, runSeq = 2, harness = "claude", repoUrl = "https://github.com/acme/app", policy = "restricted",
+      otherPaths = false, startedAt = ""
+    )
+    match Store.recordRunStart(a, later) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    assertTrue(staleFor(a, sa), "run 1's credential not yet confirmed")
+    val applied: List[String] = newList()
+    applied.add(ref)
+    val again = listOf(applied)
+    assertTrue(again.contains(ref), "still listed until it expires")
+    // Confirmed only after run 2 started, so run 2 stays doubtful.
+    assertTrue(staleFor(a, sa), "confirmed too late for a run already started")
+  }
+}
+
+test "a credential confirmed revoked before a run starts does not count against it" {
+  if live() {
+    val (a, sa) = seeded("clean")
+    val ref = "r1." + sa + ".1.1900000000"
+    match Store.recordCredential(a, ref, "claude", sa, 1, 3600) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    val applied: List[String] = newList()
+    val first = listOf(applied)
+    applied.add(ref)
+    val second = listOf(applied)
+    Std.Time.sleepMillis(3000)
+    val run = CloudAgents.EgressReport.ReportRun(
+      sessionId = sa, runSeq = 2, harness = "claude", repoUrl = "https://github.com/acme/app", policy = "restricted",
+      otherPaths = false, startedAt = ""
+    )
+    match Store.recordRunStart(a, run) { case Ok(_) -> (); case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e)) }
+    assertTrue(not staleFor(a, sa), "clean")
+  }
+}
+
+func listOf(applied: in List[String]): List[String] {
+  return match Store.revocations(applied) {
+    case Ok(l) -> l
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+// What run 2's report says about lost data, which includes a usable stale credential.
+func staleFor(sc: in CloudAgents.Scope.TenantScope, sessionId: in String): Bool {
+  val data = match Store.loadReport(Store.DueReport(owner = sc, sessionId = sessionId, runSeq = 2)) {
+    case Ok(Some(d)) -> d
+    case Ok(None) -> panic("no run")
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  return data.lostData
 }

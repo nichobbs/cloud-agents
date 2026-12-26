@@ -207,13 +207,13 @@ ts=2026-12-26T10:15:02Z decision=allow src=172.20.0.5 run=r1.<session>.3.1798365
 
 - The password is `HMAC-SHA256(secret, "cloudagents-egress:v1:<user>")`. The API makes it
   (`src/egress_auth.l`); the proxy checks it with `deploy/egress/run-auth.pl`. Neither needs the other or the
-  database, and a run cannot make another run's credential. It expires an hour after the run starts (squid
-  caches an accepted credential for 5 minutes).
+  database, and a run cannot make another run's credential. It expires an hour after the run starts, or when
+  revoked ("Revocation" below).
 - A request without a valid credential is refused with 407, and that line always has `run=-`. `run=` is only
   the note the helper sets on a credential it verified, so a rejected user name is never logged as a run, and an
   origin's error status never removes one.
-- A run can read its own credential. One kept in the session's workspace and used by a later run of the same
-  session is logged as the earlier run.
+- A run can read its own credential, and could keep it in the workspace or the user's home volume for a later
+  run to use. Hence revocation.
 - Off (unset): no authentication and `run=-`. A value that is set but unusable stops the proxy, and the API
   refuses restricted runs, rather than running unattributed.
 - Checked on 2026-12-26 that each sends the credential from the proxy URL: curl, git, npm, pip, Node's fetch
@@ -243,6 +243,19 @@ by the API:
 Limits: a tunnel is logged when it closes, so a warm container's open connection appears later; a proxy
 killed outright loses its open tunnels; a permitted request that failed (status 5xx) is counted apart.
 
+## Revocation
+
+Each credential is recorded (`egress_credentials`) before its container is created. It is revoked when its run is
+over (the collector's next post), or, for a push or observer pass, when its container is removed. The API answers
+each collector post with the revoked, unexpired credentials; the collector writes them to the `egress_revoked`
+volume, where the proxy's helper reads them on every check (squid remembers an accepted one for a second). The
+next post says which the collector wrote, and only if the proxy left its `proxy-enforces` marker there does the
+API count them as revoked. A list the helper cannot read refuses everyone.
+
+A report is `complete` only if every other credential of the same user and harness was confirmed revoked before
+the run started. So a run is `partial` when another of that user's runs on the harness overlaps it, when it starts
+within about ten seconds of one ending, and for up to an hour after a run whenever the collector is not running.
+
 ## Reporting
 
 With attribution on and `CLOUDAGENTS_GRAPH_INGEST_URL` ending `/api/ingest`, each run is recorded when it starts
@@ -256,9 +269,8 @@ host was available to it, every destination fits and at least one was seen; othe
 are not reported. The report names the principal `agent:<harness>` and the repository as workspace; `sessionId` is
 empty. Userinfo, query and fragment are removed from the repository URL.
 
-What `complete` cannot see: a run's credential stays valid for an hour and the user's home volume persists, so an
-agent that saves it can have a later run's traffic logged under the earlier run; the later run shows as `partial`
-only if it uses no credential of its own. A tunnel still open when the proxy is killed is never logged.
+`complete` also needs the other credentials revoked ("Revocation" above). What it cannot see: a tunnel still open
+when the proxy is killed is never logged.
 
 Only the forward proxy is covered: the model proxy, the registry proxy, the callback gateway and
 `CLOUD_AGENTS_EGRESS_NO_PROXY` hosts do not pass through it, and `full` runs have no log.

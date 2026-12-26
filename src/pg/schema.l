@@ -86,12 +86,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements()),
     PgMigration(version = "0035_run_postures", statements = runPostureStatements()),
     PgMigration(version = "0036_egress_contacts", statements = egressContactStatements()),
-    PgMigration(version = "0037_egress_reports", statements = egressReportStatements())
+    PgMigration(version = "0037_egress_reports", statements = egressReportStatements()),
+    PgMigration(version = "0038_egress_credentials", statements = egressCredentialStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0037_egress_reports"
+  return "0038_egress_credentials"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1500,6 +1501,63 @@ func egressReportStatements(): slice[String] {
         "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
         "ALTER FUNCTION public.claim_egress_reports(integer, integer) OWNER TO cloudagents_claimer",
         "ALTER FUNCTION public.egress_run_scope(text) OWNER TO cloudagents_claimer",
+        "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
+      ]
+    ]
+  )
+}
+
+/// Migration 0038: every proxy credential handed to a container, so it can be revoked when the
+/// container's run ends (testamur#373, cloud-agents#1563). `egress_revocations` (called for the
+/// log collector) revokes numbered runs that are over, marks the ones the collector says it wrote
+/// to the proxy's list, and returns that list. `egress_stale_credential` answers, across tenants
+/// because a home volume is shared by a user and harness, whether another credential could still
+/// have been used during a run.
+func egressCredentialStatements(): slice[String] {
+  return concat(
+    [
+      tenantTable(
+        "egress_credentials",
+        "ref text NOT NULL CHECK (ref <> ''), user_id text NOT NULL, harness text NOT NULL, session_id text NOT NULL, " +
+          "run_seq integer NOT NULL, issued_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, " +
+          "revoked_at timestamptz, confirmed_at timestamptz, PRIMARY KEY (tenant_id, ref)"
+      ),
+      claimerPolicies("egress_credentials"),
+      [
+        "CREATE INDEX egress_credentials_user ON public.egress_credentials (user_id, harness, expires_at)",
+        "GRANT SELECT, UPDATE (revoked_at, confirmed_at) ON public.egress_credentials TO cloudagents_claimer",
+        "CREATE FUNCTION public.egress_revocations(p_applied text) RETURNS TABLE (ref text) " +
+          "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "UPDATE public.egress_credentials AS c SET revoked_at = now() WHERE c.revoked_at IS NULL " +
+          "AND c.run_seq >= 0 AND c.expires_at > now() AND NOT EXISTS (SELECT 1 FROM public.sessions AS s " +
+          "WHERE s.tenant_id = c.tenant_id AND s.id = c.session_id AND s.status = 'RUNNING' AND s.run_seq <= c.run_seq); " +
+          "UPDATE public.egress_credentials AS c SET confirmed_at = now() WHERE c.confirmed_at IS NULL " +
+          "AND c.revoked_at IS NOT NULL AND c.ref = ANY (string_to_array(p_applied, ',')); " +
+          "SELECT c.ref FROM public.egress_credentials AS c WHERE c.revoked_at IS NOT NULL AND c.expires_at > now() " +
+          "ORDER BY c.revoked_at DESC LIMIT 1000 $fn$",
+        // A push and an observer pass are not numbered runs: theirs end with their container.
+        "CREATE FUNCTION public.egress_revoke_unnumbered(p_session text) RETURNS void " +
+          "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "UPDATE public.egress_credentials AS c SET revoked_at = now() " +
+          "WHERE c.session_id = p_session AND c.run_seq = -1 AND c.revoked_at IS NULL $fn$",
+        "CREATE FUNCTION public.egress_stale_credential(p_user text, p_harness text, p_session text, " +
+          "p_run_seq integer, p_from timestamptz, p_to timestamptz) RETURNS boolean " +
+          "LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "SELECT EXISTS (SELECT 1 FROM public.egress_credentials AS c WHERE c.user_id = p_user " +
+          "AND c.harness = p_harness AND NOT (c.session_id = p_session AND c.run_seq = p_run_seq) " +
+          "AND c.issued_at < p_to AND c.expires_at > p_from " +
+          // Two seconds: the proxy may remember a verified credential for one.
+          "AND (c.confirmed_at IS NULL OR c.confirmed_at + interval '2 seconds' > p_from)) $fn$",
+        "REVOKE ALL ON FUNCTION public.egress_revocations(text) FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION public.egress_revoke_unnumbered(text) FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION public.egress_stale_credential(text, text, text, integer, timestamptz, timestamptz) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION public.egress_revocations(text) TO cloudagents_app",
+        "GRANT EXECUTE ON FUNCTION public.egress_revoke_unnumbered(text) TO cloudagents_app",
+        "GRANT EXECUTE ON FUNCTION public.egress_stale_credential(text, text, text, integer, timestamptz, timestamptz) TO cloudagents_app",
+        "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_revocations(text) OWNER TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_revoke_unnumbered(text) OWNER TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_stale_credential(text, text, text, integer, timestamptz, timestamptz) OWNER TO cloudagents_claimer",
         "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
       ]
     ]

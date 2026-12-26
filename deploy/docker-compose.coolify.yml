@@ -505,6 +505,7 @@ services:
     volumes:
       - egress_log:/var/log/egress:ro
       - egress_collector_state:/var/lib/egress-collector
+      - egress_revoked:/var/lib/egress-revoked
     networks:
       - egress_collect
     read_only: true
@@ -530,6 +531,7 @@ services:
       - ./deploy/egress/squid.conf:/etc/squid/squid.conf:ro
       - ./deploy/egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
       - egress_log:/var/log/egress
+      - egress_revoked:/var/lib/egress-revoked
     networks:
       - agent_egress
       - egress_out
@@ -689,6 +691,7 @@ networks:
 volumes:
   egress_log:
   egress_collector_state:
+  egress_revoked:
   user_data:
   pg_data:
   caddy_config:

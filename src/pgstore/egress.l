@@ -261,7 +261,10 @@ pub func loadReport(due: in DueReport): Result[Option[ReportData], CloudAgents.D
       "to_char(r.started_at AT TIME ZONE 'UTC', " + utc + ") AS started_at, r.outbox_id, now()::text AS read_at, r.revision::text AS revision, " +
       "CASE WHEN EXISTS (SELECT 1 FROM egress_collector c WHERE c.read_through > r.ended_at + interval '5 seconds') " +
       "THEN '1' ELSE '0' END AS past_end, " +
-      "CASE WHEN EXISTS (SELECT 1 FROM egress_collector c WHERE c.gap_at >= r.started_at) THEN '1' ELSE '0' END AS lost " +
+      "CASE WHEN EXISTS (SELECT 1 FROM egress_collector c WHERE c.gap_at >= r.started_at) " +
+      // Another run's credential may have been usable during this one (docs/egress-policy.md "Revocation").
+      "OR public.egress_stale_credential(r.user_id, r.harness, r.session_id, r.run_seq, r.started_at, " +
+      "COALESCE(r.ended_at, now())) THEN '1' ELSE '0' END AS lost " +
       "FROM egress_runs r WHERE r.session_id = @p0 AND r.run_seq = @p1::integer",
     key,
   )?
@@ -333,6 +336,9 @@ pub func markReported(due: in DueReport, data: in ReportData, outboxId: in Strin
       "WHERE session_id = @p0 AND run_seq = @p1::integer RETURNING 1 AS ok",
     params,
   )?
+  val expired = CloudAgents.PgStore.q(
+    u, "DELETE FROM egress_credentials WHERE expires_at < now() - interval '30 days' RETURNING 1 AS ok", emptyParams()
+  )?
   // Reported runs are kept 30 days, in case late lines change them.
   val none: slice[String] = []
   val gone = CloudAgents.PgStore.q(
@@ -381,4 +387,66 @@ pub func runScopeOf(sessionId: in String): Result[Option[CloudAgents.Scope.Tenan
       )
     )
   )
+}
+
+func emptyParams(): slice[String] {
+  val none: slice[String] = []
+  return none
+}
+
+/// Note a credential about to be given to a container, so it can be revoked. `ref` is its
+/// proxy user name.
+pub func recordCredential(
+  sc: in CloudAgents.Pg.TenantScope, ref: in String, harness: in String, sessionId: in String, runSeq: in Int,
+  lifetimeSeconds: in Int,
+): Result[Unit, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.open(sc)?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val params: slice[String] = [ref, sc.userId, harness, sessionId, toString(runSeq), toString(lifetimeSeconds)]
+  val rows = CloudAgents.PgStore.q(
+    u,
+    "INSERT INTO egress_credentials (ref, user_id, harness, session_id, run_seq, expires_at) " +
+      "VALUES (@p0, @p1, @p2, @p3, @p4::integer, now() + make_interval(secs => @p5::integer)) " +
+      "ON CONFLICT (tenant_id, ref) DO NOTHING RETURNING 1 AS ok",
+    params,
+  )?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = ())
+}
+
+/// Revoke the credentials of a session's pushes and observer passes: their container is gone.
+pub func revokeUnnumbered(sessionId: in String): Result[Unit, CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT 1 AS ok FROM public.egress_revoke_unnumbered(@p0)", [sessionId])?
+  CloudAgents.PgStore.commit(u)?
+  return Ok(value = ())
+}
+
+/// Revoke what has ended, mark `applied` (the refs the collector has written to the proxy's
+/// list) as confirmed, and return the list it should write.
+pub func revocations(applied: in List[String]): Result[List[String], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  var joined = ""
+  var i = 0
+  while i < applied.count {
+    joined = if i == 0 { applied[i] } else { joined + "," + applied[i] }
+    i = i + 1
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT ref FROM public.egress_revocations(@p0)", [joined])?
+  CloudAgents.PgStore.commit(u)?
+  val refs: List[String] = newList()
+  var r = 0
+  while r < rows.length {
+    refs.add(CloudAgents.PgStore.col(rows[r], "ref"))
+    r = r + 1
+  }
+  return Ok(value = refs)
 }

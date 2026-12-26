@@ -66,7 +66,8 @@ def now_iso(clock=time.time):
 
 
 class Collector:
-    def __init__(self, log_path, state_path, send, clock=time.time):
+    def __init__(self, log_path, state_path, send, clock=time.time, revoked_dir=None):
+        self.revoked_dir = revoked_dir
         self.log_path = log_path
         self.state_path = state_path
         self.send = send
@@ -85,6 +86,29 @@ class Collector:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, self.state_path)
+
+    def _applied(self):
+        """The revoked credentials the proxy is enforcing: what is on disk, if it reads it."""
+        if not self.revoked_dir or not os.path.exists(os.path.join(self.revoked_dir, "proxy-enforces")):
+            return []
+        try:
+            with open(os.path.join(self.revoked_dir, "revoked"), encoding="ascii") as f:
+                return f.read().split()
+        except FileNotFoundError:
+            return []
+
+    def _revoke(self, reply):
+        """Write the API's list for the proxy's helper."""
+        refs = (reply or {}).get("revoked")
+        if not self.revoked_dir or not os.path.isdir(self.revoked_dir) or not isinstance(refs, list):
+            return
+        path = os.path.join(self.revoked_dir, "revoked")
+        with open(path + ".tmp", "w", encoding="ascii") as f:
+            f.write("".join(r + "\n" for r in refs if isinstance(r, str) and RUN.match(r)))
+            f.flush()
+            os.fsync(f.fileno())
+            os.fchmod(f.fileno(), 0o644)
+        os.replace(path + ".tmp", path)
 
     def _paths(self):
         """Every log file there can be, newest first."""
@@ -188,8 +212,9 @@ class Collector:
             "readThrough": read_at if exhausted and newer is None else "",
             "gap": bool(st["gap"]),
             "lines": lines,
+            "applied": self._applied(),
         }
-        self.send(body)  # raises on failure: nothing below runs and the same batch is retried
+        self._revoke(self.send(body))  # raises on failure: the same batch is retried
         st["offset"], st["pending"], st["name"], st["gap"] = end, None, "", False
         self._save()
         return not exhausted or newer is not None
@@ -212,6 +237,7 @@ def http_sender(url, token):
         with opener.open(request, timeout=20) as response:
             if response.status != 200:
                 raise RuntimeError("API answered %d" % response.status)
+            return json.load(response)
 
     return send
 
@@ -226,6 +252,7 @@ def main():
         os.environ.get("EGRESS_LOG", "/var/log/egress/access.log"),
         os.environ.get("EGRESS_STATE", "/var/lib/egress-collector/state.json"),
         http_sender(os.environ.get("EGRESS_API_URL", "http://api:8080/api/maintenance/egress-lines"), token),
+        revoked_dir=os.environ.get("EGRESS_REVOKED_DIR", "/var/lib/egress-revoked"),
     )
     interval = float(os.environ.get("EGRESS_POLL_SECONDS", "5"))
     delay = interval

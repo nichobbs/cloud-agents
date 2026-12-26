@@ -315,6 +315,13 @@ if [ "$MODE" = standalone ]; then
   fi
   echo "$LOG" | grep -q "run=$OTHER" && fail "log: a refused credential was recorded as that run" || pass "log: a refused credential names no run"
   echo "$LOG" | grep -q "$(mac "$REF")" && fail "log: the password appears in the log" || pass "log: no password in the log"
+  # Revocation (docs/egress-policy.md "Revocation"): a listed credential is refused, the accepted-credential
+  # cache notwithstanding; others are not.
+  docker exec "$PROXY_CTR" sh -c "mkdir -p /var/lib/egress-revoked && echo '$REF' >/var/lib/egress-revoked/revoked && chmod 644 /var/lib/egress-revoked/revoked"
+  sleep 3
+  unauthorised "revoked credential refused" "http://$REF:$(mac "$REF")@egress-proxy:3128"
+  client -sS -o /dev/null --max-time 20 -x "http://$OTHER:$(mac "$OTHER")@egress-proxy:3128" "$DENIED_URL" 2>"$ERR"
+  grep -q "403" "$ERR" && pass "another credential still accepted" || fail "another credential refused: $(cat "$ERR")"
 fi
 
 if [ "$FAILS" -gt 0 ]; then

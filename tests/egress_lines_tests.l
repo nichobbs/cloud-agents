@@ -74,3 +74,11 @@ test "a malformed envelope is refused" {
   }
   assertTrue(not isTimestamp("2026-02-29T00:00:00Z"), "not a leap year")
 }
+
+test "applied refs are read, and anything else is ignored" {
+  val body = "{\"batch\":\"3f0c2b1e-aaaa-bbbb-cccc-1234567890ab\",\"readThrough\":\"\",\"gap\":false,\"lines\":[]," +
+    "\"applied\":[\"r1.abc.2.1900000000\",\"x'); --\",7]}"
+  val b = match decodeBatch(body) { case Ok(x) -> x; case Err(m) -> panic(m) }
+  assertEqual(toString(b.applied.count), "1", "one ref")
+  assertEqual(b.applied[0], "r1.abc.2.1900000000", "the ref")
+}
