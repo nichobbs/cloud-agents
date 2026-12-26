@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 # squid basic-auth helper for the per-run egress credential (docs/egress-policy.md "Attribution").
-# One "user password" line per request on stdin, URL-escaped; answers OK or ERR.
+# One "user password" line per request on stdin, URL-escaped; answers "OK egress_run=<user>" or ERR.
 # The user is r1.<session>.<run seq>.<expiry>, the password is
 # HMAC-SHA256(CLOUD_AGENTS_EGRESS_AUTH_SECRET, "cloudagents-egress:v1:<user>") in lowercase hex,
 # the same as CloudAgents.EgressAuth.password. Nothing is ever printed but OK and ERR.
@@ -27,5 +27,6 @@ while (my $line = <STDIN>) {
     chomp $line;
     my ($user, $pass) = split / /, $line, 2;
     s/%([0-9A-Fa-f]{2})/chr hex $1/ge for grep { defined } $user, $pass;
-    print valid($user, $pass) ? "OK\n" : "ERR\n";
+    # The note is what the log calls the run: set only here, for a credential that verified.
+    print valid($user, $pass) ? "OK egress_run=$user\n" : "ERR\n";
 }

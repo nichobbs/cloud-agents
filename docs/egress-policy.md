@@ -207,10 +207,11 @@ ts=2026-12-26T10:15:02Z decision=allow src=172.20.0.5 run=r1.<session>.3.1798365
 
 - The password is `HMAC-SHA256(secret, "cloudagents-egress:v1:<user>")`. The API makes it
   (`src/egress_auth.l`); the proxy checks it with `deploy/egress/run-auth.pl`. Neither needs the other or the
-  database, and a run cannot make another run's credential. It expires 24 hours after the run starts (squid
+  database, and a run cannot make another run's credential. It expires an hour after the run starts (squid
   caches an accepted credential for 5 minutes).
-- A request without a valid credential is refused with 407. `run=` is `-` on that line: squid records the user
-  name of a rejected credential, which anyone can send, so it is never logged as a run.
+- A request without a valid credential is refused with 407, and that line always has `run=-`. `run=` is only
+  the note the helper sets on a credential it verified, so a rejected user name is never logged as a run, and an
+  origin's error status never removes one.
 - A run can read its own credential. One kept in the session's workspace and used by a later run of the same
   session is logged as the earlier run.
 - Off (unset): no authentication and `run=-`. A value that is set but unusable stops the proxy, and the API

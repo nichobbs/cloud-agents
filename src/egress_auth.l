@@ -19,8 +19,9 @@ pub val secretEnv = "CLOUD_AGENTS_EGRESS_AUTH_SECRET"
 
 val domain = "cloudagents-egress:v1:"
 
-/// A credential is accepted by the proxy for this long after the run starts.
-pub val lifetimeSeconds = 86400
+/// A credential is accepted by the proxy for this long after the run starts: the run's wall-clock
+/// cap (30 minutes, `runWallClockCapMs`) with room for container start and a push.
+pub val lifetimeSeconds = 3600
 
 val minSecretLength = 32
 

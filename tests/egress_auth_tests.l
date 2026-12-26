@@ -47,7 +47,7 @@ test "credential envs: off without a secret, on with one, refused when unusable"
   }
   match credentialEnvs(envs, secret, "http://egress-proxy:3128", sid, 1, 1000i64) {
     case Ok(got) -> {
-      val ref = "r1." + sid + ".1.87400"
+      val ref = "r1." + sid + ".1.4600"
       assertEqual(got[0], "HTTPS_PROXY=http://" + ref + ":" + password(secret, ref) + "@egress-proxy:3128", "https")
       assertEqual(got[1], "NO_PROXY=api", "other vars untouched")
       assertTrue(got[2].startsWith("http_proxy=http://r1."), "lower case too")

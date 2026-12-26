@@ -169,6 +169,13 @@ refused() {
 
 echo "mode=$MODE network=$NET_INTERNAL proxy=$PROXY_URL image=$SQUID_IMAGE"
 
+# A live stack with per-run authentication on refuses a client with no credential, so mint one.
+if [ "$MODE" = live ] && [ -n "${CLOUD_AGENTS_EGRESS_AUTH_SECRET:-}" ]; then
+  LIVE_REF="r1.check-egress.-1.$(($(date +%s) + 900))"
+  LIVE_MAC="$(printf '%s' "cloudagents-egress:v1:$LIVE_REF" | openssl dgst -sha256 -hmac "$CLOUD_AGENTS_EGRESS_AUTH_SECRET" | sed 's/^.* //')"
+  PROXY_URL="${PROXY_URL%%://*}://$LIVE_REF:$LIVE_MAC@${PROXY_URL#*://}"
+fi
+
 # Positive control: a peer on the network answers with NO proxy. Without this the
 # "unreachable" assertions below could pass on a broken client or network.
 if [ "$(client -sS --noproxy '*' --max-time 8 http://egress-check-peer:8080/ 2>/dev/null)" = "peer-ok" ]; then
@@ -288,8 +295,18 @@ if [ "$MODE" = standalone ]; then
     CODE="$(client -sS -o /dev/null -w '%{http_code}' --max-time 20 -x "http://$REF:$(mac "$REF")@egress-proxy:3128" "$ALLOWED_URL" 2>"$ERR")"
     if [ -n "$CODE" ] && [ "$CODE" != "000" ]; then pass "with a credential $ALLOWED_URL is reached"; else fail "with a credential $ALLOWED_URL NOT reached: $(cat "$ERR")"; fi
   fi
+  # A forwarded request stays attributed whatever the origin answers, and a wrong password for a
+  # user squid has cached names no run. Needs the internet (a real origin that answers an error).
+  client -sS -o /dev/null --max-time 20 -x "http://$REF:wrong@egress-proxy:3128" "$DENIED_URL" 2>/dev/null
+  if [ "${OFFLINE:-0}" != "1" ]; then
+    client -sS -o /dev/null --max-time 20 -x "http://$REF:$(mac "$REF")@egress-proxy:3128" -X BOGUS http://github.com/ 2>/dev/null
+  fi
   sleep 1
   LOG="$(docker logs "$PROXY_CTR" 2>&1)"
+  echo "$LOG" | grep "status=407" | grep -q "run=r1" && fail "log: a 407 refusal names a run" || pass "log: no 407 refusal names a run"
+  if [ "${OFFLINE:-0}" != "1" ]; then
+    echo "$LOG" | grep "method=BOGUS" | grep -q "run=$REF " && pass "log: a forwarded request with an error status keeps its run" || fail "log: an origin error status dropped the run"
+  fi
   DENIED_HOST="$(printf '%s' "$DENIED_URL" | sed -E 's#^[a-z]+://([^/:]+).*#\1#')"
   echo "$LOG" | grep -q "decision=deny src=[0-9.]* run=$REF .*host=$DENIED_HOST port=443 " && pass "log: the denied host names the run" || fail "log: no deny line naming the run"
   echo "$LOG" | grep -q "decision=deny src=[0-9.]* run=$REF .*host=$DENIED_HOST port=8443 " && pass "log: a refused port names the run too" || fail "log: the refused port is not attributed"
