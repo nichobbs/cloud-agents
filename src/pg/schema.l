@@ -84,13 +84,14 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements()),
     PgMigration(version = "0032_platform_token_grants", statements = platformTokenGrantStatements()),
     PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements()),
-    PgMigration(version = "0035_egress_contacts", statements = egressContactStatements()),
-    PgMigration(version = "0036_egress_reports", statements = egressReportStatements())
+    PgMigration(version = "0035_run_postures", statements = runPostureStatements()),
+    PgMigration(version = "0036_egress_contacts", statements = egressContactStatements()),
+    PgMigration(version = "0037_egress_reports", statements = egressReportStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0036_egress_reports"
+  return "0037_egress_reports"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1374,6 +1375,25 @@ func platformTokenGrantStatements(): slice[String] {
   ]
 }
 
+/// Migration 0035 (testamur#375): how each run was STARTED (network policy and oversight mode), for the
+/// `run` object of its provenance ingest. Its own table rather than columns on `run_credential_grants`,
+/// which gets further rows during a run (renewals, `request_secret`). Global and append-only like it.
+func runPostureStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.run_postures (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " +
+      "occurred_at timestamptz NOT NULL DEFAULT now(), " +
+      "session_id text NOT NULL CHECK (session_id <> ''), " +
+      "run_seq integer NOT NULL, " +
+      "tenant_id text NOT NULL CHECK (tenant_id <> ''), " +
+      "network_policy text NOT NULL CHECK (network_policy IN ('none', 'restricted', 'full')), " +
+      "oversight_mode text NOT NULL CHECK (oversight_mode IN ('prompted', 'bypassed', 'unknown')), " +
+      "started_at timestamptz NOT NULL)",
+    "CREATE INDEX run_postures_session ON public.run_postures (tenant_id, session_id, run_seq)",
+    "REVOKE ALL ON public.run_postures FROM PUBLIC",
+    "GRANT SELECT, INSERT ON public.run_postures TO cloudagents_app"
+  ]
+}
+
 /// Migration 0034 (0033 is testamur#373's): ledger entries written by the behaviour rules
 /// (docs/sequence-detection.md). `detect_key` is "" for every other entry and unique per session
 /// otherwise, so one (run, rule, target) is one entry however often it is hit.
@@ -1390,7 +1410,7 @@ func ledgerDetectedStatements(): slice[String] {
   ]
 }
 
-/// Migration 0035: what each run connected to (docs/egress-policy.md "Collection").
+/// Migration 0036: what each run connected to (docs/egress-policy.md "Collection").
 /// `egress_contacts` holds one row per (run, host, port, decision) of counts from the proxy
 /// log; `egress_batches` makes a redelivered collector batch a no-op per tenant; both are
 /// tenant tables. `egress_collector` is one global row saying how far the log has been read.
@@ -1402,9 +1422,9 @@ func egressContactStatements(): slice[String] {
       tenantTable(
         "egress_contacts",
         "session_id text NOT NULL, run_seq integer NOT NULL, host text NOT NULL, port integer NOT NULL, " +
-          "decision text NOT NULL CHECK (decision IN ('allow', 'deny', 'invalid')), " +
+          "decision text NOT NULL CHECK (decision IN ('allow', 'deny', 'invalid')), failed boolean NOT NULL, " +
           "attempts bigint NOT NULL, bytes bigint NOT NULL, first_at timestamptz NOT NULL, last_at timestamptz NOT NULL, " +
-          "PRIMARY KEY (tenant_id, session_id, run_seq, host, port, decision)"
+          "PRIMARY KEY (tenant_id, session_id, run_seq, host, port, decision, failed)"
       ),
       tenantTable(
         "egress_batches",
@@ -1429,7 +1449,7 @@ func egressContactStatements(): slice[String] {
   )
 }
 
-/// Migration 0036: the runs whose connections are reported to the platform (docs/egress-policy.md
+/// Migration 0037: the runs whose connections are reported to the platform (docs/egress-policy.md
 /// "Reporting"). A row is written when a run starts, so every outcome is reported; `ended_at` is
 /// set by `claim_egress_reports` once the session is no longer running that run. The claim (owned
 /// by the claimer) returns runs whose report is due: ended and the log read past the end (or 15
@@ -1471,10 +1491,17 @@ func egressReportStatements(): slice[String] {
           "FOR UPDATE SKIP LOCKED) AS d " +
           "WHERE r.tenant_id = d.tenant_id AND r.session_id = d.session_id AND r.run_seq = d.run_seq " +
           "RETURNING r.tenant_id, r.session_id, r.run_seq, r.user_id $fn$",
+        "CREATE FUNCTION public.egress_run_scope(p_session text) " +
+          "RETURNS TABLE (tenant_id text, user_id text) LANGUAGE sql STABLE SECURITY DEFINER " +
+          "SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "SELECT r.tenant_id, r.user_id FROM public.egress_runs AS r WHERE r.session_id = p_session LIMIT 1 $fn$",
+        "REVOKE ALL ON FUNCTION public.egress_run_scope(text) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION public.egress_run_scope(text) TO cloudagents_app",
         "REVOKE ALL ON FUNCTION public.claim_egress_reports(integer, integer) FROM PUBLIC",
         "GRANT EXECUTE ON FUNCTION public.claim_egress_reports(integer, integer) TO cloudagents_app",
         "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
         "ALTER FUNCTION public.claim_egress_reports(integer, integer) OWNER TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_run_scope(text) OWNER TO cloudagents_claimer",
         "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
       ]
     ]

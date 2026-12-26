@@ -1,5 +1,5 @@
 //! CloudAgents.PgStore.Egress: what each run connected to, from the egress proxy's log
-//! (docs/egress-policy.md "Collection"; migration 0035).
+//! (docs/egress-policy.md "Collection"; migration 0036).
 @runtime_checked
 package CloudAgents.PgStore.Egress
 
@@ -44,15 +44,49 @@ pub func sessionScope(sessionId: in String): Result[Option[CloudAgents.Scope.Ten
   )
 }
 
-val upsert = "INSERT INTO egress_contacts AS c (session_id, run_seq, host, port, decision, attempts, bytes, first_at, last_at) " +
-  "SELECT @p0, @p1::integer, @p2, @p3::integer, @p4, 1, @p5::bigint, @p6::timestamptz, @p6::timestamptz " +
-  "WHERE EXISTS (SELECT 1 FROM egress_contacts e WHERE e.session_id = @p0 AND e.run_seq = @p1::integer " +
-  "AND e.host = @p2 AND e.port = @p3::integer AND e.decision = @p4) " +
-  "OR (SELECT count(*) FROM egress_contacts n WHERE n.session_id = @p0 AND n.run_seq = @p1::integer " +
-  "AND (n.decision = 'allow') = (@p4 = 'allow')) < @p7::integer " +
-  "ON CONFLICT (tenant_id, session_id, run_seq, host, port, decision) DO UPDATE SET attempts = c.attempts + 1, " +
-  "bytes = c.bytes + excluded.bytes, first_at = LEAST(c.first_at, excluded.first_at), " +
-  "last_at = GREATEST(c.last_at, excluded.last_at), updated_at = now() RETURNING 1 AS ok"
+val upsert = "INSERT INTO egress_contacts AS c (session_id, run_seq, host, port, decision, failed, attempts, bytes, " +
+  "first_at, last_at) SELECT @p0, @p1::integer, @p2, @p3::integer, @p4, @p8 = '1', @p9::bigint, @p5::bigint, " +
+  "@p6::timestamptz, @p10::timestamptz WHERE EXISTS (SELECT 1 FROM egress_contacts e WHERE e.session_id = @p0 " +
+  "AND e.run_seq = @p1::integer AND e.host = @p2 AND e.port = @p3::integer AND e.decision = @p4 " +
+  "AND e.failed = (@p8 = '1')) OR (SELECT count(*) FROM egress_contacts n WHERE n.session_id = @p0 " +
+  "AND n.run_seq = @p1::integer AND (n.decision = 'allow' AND NOT n.failed) = (@p4 = 'allow' AND @p8 <> '1')) " +
+  "< @p7::integer ON CONFLICT (tenant_id, session_id, run_seq, host, port, decision, failed) DO UPDATE SET " +
+  "attempts = c.attempts + excluded.attempts, bytes = c.bytes + excluded.bytes, " +
+  "first_at = LEAST(c.first_at, excluded.first_at), last_at = GREATEST(c.last_at, excluded.last_at), updated_at = now() " +
+  "RETURNING 1 AS ok"
+
+// One upsert per destination, not per line, so a flood of one request costs one statement.
+func groupLines(lines: in List[CloudAgents.EgressLines.EgressLine]): List[Group] {
+  val index: Map[String, Int] = newMap()
+  val groups: List[Group] = newList()
+  var i = 0
+  while i < lines.count {
+    val l = lines[i]
+    // Space cannot occur in a session id or a normalised host.
+    val key = l.sessionId + " " + toString(l.runSeq) + " " + l.host + " " + toString(l.port) + " " + l.decision + " " +
+      toString(l.failed)
+    if index.containsKey(key) {
+      val slot: Int = index[key]
+      val g = groups[slot]
+      groups[slot] = Group(
+        line = g.line, attempts = g.attempts + 1, bytes = g.bytes + l.bytes,
+        lastAt = if l.at > g.lastAt { l.at } else { g.lastAt },
+      )
+    } else {
+      index.add(key, groups.count)
+      groups.add(Group(line = l, attempts = 1, bytes = l.bytes, lastAt = l.at))
+    }
+    i = i + 1
+  }
+  return groups
+}
+
+record Group {
+  line: CloudAgents.EgressLines.EgressLine
+  attempts: Int
+  bytes: Long
+  lastAt: String
+}
 
 /// Add one tenant's lines of a batch, once: a batch name already recorded for this tenant
 /// changes nothing. Returns whether the batch was new.
@@ -69,18 +103,23 @@ pub func addLines(
   if fresh.length == 0 {
     return Ok(value = false)
   }
+  val groups = groupLines(lines)
   var i = 0
-  while i < lines.count {
-    val l = lines[i]
-    val bound = if l.decision == "allow" { maxAllowedPerRun } else { maxRefusedPerRun }
+  while i < groups.count {
+    val g = groups[i]
+    val l = g.line
+    val bound = if l.decision == "allow" and not l.failed { maxAllowedPerRun } else { maxRefusedPerRun }
+    val failed = if l.failed { "1" } else { "0" }
     val params: slice[String] = [
-      l.sessionId, toString(l.runSeq), l.host, toString(l.port), l.decision, toString(l.bytes), l.at, toString(bound)
+      l.sessionId, toString(l.runSeq), l.host, toString(l.port), l.decision, toString(g.bytes), l.at, toString(bound),
+      failed, toString(g.attempts), g.lastAt
     ]
     val rows = CloudAgents.PgStore.q(u, upsert, params)?
     if rows.length == 0 {
       // Over the bound: counted, under one name, so it cannot grow further.
       val over: slice[String] = [
-        l.sessionId, toString(l.runSeq), overflowHost, "0", "invalid", toString(l.bytes), l.at, toString(2147483647)
+        l.sessionId, toString(l.runSeq), overflowHost, "0", "invalid", toString(g.bytes), l.at, toString(2147483647),
+        "0", toString(g.attempts), g.lastAt
       ]
       val ignored = CloudAgents.PgStore.q(u, upsert, over)?
     }
@@ -117,6 +156,8 @@ pub func pruneBatches(sc: in CloudAgents.Pg.TenantScope): Result[Unit, CloudAgen
   }
   val none: slice[String] = []
   val rows = CloudAgents.PgStore.q(u, "DELETE FROM egress_batches WHERE received_at < now() - interval '1 day' RETURNING 1 AS ok", none)?
+  // Nothing is kept beyond 30 days.
+  val stale = CloudAgents.PgStore.q(u, "DELETE FROM egress_contacts WHERE last_at < now() - interval '30 days' RETURNING 1 AS ok", none)?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = ())
 }
@@ -219,14 +260,16 @@ pub func loadReport(due: in DueReport): Result[Option[ReportData], CloudAgents.D
   if heads.length == 0 {
     return Ok(value = None)
   }
-  // Allowed first: only the first 1000 are sent.
+  // One entry per (host, port, decision), which is what the platform takes. Connections that got
+  // through come first, most data first: only the first 1000 are sent.
   val rows = CloudAgents.PgStore.q(
     u,
-    "SELECT host, port::text AS port, decision, attempts::text AS attempts, bytes::text AS bytes, " +
-      "to_char(first_at AT TIME ZONE 'UTC', " + utc + ") AS first_at, " +
-      "to_char(last_at AT TIME ZONE 'UTC', " + utc + ") AS last_at FROM egress_contacts " +
-      "WHERE session_id = @p0 AND run_seq = @p1::integer " +
-      "ORDER BY (decision = 'allow') DESC, attempts DESC, host, port, decision LIMIT 1001",
+    "SELECT host, port::text AS port, decision, sum(attempts)::bigint::text AS attempts, sum(bytes)::bigint::text AS bytes, " +
+      "to_char(min(first_at) AT TIME ZONE 'UTC', " + utc + ") AS first_at, " +
+      "to_char(max(last_at) AT TIME ZONE 'UTC', " + utc + ") AS last_at FROM egress_contacts " +
+      "WHERE session_id = @p0 AND run_seq = @p1::integer GROUP BY host, port, decision " +
+      "ORDER BY bool_or(decision = 'allow' AND NOT failed) DESC, sum(bytes) DESC, sum(attempts) DESC, host, port, decision " +
+      "LIMIT 1001",
     key,
   )?
   CloudAgents.PgStore.commit(u)?
@@ -307,4 +350,26 @@ pub func outboxPending(sc: in CloudAgents.Pg.TenantScope, outboxId: in String): 
   )?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = rows.length > 0)
+}
+
+/// The tenant and owner recorded for a session's runs: for lines that arrive after the session
+/// itself was deleted.
+pub func runScopeOf(sessionId: in String): Result[Option[CloudAgents.Scope.TenantScope], CloudAgents.Db.DbError] {
+  val u = CloudAgents.PgStore.openUnscoped()?
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val rows = CloudAgents.PgStore.q(u, "SELECT tenant_id, user_id FROM public.egress_run_scope(@p0)", [sessionId])?
+  CloudAgents.PgStore.commit(u)?
+  if rows.length == 0 {
+    return Ok(value = None)
+  }
+  return Ok(
+    value = Some(
+      CloudAgents.Scope.TenantScope(
+        tenantId = CloudAgents.PgStore.col(rows[0], "tenant_id"),
+        userId = CloudAgents.PgStore.col(rows[0], "user_id")
+      )
+    )
+  )
 }

@@ -23,4 +23,4 @@ docker/extra-ca-certs/*.cer
 # also defeats docker/register-callbacks-mcp.sh, which refuses to write the
 # live MCP callback token into a git-tracked opencode.json.
 /.cloud-agents/
-/opencode.json
+/opencode.json__pycache__/

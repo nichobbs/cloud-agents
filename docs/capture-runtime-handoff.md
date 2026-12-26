@@ -328,6 +328,32 @@ serialize + POST (new). All synchronous, all best-effort.
   `docs/capture-ingest-outbox.md` for the full design. The happy path (POST
   succeeds immediately) is unchanged; only the failure path gained durability.
 
+## 6.1 The `run` object (testamur#375)
+
+When the mapping has a terminal checkpoint the body also carries `run`: the facts testamur signs as
+`governed-run/v1` (testamur `docs/specs/governed-run-attestation.md`, which records the decisions). They are reported,
+not verified, and anything the runner does not hold is `"unknown"`.
+
+| Field | Source |
+|---|---|
+| `ref` | `<session id>/<run number>` |
+| `scope.network` | `run_postures` (migration 0035), written at run start: `none` if the container gets no egress network |
+| `oversight.mode` | `run_postures`: `bypassed` for codex, gemini and antigravity; `prompted` for claude only with the permission-prompt tool, delegation limited to nothing, no setup script and no trusted repository MCP servers; otherwise `unknown` |
+| `oversight.approved` / `denied` | `permission_requests` and `secret_requests` created since the run started (timed out counts as denied) |
+| `oversight.autoAllowed` | captured tool uses minus the permission prompts (not the secret requests, whose tool call is already a prompt), only when `prompted` |
+| `scope.repos`, `scope.credentialNames` | the run's `run_credential_grants` rows (not handoff pushes); `repos` is unknown once the run held any GitHub credential besides the App token |
+| `control.cancellable` | `true` |
+| everything else | `unknown` |
+
+Known limits:
+
+- **Claude runs are in practice always `unknown`.** A profile cannot turn delegation off (`delegateAllow` accepts only
+  harness names, and empty means no limit), so `none:` occurs only for a deleted profile or a failed read.
+- `prompted` is decided from what the container is given at start. Settings persisted on the home volume (a permissive
+  `defaultMode`, allow lists, hooks) and allow lists in the repository can still run calls unprompted.
+- `credentialNames` is what this run was given. A login persisted on the home volume by an earlier run is not listed.
+- An allow-always rule counts as an approval.
+
 ## 7. Test strategy
 
 Honest split — the pure pieces are unit-tested on real fixtures; the Docker glue

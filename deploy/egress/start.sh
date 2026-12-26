@@ -56,11 +56,13 @@ umask 022
 logfile_rotate 5
 # ONE access_log per file: two directives on one path are rotated twice, and squid then keeps writing
 # into a renamed file. The collector reads allow or deny from the result code.
-logformat egress_collect ts=%{%Y-%m-%dT%H:%M:%SZ}tg run=%{egress_run}note host=%>rd port=%>rP result=%Ss bytes=%<st
-access_log stdio:$logdir/access.log rotate=5 logformat=egress_collect !unauthenticated
+logformat egress_collect ts=%{%Y-%m-%dT%H:%M:%SZ}tg run=%{egress_run}note host=%>rd port=%>rP result=%Ss status=%>Hs bytes=%<st sent=%>st
+# Only lines the helper vouched for: anyone can fill a log with requests that name no run.
+acl verified_run note egress_run
+access_log stdio:$logdir/access.log rotate=5 logformat=egress_collect verified_run !unauthenticated
 CONF
     (
-        while sleep "${EGRESS_LOG_CHECK_SECONDS:-60}"; do
+        while sleep "${EGRESS_LOG_CHECK_SECONDS:-5}"; do
             size=$(stat -c %s "$logdir/access.log" 2>/dev/null || echo 0)
             if [ "$size" -gt "${EGRESS_LOG_MAX_BYTES:-20971520}" ]; then
                 squid -k rotate -f /etc/squid/squid.conf || true

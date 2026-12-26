@@ -12,6 +12,7 @@ it was read) the next post says `gap`, and runs in that window are reported inco
 """
 
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -42,13 +43,18 @@ def parse_line(line):
         return None
     try:
         port = int(fields.get("port", "0"))
-        size = int(fields.get("bytes", "0"))
+        # Both directions: what was sent to the client and what it sent.
+        size = int(fields.get("bytes", "0")) + int(fields.get("sent", "0"))
+        status = int(fields.get("status", "0"))
     except ValueError:
-        port, size = 0, 0
+        port, size, status = 0, 0, 0
     return {
         "run": run,
         "decision": decision,
         "host": fields.get("host", "")[:300],
+        # A permitted request that never got through (no such name, refused): counted apart,
+        # so made-up names cannot push real destinations out of the record.
+        "failed": decision == "allow" and status >= 500,
         "port": port if 0 <= port <= 65535 else 0,
         "bytes": max(0, min(size, 10**15)),
         "ts": ts,
@@ -65,7 +71,7 @@ class Collector:
         self.state_path = state_path
         self.send = send
         self.clock = clock
-        self.state = {"inode": None, "offset": 0, "pending": None, "gap": False}
+        self.state = {"inode": None, "offset": 0, "pending": None, "name": "", "head": None, "gap": False}
         try:
             with open(state_path, encoding="utf-8") as f:
                 self.state.update(json.load(f))
@@ -80,15 +86,36 @@ class Collector:
             os.fsync(f.fileno())
         os.replace(tmp, self.state_path)
 
-    def _find(self, inode):
-        """The current path of the file with this inode: the live log or a rotated one."""
-        paths = [self.log_path] + ["%s.%d" % (self.log_path, i) for i in range(10)]
-        for path in paths:
+    def _paths(self):
+        """Every log file there can be, newest first."""
+        return [self.log_path] + ["%s.%d" % (self.log_path, i) for i in range(10)]
+
+    @staticmethod
+    def _head(path):
+        """A fingerprint of the file's first line: inodes are reused, first lines are not."""
+        try:
+            with open(path, "rb") as f:
+                line = f.readline(MAX_LINE_BYTES)
+        except FileNotFoundError:
+            return None
+        return hashlib.sha256(line).hexdigest() if line.endswith(b"\n") else None
+
+    def _find(self):
+        """Where the file being read is now, by inode AND first line."""
+        for path in self._paths():
             try:
-                if os.stat(path).st_ino == inode:
-                    return path
+                if os.stat(path).st_ino != self.state["inode"]:
+                    continue
             except FileNotFoundError:
                 continue
+            if self.state.get("head") in (None, self._head(path)):
+                return path
+        return None
+
+    def _oldest(self):
+        for path in reversed(self._paths()):
+            if os.path.exists(path):
+                return path
         return None
 
     def _newer_than(self, path):
@@ -98,21 +125,28 @@ class Collector:
         n = int(path.rsplit(".", 1)[1])
         return self.log_path if n == 0 else "%s.%d" % (self.log_path, n - 1)
 
+    def _start(self, path):
+        self.state.update(inode=os.stat(path).st_ino, offset=0, pending=None, name="", head=self._head(path))
+        self._save()
+
     def step(self):
         """Send at most one batch. Returns True when there may be more to read now."""
         st = self.state
-        path = None if st["inode"] is None else self._find(st["inode"])
+        path = None if st["inode"] is None else self._find()
         if path is None:
-            if st["inode"] is not None:
+            # Nothing yet, or what was being read is gone: take everything that is left, oldest
+            # first. A full rotation slot means older data may already have been dropped.
+            path = self._oldest()
+            if path is None:
+                return False
+            if st["inode"] is not None or os.path.exists(self.log_path + ".4"):
                 st["gap"] = True
             try:
-                st["inode"] = os.stat(self.log_path).st_ino
+                self._start(path)
             except FileNotFoundError:
                 return False
-            path = self.log_path
-            st["offset"] = 0
-            st["pending"] = None
-            self._save()
+        elif st.get("head") is None:
+            st["head"] = self._head(path)
         read_at = now_iso(lambda: self.clock() - 1)
         with open(path, "rb") as f:
             size = os.fstat(f.fileno()).st_size
@@ -138,11 +172,9 @@ class Collector:
             if end < size:
                 st["gap"] = True
             try:
-                st["inode"] = os.stat(newer).st_ino
+                self._start(newer)
             except FileNotFoundError:
                 return False
-            st["offset"], st["pending"] = 0, None
-            self._save()
             return True
         if data and (st["pending"] is None or not st.get("name")):
             # The name is remembered with the range: a retry is the same batch to the API,

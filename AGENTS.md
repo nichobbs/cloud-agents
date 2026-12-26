@@ -733,5 +733,9 @@ Sequenced follow-ups:
   contract), which supports only one session-level permission — teaching it a
   per-tool map is a change to the shared checkpoint-format contract and belongs
   upstream in testamur, not as a local fork (see the spec §"Attachment point").
+- **Run facts (testamur#375)**: `CloudAgents.RunPosture` (`src/capture/run_posture.l`, pure) builds the ingest's
+  `run` object from `CloudAgents.PgStore.RunPostures` (`run_postures`, migration 0035: network and oversight mode at
+  run start) plus the run's grants and permission/secret decisions (`docs/capture-runtime-handoff.md` §6.1). Never
+  claim more supervision than is held: unknown is `"unknown"`. testamur rejects the whole ingest on a malformed `run`.
 - **NuGet migration**: replace the vendored copy with a published
   `Testamur.CheckpointFormat` NuGet package.

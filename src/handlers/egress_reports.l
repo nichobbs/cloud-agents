@@ -26,6 +26,18 @@ pub func destination(): Option[String] {
   return CloudAgents.EgressReport.egressUrl(Std.Environment.getVarOrDefault("CLOUDAGENTS_GRAPH_INGEST_URL", ""))
 }
 
+// Destinations past the per-run bounds were only counted.
+func overflowed(contacts: in List[CloudAgents.EgressReport.Contact]): Bool {
+  var i = 0
+  while i < contacts.count {
+    if contacts[i].host == Store.overflowHost {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
 func send(url: in String, due: in Store.DueReport): Unit {
   val data = match Store.loadReport(due) {
     case Ok(Some(d)) -> d
@@ -47,7 +59,7 @@ func send(url: in String, due: in Store.DueReport): Unit {
   }
   val cover = CloudAgents.EgressReport.coverage(
     data.run.policy, data.run.otherPaths, data.readPastEnd, data.lostData,
-    data.contacts.count > CloudAgents.EgressReport.maxDestinations,
+    data.contacts.count > CloudAgents.EgressReport.maxDestinations or overflowed(data.contacts),
   )
   val body = CloudAgents.EgressReport.document(data.run, data.contacts, cover)
   val row = match CloudAgents.Repository.enqueueGraphIngest(due.sessionId, body, url, due.owner) {

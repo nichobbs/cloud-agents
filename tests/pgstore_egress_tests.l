@@ -1,4 +1,4 @@
-//! Live-Postgres tests for the egress record and the collector endpoint (migration 0035).
+//! Live-Postgres tests for the egress record and the collector endpoint (migration 0036).
 //! Runs iff the Postgres DSNs are set (see tests/pg_live_tests.l); every test makes its own
 //! tenants and sessions, so it is re-runnable.
 @test_module
@@ -150,6 +150,27 @@ test "refused destinations are bounded and allowed ones still recorded" {
       column(a, "SELECT attempts::text AS v FROM egress_contacts WHERE session_id = @p0 AND host = 'egress-overflow.invalid'", sa),
       "5;",
       "the rest are counted"
+    )
+  }
+}
+
+test "a flood of failed made-up names cannot push a real destination out" {
+  if live() {
+    val (a, sa) = seeded("junk")
+    var lines = ""
+    var i = 0
+    while i < Store.maxRefusedPerRun + 5 {
+      val junk = line(sa, "nx" + toString(i) + ".example.com", "allow")
+      val marked = junk.substring(0, junk.length - 1) + ",\"failed\":true}"
+      lines = if i == 0 { marked } else { lines + "," + marked }
+      i = i + 1
+    }
+    post(uid(), lines)
+    post(uid(), line(sa, "real.example.com", "allow"))
+    assertEqual(
+      column(a, "SELECT attempts::text AS v FROM egress_contacts WHERE session_id = @p0 AND host = 'real.example.com'", sa),
+      "1;",
+      "recorded"
     )
   }
 }

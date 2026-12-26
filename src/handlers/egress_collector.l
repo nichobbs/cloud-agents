@@ -47,7 +47,14 @@ pub func apply(batch: in CloudAgents.EgressLines.EgressBatch): Result[Unit, Stri
           ids.add(id)
           owners.add(owner)
         }
-        case Ok(None) -> unknown.add(id)
+        case Ok(None) -> match Store.runScopeOf(id) {
+          case Ok(Some(owner)) -> {
+            ids.add(id)
+            owners.add(owner)
+          }
+          case Ok(None) -> unknown.add(id)
+          case Err(e) -> return Err(CloudAgents.Db.dbErrorMessage(e))
+        }
         case Err(e) -> return Err(CloudAgents.Db.dbErrorMessage(e))
       }
     }
@@ -82,7 +89,11 @@ pub func apply(batch: in CloudAgents.EgressLines.EgressBatch): Result[Unit, Stri
     }
     s = s + 1
   }
-  return match Store.recordProgress(batch.readThrough, batch.gap) {
+  // Lines of a session that no longer exists cannot be attributed: the record has a hole.
+  if unknown.count > 0 {
+    println("WARNING: egress lines of " + toString(unknown.count) + " unknown session(s) were dropped")
+  }
+  return match Store.recordProgress(batch.readThrough, batch.gap or unknown.count > 0) {
     case Ok(_) -> Ok(())
     case Err(e) -> Err(CloudAgents.Db.dbErrorMessage(e))
   }

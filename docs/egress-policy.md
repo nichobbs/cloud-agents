@@ -240,6 +240,22 @@ by the API:
   A host the platform would refuse is stored as `invalid-host.invalid`. Past 1000 refused destinations in a
   run (5000 allowed) the rest are counted as `egress-overflow.invalid`.
 
+Limits: a tunnel is logged when it closes, so a warm container's open connection appears later; a proxy
+killed outright loses its open tunnels; a permitted request that failed (status 5xx) is counted apart.
+
+## Reporting
+
+With attribution on and `CLOUDAGENTS_GRAPH_INGEST_URL` ending `/api/ingest`, each run is recorded when it starts
+and reported to `/api/egress` beside it once the session is no longer running it and the log has been read past that
+point (or 15 minutes have gone by, as `partial`). It uses the organisation's graph ingest token and the same outbox,
+retried the same way. Lines that arrive later cause the report to be sent again, replacing the earlier one.
+
+`coverage` is `none` for a `full` run, `complete` for a `none` run, and for a `restricted` run `complete` only when
+the log was read past the end with nothing lost, no model or registry proxy and no `CLOUD_AGENTS_EGRESS_NO_PROXY`
+host was available to it, and every destination fits; otherwise `partial`. Observer passes are not numbered runs and
+are not reported. The report names the principal `agent:<harness>` and the repository as workspace; `sessionId` is
+empty.
+
 Only the forward proxy is covered: the model proxy, the registry proxy, the callback gateway and
 `CLOUD_AGENTS_EGRESS_NO_PROXY` hosts do not pass through it, and `full` runs have no log.
 
