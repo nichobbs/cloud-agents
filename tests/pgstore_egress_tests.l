@@ -1,4 +1,4 @@
-//! Live-Postgres tests for the egress record and the collector endpoint (migration 0035).
+//! Live-Postgres tests for the egress record and the collector endpoint (migration 0036).
 //! Runs iff the Postgres DSNs are set (see tests/pg_live_tests.l); every test makes its own
 //! tenants and sessions, so it is re-runnable.
 @test_module

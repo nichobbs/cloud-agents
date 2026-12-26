@@ -84,12 +84,13 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements()),
     PgMigration(version = "0032_platform_token_grants", statements = platformTokenGrantStatements()),
     PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements()),
-    PgMigration(version = "0035_egress_contacts", statements = egressContactStatements())
+    PgMigration(version = "0035_run_postures", statements = runPostureStatements()),
+    PgMigration(version = "0036_egress_contacts", statements = egressContactStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0035_egress_contacts"
+  return "0036_egress_contacts"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1373,6 +1374,25 @@ func platformTokenGrantStatements(): slice[String] {
   ]
 }
 
+/// Migration 0035 (testamur#375): how each run was STARTED (network policy and oversight mode), for the
+/// `run` object of its provenance ingest. Its own table rather than columns on `run_credential_grants`,
+/// which gets further rows during a run (renewals, `request_secret`). Global and append-only like it.
+func runPostureStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.run_postures (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " +
+      "occurred_at timestamptz NOT NULL DEFAULT now(), " +
+      "session_id text NOT NULL CHECK (session_id <> ''), " +
+      "run_seq integer NOT NULL, " +
+      "tenant_id text NOT NULL CHECK (tenant_id <> ''), " +
+      "network_policy text NOT NULL CHECK (network_policy IN ('none', 'restricted', 'full')), " +
+      "oversight_mode text NOT NULL CHECK (oversight_mode IN ('prompted', 'bypassed', 'unknown')), " +
+      "started_at timestamptz NOT NULL)",
+    "CREATE INDEX run_postures_session ON public.run_postures (tenant_id, session_id, run_seq)",
+    "REVOKE ALL ON public.run_postures FROM PUBLIC",
+    "GRANT SELECT, INSERT ON public.run_postures TO cloudagents_app"
+  ]
+}
+
 /// Migration 0034 (0033 is testamur#373's): ledger entries written by the behaviour rules
 /// (docs/sequence-detection.md). `detect_key` is "" for every other entry and unique per session
 /// otherwise, so one (run, rule, target) is one entry however often it is hit.
@@ -1389,7 +1409,7 @@ func ledgerDetectedStatements(): slice[String] {
   ]
 }
 
-/// Migration 0035: what each run connected to (docs/egress-policy.md "Collection").
+/// Migration 0036: what each run connected to (docs/egress-policy.md "Collection").
 /// `egress_contacts` holds one row per (run, host, port, decision) of counts from the proxy
 /// log; `egress_batches` makes a redelivered collector batch a no-op per tenant; both are
 /// tenant tables. `egress_collector` is one global row saying how far the log has been read.

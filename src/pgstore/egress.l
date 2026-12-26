@@ -1,5 +1,5 @@
 //! CloudAgents.PgStore.Egress: what each run connected to, from the egress proxy's log
-//! (docs/egress-policy.md "Collection"; migration 0035).
+//! (docs/egress-policy.md "Collection"; migration 0036).
 @runtime_checked
 package CloudAgents.PgStore.Egress
 
