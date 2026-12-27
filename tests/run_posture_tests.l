@@ -43,6 +43,8 @@ test "oversight mode: bypass-flag harnesses, and claude is prompted only when no
   assertEqual(oversightMode("claude", script), "unknown", "a setup script runs unprompted")
   val trusted: slice[String] = ["CLOUD_AGENTS_CALLBACK_TOKEN=t", "CLOUD_AGENTS_DELEGATE_ALLOW=none:", "CLOUD_AGENTS_TRUST_REPO_MCP=1"]
   assertEqual(oversightMode("claude", trusted), "unknown", "so do trusted repository MCP servers")
+  val mcp: slice[String] = ["CLOUD_AGENTS_CALLBACK_TOKEN=t", "CLOUD_AGENTS_DELEGATE_ALLOW=none:", "CLOUD_AGENTS_MCP_SERVERS_B64=eA=="]
+  assertEqual(oversightMode("claude", mcp), "unknown", "and profile-granted MCP servers")
 }
 
 test "network: what the container really gets" {
