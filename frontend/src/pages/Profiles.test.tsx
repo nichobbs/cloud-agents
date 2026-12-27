@@ -402,4 +402,21 @@ describe('Profiles observer settings', () => {
     await user.click(screen.getByRole('button', { name: 'Update profile' }));
     expect(api.setDetectCancel).not.toHaveBeenCalled();
   });
+
+  it('turns delegation off, keeping the typed list if unticked', async () => {
+    const user = userEvent.setup();
+    render(<Profiles />);
+    await screen.findByText('No profiles yet — create one above.');
+
+    await user.type(screen.getByLabelText('Profile name'), 'solo');
+    await user.type(screen.getByLabelText('Delegation allowed to'), 'codex');
+    await user.click(screen.getByLabelText('Turn delegation off'));
+    await user.click(screen.getByLabelText('Turn delegation off'));
+    expect(screen.getByLabelText('Delegation allowed to')).toHaveValue('codex');
+    await user.click(screen.getByLabelText('Turn delegation off'));
+    expect(screen.getByLabelText('Delegation allowed to')).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Create profile' }));
+
+    expect(api.addProfile).toHaveBeenCalledWith(expect.objectContaining({ delegateAllow: 'none:' }));
+  });
 });

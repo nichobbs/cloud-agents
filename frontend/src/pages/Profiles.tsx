@@ -106,6 +106,8 @@ export function Profiles() {
   const [tools, setTools] = useState<string[]>([]);
   const [setupScript, setSetupScript] = useState('');
   const [delegateAllow, setDelegateAllow] = useState('');
+  // Separate from the text, so unticking brings the previous allowlist back.
+  const [delegationOff, setDelegationOff] = useState(false);
   const editingIdRef = useRef<string | null>(null);
   const [observer, setObserver] = useState<ObserverSettings>(DEFAULT_OBSERVER);
   const [observerLoading, setObserverLoading] = useState(false);
@@ -170,6 +172,7 @@ export function Profiles() {
     setTools([]);
     setSetupScript('');
     setDelegateAllow('');
+    setDelegationOff(false);
     setObserver(DEFAULT_OBSERVER);
     setObserverLoading(false);
     setTrustRepoMcp(false);
@@ -192,7 +195,8 @@ export function Profiles() {
     setToolMode(p.toolMode ?? 'all');
     setTools(p.tools ?? []);
     setSetupScript(p.setupScript ?? '');
-    setDelegateAllow(p.delegateAllow ?? '');
+    setDelegationOff(p.delegateAllow === 'none:');
+    setDelegateAllow(p.delegateAllow === 'none:' ? '' : (p.delegateAllow ?? ''));
     setObserver(DEFAULT_OBSERVER);
     setTrustRepoMcp(false);
     setCancelRules([]);
@@ -271,7 +275,7 @@ export function Profiles() {
       toolMode,
       tools: toolMode === 'selected' ? tools : [],
       setupScript,
-      delegateAllow: delegateAllow.trim(),
+      delegateAllow: delegationOff ? 'none:' : delegateAllow.trim(),
     };
     try {
       let profileId = editingId;
@@ -555,13 +559,22 @@ export function Profiles() {
         </div>
 
         <div style={grantsBoxStyle}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', ...labelStyle }}>
+            <input
+              type="checkbox"
+              checked={delegationOff}
+              onChange={e => setDelegationOff(e.target.checked)}
+            />
+            Turn delegation off
+          </label>
           <label style={fieldStyle}>
             <span style={labelStyle}>Delegation allowed to</span>
             <input
               style={selectStyle}
-              value={delegateAllow}
+              value={delegationOff ? '' : delegateAllow}
+              disabled={delegationOff}
               onChange={e => setDelegateAllow(e.target.value)}
-              placeholder="any harness and model"
+              placeholder={delegationOff ? 'delegation is off' : 'any harness and model'}
               spellCheck={false}
               aria-label="Delegation allowed to"
             />
@@ -750,7 +763,7 @@ export function Profiles() {
               tools: {p.toolMode === 'selected' ? `${p.tools.length} selected` : 'all'}
             </span>
             {p.setupScript && <span style={badgeStyle}>setup script</span>}
-            {p.delegateAllow && <span style={badgeStyle}>delegate: {p.delegateAllow}</span>}
+            {p.delegateAllow && <span style={badgeStyle}>delegate: {p.delegateAllow === 'none:' ? 'off' : p.delegateAllow}</span>}
           </div>
           {p.credentialMode === 'selected' && p.credentials.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>

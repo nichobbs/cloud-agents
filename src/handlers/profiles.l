@@ -219,11 +219,23 @@ pub func isValidToolName(name: in String): Bool {
   return false
 }
 
-/// A delegation allowlist: "" (no limit), or comma-separated entries, each a
+/// The stored form of the delegation allowlist: trimmed, with "none" spelled
+/// "none:" (delegation off), the value delegate-task matches nothing against and
+/// CloudAgents.RunPosture reads as "delegation limited to nothing".
+pub func normalizedDelegateAllow(list: in String): String {
+  val t = list.trim()
+  return if t == "none" or t == "none:" then "none:" else t
+}
+
+/// A delegation allowlist: "" (no limit), "none" or "none:" alone (delegation
+/// off), or comma-separated entries, each a
 /// worker harness alone or HARNESS:GLOB where GLOB is letters, digits and
 /// . _ - / * ?. Mirrors what docker/delegate-task.sh's `allowed` matches, so
 /// a typo is rejected here instead of silently allowing nothing.
 pub func isValidDelegateAllow(list: in String): Bool {
+  if normalizedDelegateAllow(list) == "none:" {
+    return true
+  }
   if list.length > maxDelegateAllowLen {
     return false
   }
@@ -346,7 +358,7 @@ func validateSaveProfile(req: in SaveProfileRequest): Option[Web.ApiError] {
     return Some(value = Web.badRequest("setupScript is too long (max 24576 characters)"))
   }
   if not isValidDelegateAllow(req.delegateAllow) {
-    return Some(value = Web.badRequest("delegateAllow must be comma-separated entries of opencode, claude, codex or gemini, optionally followed by :MODEL-GLOB (letters, digits, . _ - / * ?), at most 2000 characters"))
+    return Some(value = Web.badRequest("delegateAllow must be none, or comma-separated entries of opencode, claude, codex or gemini, optionally followed by :MODEL-GLOB (letters, digits, . _ - / * ?), at most 2000 characters"))
   }
   // In 'selected' mode, every granted name must be a valid env-var name, and
   // no name may repeat: profileCredentialStatements inserts one row per
@@ -476,7 +488,7 @@ pub func addProfileHandler(req: in SaveProfileRequest): Result[Profile, Web.ApiE
     normalizedToolMode(req.toolMode),
     toolsFor(req),
     req.setupScript,
-    req.delegateAllow.trim(),
+    normalizedDelegateAllow(req.delegateAllow),
   ) {
     case Ok(p) -> return Ok(p)
     case Err(e) -> {
@@ -533,7 +545,7 @@ pub func updateProfileHandlerWith(
     case Err(e) -> return Err(dbError(e))
   }
   var setupScript = req.setupScript
-  var delegateAllow = req.delegateAllow.trim()
+  var delegateAllow = normalizedDelegateAllow(req.delegateAllow)
   if not hasSetupScript or not hasDelegateAllow {
     match getProfile(pid, sc) {
       case Ok(Some(existing)) -> {

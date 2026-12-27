@@ -354,6 +354,12 @@ test "a profile's setup script is validated, stored, returned and replaced" {
 
 test "delegateAllow validation matches what delegate-task understands" {
   assertTrue(isValidDelegateAllow(""), "empty means no limit")
+  assertTrue(isValidDelegateAllow("none") and isValidDelegateAllow(" none: "), "delegation off")
+  assertTrue(not isValidDelegateAllow("none, claude"), "off is not mixed with entries")
+  assertTrue(not isValidDelegateAllow("none:*"), "off takes no glob")
+  assertEqual(normalizedDelegateAllow(" none "), "none:", "none is stored as none:")
+  assertEqual(normalizedDelegateAllow("none:"), "none:", "none: is kept")
+  assertEqual(normalizedDelegateAllow(" claude "), "claude", "lists are trimmed only")
   assertTrue(isValidDelegateAllow("claude"), "a bare worker harness")
   assertTrue(isValidDelegateAllow("opencode:*-free, codex:gpt-5*,gemini:gemini-3-flash"), "globs with spaces after commas")
   assertTrue(isValidDelegateAllow("opencode:opencode/big-pickle"), "an opencode provider/model")

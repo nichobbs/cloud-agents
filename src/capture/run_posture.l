@@ -26,8 +26,8 @@ val maxListLength = 100
 /// approval-bypass flags. Claude is `prompted` only when the permission-prompt
 /// tool is wired up (a callback token, not an observer), `delegate-task`, which
 /// starts children with bypass flags, is limited to nothing, and nothing else of
-/// the run's runs code unprompted (a profile setup script, trusted repository MCP
-/// servers). Anything else is `unknown`.
+/// the run's runs code unprompted (a profile setup script, profile or trusted
+/// repository MCP servers). Anything else is `unknown`.
 pub func oversightMode(harness: in String, envs: in slice[String]): String {
   if hasEnv(envs, "CLOUD_AGENTS_OBSERVER=1") {
     return "unknown"
@@ -45,7 +45,8 @@ pub func oversightMode(harness: in String, envs: in slice[String]): String {
     }
   }
   for e in envs {
-    if e.startsWith("CLOUD_AGENTS_SETUP_SCRIPT_B64=") or e == "CLOUD_AGENTS_TRUST_REPO_MCP=1" {
+    if e.startsWith("CLOUD_AGENTS_SETUP_SCRIPT_B64=") or e.startsWith("CLOUD_AGENTS_MCP_SERVERS_B64=") or
+      e == "CLOUD_AGENTS_TRUST_REPO_MCP=1" {
       return "unknown"
     }
   }
