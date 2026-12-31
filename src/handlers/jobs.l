@@ -33,6 +33,7 @@ import CloudAgents.Docker
 import CloudAgents.Handlers
 import CloudAgents.Proxy
 import CloudAgents.Repository
+import CloudAgents.RunCancel
 import CloudAgents.Ledger.Service
 import CloudAgents.PgStore.Freezes
 import CloudAgents.SessionStore
@@ -639,7 +640,9 @@ pub func runOneJob(claim: in CloudAgents.Repository.ClaimedJob): JobRunOutcome {
       JobSucceeded
     }
     case Err(msg) -> {
-      if runId.length > 0 {
+      // A rule's cancel has already recorded the run as cancelled.
+      val ruleCancelled = msg.startsWith(CloudAgents.RunCancel.ruleCancelPrefix())
+      if runId.length > 0 and not ruleCancelled {
         val _ = CloudAgents.Repository.recordRunEnd(runId, sc, "failed")
         val _ = CloudAgents.Repository.enqueueWebhookEvent(sc, sessionId, runId, "failed")
         // Session ledger observer (docs/session-ledger.md §10): queue an
@@ -653,7 +656,8 @@ pub func runOneJob(claim: in CloudAgents.Repository.ClaimedJob): JobRunOutcome {
       // /api/sessions/{id}/runs, the webhook outbox, and server logs are the
       // only other signals, and none of them is the primary UI surface a
       // human reopening the session sees.
-      match CloudAgents.Repository.addMessage(sessionId, sc, "agent", "Scheduled run failed: " + msg) {
+      val outcome = if ruleCancelled { "Scheduled run stopped: " } else { "Scheduled run failed: " }
+      match CloudAgents.Repository.addMessage(sessionId, sc, "agent", outcome + msg) {
         case Ok(_) -> ()
         case Err(e) -> println(
           "WARNING: failed to persist failure message for scheduled job session " + sessionId + ": " +

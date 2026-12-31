@@ -193,6 +193,9 @@ every row, so they stay right however large a session grows.
    that can fail runs before the claim, and a failed read-back releases the
    batch, so an error reply never loses feedback. The read-back joins the
    answered entry's summary, so nothing else is read after the claim.
+   Delivery is at-most-once over the transport: there is no acknowledgement,
+   so a reply lost after the claim commits (a dropped response, or a crash
+   while serialising it) leaves the batch marked delivered.
 2. **Nudge**: every ledger reply includes the pending count and a hint.
 3. **Push at next run**: when feedback is waiting, MCP callbacks are enabled
    (`CLOUD_AGENTS_MCP_CALLBACKS` is not `0`) and the session's profile

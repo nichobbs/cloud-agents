@@ -689,8 +689,12 @@ cloud_agents_neutralise_repo_mcp_approvals /workspace "$HOME" \
 # docs/tool-installs.md). Neither can block the prompt run.
 # shellcheck source=user-tools.sh
 source /usr/local/bin/user-tools.sh
+cloud_agents_phase "entrypoint" prepared
+cloud_agents_timing_report "entrypoint"
 cloud_agents_user_tools_env
+cloud_agents_install_timing_env
 cloud_agents_run_setup_script "entrypoint"
+cloud_agents_phase "entrypoint" tools_ready
 
 # No recursive /workspace chown here any more (#652): everything above
 # (clone/reconcile-repos.sh/inject-library.sh/the mcp.json and settings.json

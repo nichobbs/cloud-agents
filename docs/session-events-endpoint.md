@@ -10,7 +10,7 @@ half of `testamur/docs/specs/graph-handoff.md`).
 ## 1. Purpose and scope
 
 The store persists a session's hash-chained `CaptureEvent`s
-(`session_events`, migration `0030`) and reads them back with
+(`session_events`, in the `0001_baseline` Postgres schema) and reads them back with
 `sessionEventsAfterSeq`. This work package is the read-side HTTP surface:
 a single authenticated GET that streams a session's events, oldest first,
 from a caller-supplied `seq` cursor — the exact shape a resumable, incremental

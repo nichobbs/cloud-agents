@@ -7,6 +7,7 @@ package CloudAgents.OAuthTests
 
 import Std.Core
 import Std.Environment
+import Std.File
 import CloudAgents.Scope
 import Std.Testing
 import Std.Uuid
@@ -975,6 +976,8 @@ test "ensureFreshGitHubToken gives a clear reconnect message once the refresh to
     case Err(e) -> {
       assertEqualInt(e.status, 401, "dead refresh token -> 401")
       assertEqual(e.message, reconnectGitHubMessage(), "actionable reconnect message, not a generic failure")
+      assertEqualInt(e.detail.length.toInt(), 1, "one code")
+      assertEqual(e.detail[0], reconnectGitHubCode(), "the code the frontend matches")
     }
   }
 }
@@ -1119,3 +1122,15 @@ test "a fresh deployment with no whitelist rejects an arbitrary GitHub user, and
   clearOAuthEnv()
 }
 
+// The frontend tells a dead vaulted token from an ended session by the code, so a 401 built from the bare message
+// signs the user out (#1536). The GitHub calls behind these routes cannot be faked here, so pin the source.
+test "every reconnect refusal carries the code" {
+  for path in ["src/handlers/open_pr.l", "src/handlers/proxy.l"] {
+    val src = match Std.File.readText(path) {
+      case Ok(t) -> t
+      case Err(_) -> panic("unreadable: " + path)
+    }
+    assertTrue(src.contains("reconnectGitHubError()"), path + " refuses with the coded error")
+    assertFalse(src.contains("reconnectGitHubMessage()"), path + " never refuses with the bare message")
+  }
+}

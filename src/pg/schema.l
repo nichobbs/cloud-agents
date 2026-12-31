@@ -80,12 +80,19 @@ pub func migrations(): slice[PgMigration] {
     PgMigration(version = "0027_run_model_tokens", statements = runModelTokenStatements()),
     PgMigration(version = "0028_model_caps", statements = modelCapStatements()),
     PgMigration(version = "0029_handoff_token_org_model", statements = handoffTokenOrgModelStatements()),
-    PgMigration(version = "0030_tenant_ingress_keys", statements = tenantIngressKeyStatements())
+    PgMigration(version = "0030_tenant_ingress_keys", statements = tenantIngressKeyStatements()),
+    PgMigration(version = "0031_tenant_platform_mint_keys", statements = tenantPlatformMintKeyStatements()),
+    PgMigration(version = "0032_platform_token_grants", statements = platformTokenGrantStatements()),
+    PgMigration(version = "0034_ledger_detected", statements = ledgerDetectedStatements()),
+    PgMigration(version = "0035_run_postures", statements = runPostureStatements()),
+    PgMigration(version = "0036_egress_contacts", statements = egressContactStatements()),
+    PgMigration(version = "0037_egress_reports", statements = egressReportStatements()),
+    PgMigration(version = "0038_egress_credentials", statements = egressCredentialStatements())
   ]
 }
 
 pub func latestVersion(): String {
-  return "0030_tenant_ingress_keys"
+  return "0038_egress_credentials"
 }
 
 // ─── Fragments ──────────────────────────────────────────────────────────────
@@ -1047,6 +1054,17 @@ func tenantIngressKeyStatements(): slice[String] {
   )
 }
 
+/// 0031: a per-tenant platform `mint` key (docs/runner-credentials.md "Platform-minted tokens"). One row per
+/// tenant; the bearer is encrypted at rest and never read back by an endpoint, only decrypted to ask the
+/// platform for a run's repository token.
+func tenantPlatformMintKeyStatements(): slice[String] {
+  return tenantTable(
+    "tenant_platform_mint_keys",
+    "value_encrypted text NOT NULL, updated_by text NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(), " +
+      "PRIMARY KEY (tenant_id)"
+  )
+}
+
 /// 0016: a per-tenant GitHub App (docs/tenant-github-apps.md). One row per tenant; the
 /// private key is encrypted at rest and never read back by an endpoint.
 func tenantGithubAppStatements(): slice[String] {
@@ -1344,6 +1362,215 @@ func handoffPushGrantStatements(): slice[String] {
   ]
 }
 
+/// Migration 0032: a grant row can record a token the platform minted (source `platform_token`) and a
+/// run that fell back to the vault token because the platform could not be reached
+/// (`app_fallback = 'platform_unavailable'`). Privileges are unchanged: INSERT and SELECT only.
+func platformTokenGrantStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_repo_source_check",
+    "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_repo_source_check " +
+      "CHECK (repo_source IN ('app_token', 'vault', 'none', 'request_secret', 'app_token_renewal', 'handoff_push', 'platform_token'))",
+    "ALTER TABLE public.run_credential_grants DROP CONSTRAINT run_credential_grants_app_fallback_check",
+    "ALTER TABLE public.run_credential_grants ADD CONSTRAINT run_credential_grants_app_fallback_check " +
+      "CHECK (app_fallback IN ('', 'not_configured', 'no_installation', 'repos_not_covered', 'platform_unavailable'))"
+  ]
+}
+
+/// Migration 0035 (testamur#375): how each run was STARTED (network policy and oversight mode), for the
+/// `run` object of its provenance ingest. Its own table rather than columns on `run_credential_grants`,
+/// which gets further rows during a run (renewals, `request_secret`). Global and append-only like it.
+func runPostureStatements(): slice[String] {
+  return [
+    "CREATE TABLE public.run_postures (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, " +
+      "occurred_at timestamptz NOT NULL DEFAULT now(), " +
+      "session_id text NOT NULL CHECK (session_id <> ''), " +
+      "run_seq integer NOT NULL, " +
+      "tenant_id text NOT NULL CHECK (tenant_id <> ''), " +
+      "network_policy text NOT NULL CHECK (network_policy IN ('none', 'restricted', 'full')), " +
+      "oversight_mode text NOT NULL CHECK (oversight_mode IN ('prompted', 'bypassed', 'unknown')), " +
+      "started_at timestamptz NOT NULL)",
+    "CREATE INDEX run_postures_session ON public.run_postures (tenant_id, session_id, run_seq)",
+    "REVOKE ALL ON public.run_postures FROM PUBLIC",
+    "GRANT SELECT, INSERT ON public.run_postures TO cloudagents_app"
+  ]
+}
+
+/// Migration 0034 (0033 is testamur#373's): ledger entries written by the behaviour rules
+/// (docs/sequence-detection.md). `detect_key` is "" for every other entry and unique per session
+/// otherwise, so one (run, rule, target) is one entry however often it is hit.
+func ledgerDetectedStatements(): slice[String] {
+  return [
+    "ALTER TABLE public.ledger_entries DROP CONSTRAINT ledger_entries_source_check",
+    "ALTER TABLE public.ledger_entries ADD CONSTRAINT ledger_entries_source_check " +
+      "CHECK (source IN ('declared', 'observed', 'system', 'detected'))",
+    "ALTER TABLE public.ledger_entries ADD COLUMN detect_key text NOT NULL DEFAULT ''",
+    "CREATE UNIQUE INDEX ledger_entries_detect_key ON public.ledger_entries (tenant_id, session_id, detect_key) " +
+      "WHERE detect_key <> ''",
+    // The rules a profile pre-authorises to cancel a run, comma separated; "" = never.
+    "ALTER TABLE public.profiles ADD COLUMN detect_cancel_rules text NOT NULL DEFAULT ''"
+  ]
+}
+
+/// Migration 0036: what each run connected to (docs/egress-policy.md "Collection").
+/// `egress_contacts` holds one row per (run, host, port, decision) of counts from the proxy
+/// log; `egress_batches` makes a redelivered collector batch a no-op per tenant; both are
+/// tenant tables. `egress_collector` is one global row saying how far the log has been read.
+/// The collector knows a run only by its session id, so `egress_session_scope` (owned by
+/// the claimer, like the other cross-tenant lookups) gives the tenant and owner, nothing else.
+func egressContactStatements(): slice[String] {
+  return concat(
+    [
+      tenantTable(
+        "egress_contacts",
+        "session_id text NOT NULL, run_seq integer NOT NULL, host text NOT NULL, port integer NOT NULL, " +
+          "decision text NOT NULL CHECK (decision IN ('allow', 'deny', 'invalid')), failed boolean NOT NULL, " +
+          "attempts bigint NOT NULL, bytes bigint NOT NULL, first_at timestamptz NOT NULL, last_at timestamptz NOT NULL, " +
+          "PRIMARY KEY (tenant_id, session_id, run_seq, host, port, decision, failed)"
+      ),
+      tenantTable(
+        "egress_batches",
+        "batch text NOT NULL, received_at timestamptz NOT NULL DEFAULT now(), PRIMARY KEY (tenant_id, batch)"
+      ),
+      [
+        "CREATE TABLE public.egress_collector (id integer PRIMARY KEY CHECK (id = 1), " +
+          "read_through timestamptz, gap_at timestamptz, seen_at timestamptz NOT NULL DEFAULT now())",
+        "GRANT SELECT, INSERT, UPDATE ON public.egress_collector TO cloudagents_app",
+        "CREATE FUNCTION public.egress_session_scope(p_session text) " +
+          "RETURNS TABLE (tenant_id text, user_id text) LANGUAGE sql STABLE SECURITY DEFINER " +
+          "SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "SELECT s.tenant_id, s.user_id FROM public.sessions AS s WHERE s.id = p_session $fn$",
+        // Privileges first, while cloudagents_owner still owns the function (see claimFunctions).
+        "REVOKE ALL ON FUNCTION public.egress_session_scope(text) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION public.egress_session_scope(text) TO cloudagents_app",
+        "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_session_scope(text) OWNER TO cloudagents_claimer",
+        "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
+      ]
+    ]
+  )
+}
+
+/// Migration 0037: the runs whose connections are reported to the platform (docs/egress-policy.md
+/// "Reporting"). A row is written when a run starts, so every outcome is reported; `ended_at` is
+/// set by `claim_egress_reports` once the session is no longer running that run. The claim (owned
+/// by the claimer) returns runs whose report is due: ended and the log read past the end (or 15
+/// minutes gone by), or reported already and more lines have arrived since.
+func egressReportStatements(): slice[String] {
+  return concat(
+    [
+      tenantTable(
+        "egress_runs",
+        "session_id text NOT NULL, run_seq integer NOT NULL, user_id text NOT NULL, harness text NOT NULL, " +
+          "repo_url text NOT NULL, policy text NOT NULL CHECK (policy IN ('restricted', 'none', 'full')), " +
+          "other_paths boolean NOT NULL, started_at timestamptz NOT NULL DEFAULT now(), ended_at timestamptz, " +
+          "sent_at timestamptz, outbox_id text NOT NULL DEFAULT '', claimed_until timestamptz, " +
+          // Bumped by every batch of lines for the run; a report records the one it read.
+          "revision bigint NOT NULL DEFAULT 0, sent_revision bigint NOT NULL DEFAULT 0, " +
+          "PRIMARY KEY (tenant_id, session_id, run_seq)"
+      ),
+      claimerPolicies("egress_runs"),
+      [
+        "GRANT SELECT ON public.egress_collector TO cloudagents_claimer",
+        "GRANT SELECT (run_seq) ON public.sessions TO cloudagents_claimer",
+        "GRANT SELECT (tenant_id, session_id, run_seq, user_id, ended_at, sent_at, claimed_until, revision, sent_revision), " +
+          "UPDATE (ended_at, claimed_until) ON public.egress_runs TO cloudagents_claimer",
+        "CREATE FUNCTION public.claim_egress_reports(p_limit integer, p_lease_seconds integer) " +
+          "RETURNS TABLE (tenant_id text, session_id text, run_seq integer, user_id text) " +
+          "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "UPDATE public.egress_runs AS r SET ended_at = now() WHERE r.ended_at IS NULL AND NOT EXISTS (" +
+          "SELECT 1 FROM public.sessions AS s WHERE s.tenant_id = r.tenant_id AND s.id = r.session_id " +
+          "AND s.status = 'RUNNING' AND s.run_seq <= r.run_seq); " +
+          "UPDATE public.egress_runs AS r SET claimed_until = now() + make_interval(secs => p_lease_seconds) " +
+          "FROM (SELECT q.tenant_id, q.session_id, q.run_seq FROM public.egress_runs AS q " +
+          "WHERE q.ended_at IS NOT NULL AND (q.claimed_until IS NULL OR q.claimed_until < now()) AND (" +
+          "(q.sent_at IS NULL AND (q.ended_at < now() - interval '15 minutes' OR EXISTS (" +
+          "SELECT 1 FROM public.egress_collector AS c WHERE c.read_through > q.ended_at + interval '5 seconds'))) " +
+          "OR (q.sent_at IS NOT NULL AND q.revision > q.sent_revision)) " +
+          "ORDER BY q.ended_at LIMIT LEAST(GREATEST(p_limit, 0), 100) " +
+          "FOR UPDATE SKIP LOCKED) AS d " +
+          "WHERE r.tenant_id = d.tenant_id AND r.session_id = d.session_id AND r.run_seq = d.run_seq " +
+          "RETURNING r.tenant_id, r.session_id, r.run_seq, r.user_id $fn$",
+        "CREATE FUNCTION public.egress_run_scope(p_session text) " +
+          "RETURNS TABLE (tenant_id text, user_id text) LANGUAGE sql STABLE SECURITY DEFINER " +
+          "SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "SELECT r.tenant_id, r.user_id FROM public.egress_runs AS r WHERE r.session_id = p_session LIMIT 1 $fn$",
+        "REVOKE ALL ON FUNCTION public.egress_run_scope(text) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION public.egress_run_scope(text) TO cloudagents_app",
+        "REVOKE ALL ON FUNCTION public.claim_egress_reports(integer, integer) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION public.claim_egress_reports(integer, integer) TO cloudagents_app",
+        "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
+        "ALTER FUNCTION public.claim_egress_reports(integer, integer) OWNER TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_run_scope(text) OWNER TO cloudagents_claimer",
+        "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
+      ]
+    ]
+  )
+}
+
+/// Migration 0038: every proxy credential handed to a container, so it can be revoked when the
+/// container's run ends (testamur#373, cloud-agents#1563). `egress_revocations` (called for the
+/// log collector) revokes numbered runs that are over, marks the ones the collector says it wrote
+/// to the proxy's list, and returns that list. `egress_stale_credential` answers, across tenants
+/// because a home volume is shared by a user and harness, whether another credential could still
+/// have been used during a run.
+func egressCredentialStatements(): slice[String] {
+  return concat(
+    [
+      tenantTable(
+        "egress_credentials",
+        "ref text NOT NULL CHECK (ref <> ''), user_id text NOT NULL, harness text NOT NULL, session_id text NOT NULL, " +
+          "run_seq integer NOT NULL, issued_at timestamptz NOT NULL DEFAULT now(), expires_at timestamptz NOT NULL, " +
+          "revoked_at timestamptz, confirmed_at timestamptz, PRIMARY KEY (tenant_id, ref)"
+      ),
+      claimerPolicies("egress_credentials"),
+      [
+        "CREATE INDEX egress_credentials_user ON public.egress_credentials (user_id, harness, expires_at)",
+        "GRANT SELECT, UPDATE (revoked_at, confirmed_at) ON public.egress_credentials TO cloudagents_claimer",
+        // `p_applied_through`: the `through` of the list the proxy is enforcing, "" when it has none,
+        // which undoes every confirmation. `through` is a little in the past so that a revocation
+        // still committing is not counted as listed. The list is never cut short: a credential that
+        // dropped off it would work again.
+        "CREATE FUNCTION public.egress_revocations(p_applied_through text) RETURNS TABLE (through text, refs text) " +
+          "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "UPDATE public.egress_credentials AS c SET revoked_at = now() WHERE c.revoked_at IS NULL " +
+          "AND c.run_seq >= 0 AND c.expires_at > now() AND NOT EXISTS (SELECT 1 FROM public.sessions AS s " +
+          "WHERE s.tenant_id = c.tenant_id AND s.id = c.session_id AND s.status = 'RUNNING' AND s.run_seq <= c.run_seq); " +
+          "UPDATE public.egress_credentials AS c SET confirmed_at = NULL WHERE p_applied_through = '' " +
+          "AND c.confirmed_at IS NOT NULL AND c.expires_at > now(); " +
+          "UPDATE public.egress_credentials AS c SET confirmed_at = now() WHERE c.confirmed_at IS NULL " +
+          "AND c.revoked_at <= NULLIF(p_applied_through, '')::timestamptz; " +
+          "SELECT to_char((now() - interval '5 seconds') AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), " +
+          "COALESCE(string_agg(c.ref, ' '), '') FROM public.egress_credentials AS c " +
+          "WHERE c.revoked_at IS NOT NULL AND c.expires_at > now() $fn$",
+        // A push is not a numbered run: its credential ends with its container.
+        "CREATE FUNCTION public.egress_revoke(p_ref text) RETURNS void " +
+          "LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "UPDATE public.egress_credentials AS c SET revoked_at = now() " +
+          "WHERE c.ref = p_ref AND c.revoked_at IS NULL $fn$",
+        "CREATE FUNCTION public.egress_stale_credential(p_user text, p_harness text, p_session text, " +
+          "p_run_seq integer, p_from timestamptz, p_to timestamptz) RETURNS boolean " +
+          "LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $fn$ " +
+          "SELECT EXISTS (SELECT 1 FROM public.egress_credentials AS c WHERE c.user_id = p_user " +
+          "AND c.harness = p_harness AND NOT (c.session_id = p_session AND c.run_seq = p_run_seq) " +
+          "AND c.issued_at < p_to AND c.expires_at > p_from " +
+          // Two seconds: the proxy may remember a verified credential for one.
+          "AND (c.confirmed_at IS NULL OR c.confirmed_at + interval '2 seconds' > p_from)) $fn$",
+        "REVOKE ALL ON FUNCTION public.egress_revocations(text) FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION public.egress_revoke(text) FROM PUBLIC",
+        "REVOKE ALL ON FUNCTION public.egress_stale_credential(text, text, text, integer, timestamptz, timestamptz) FROM PUBLIC",
+        "GRANT EXECUTE ON FUNCTION public.egress_revocations(text) TO cloudagents_app",
+        "GRANT EXECUTE ON FUNCTION public.egress_revoke(text) TO cloudagents_app",
+        "GRANT EXECUTE ON FUNCTION public.egress_stale_credential(text, text, text, integer, timestamptz, timestamptz) TO cloudagents_app",
+        "GRANT CREATE ON SCHEMA public TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_revocations(text) OWNER TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_revoke(text) OWNER TO cloudagents_claimer",
+        "ALTER FUNCTION public.egress_stale_credential(text, text, text, integer, timestamptz, timestamptz) OWNER TO cloudagents_claimer",
+        "REVOKE CREATE ON SCHEMA public FROM cloudagents_claimer"
+      ]
+    ]
+  )
+}
+
 /// Migration 0023: the durable outcome of the end-of-run push of a hand-off session's branch and its
 /// draft pull request (docs/handoff-token.md "The hand-off summary"), so `GET
 /// /api/sessions/{id}/handoff-summary` can say whether the branch was pushed and which pull request
@@ -1504,11 +1731,6 @@ func importTokenExpiryStatements(): slice[String] {
   ]
 }
 
-/// Migration 0014: spaces (docs/superpowers feature-space-mvp). A space groups sessions
-/// around one plan and one contract; every table is tenant-owned (forced RLS) and, like the
-/// rest of the tenant tables, carries no foreign keys: ids are matched in the store. The
-/// CHECK constraints mirror the vocabularies in `CloudAgents.Spaces.Model`. A session is in
-/// at most one space (`space_sessions` is keyed by session).
 /// 0015: what redaction did to a captured event (docs/capture-redaction.md §3). The chained
 /// columns are unchanged; these three describe the redaction that produced them. No hash of the
 /// original line is kept (beside the redacted payload it would be a guessing oracle).
@@ -1519,6 +1741,11 @@ func captureRedactionStatements(): slice[String] {
   ]
 }
 
+/// Migration 0014: spaces (docs/superpowers feature-space-mvp). A space groups sessions
+/// around one plan and one contract; every table is tenant-owned (forced RLS) and, like the
+/// rest of the tenant tables, carries no foreign keys: ids are matched in the store. The
+/// CHECK constraints mirror the vocabularies in `CloudAgents.Spaces.Model`. A session is in
+/// at most one space (`space_sessions` is keyed by session).
 func spaceStatements(): slice[String] {
   return concat(
     [

@@ -27,12 +27,21 @@ import CloudAgents.WebSessionHandlers
 import CloudAgents.Audit
 import CloudAgents.SecurityEvents
 import CloudAgents.Repository
+import CloudAgents.EgressAuth
+import CloudAgents.EgressReport
+import CloudAgents.EgressReports
+import CloudAgents.PgStore.Egress
 import CloudAgents.RunnerEnv
 import CloudAgents.SessionStore
 import CloudAgents.Streaming
 import CloudAgents.Capture
 import CloudAgents.Capture.Render
 import CloudAgents.CheckpointBridge
+import CloudAgents.RunPosture
+import CloudAgents.PgStore.RunPostures
+import Testamur.CheckpointFormat.Canon.{JsonValue}
+import CloudAgents.Detect.Monitor
+import CloudAgents.RunCancel
 import CloudAgents.GraphIngestDrain
 import CloudAgents.Workspace
 import CloudAgents.ToolPolicy
@@ -385,15 +394,30 @@ pub async func createRunnerContainer(
   // The agent of a hand-off session (an `rf_` token's synthetic owner) never holds a write token:
   // its repository token is read-only, and cloud-agents pushes the branch itself after the run, from a
   // queue (CloudAgents.HandoffPushDrain, docs/runner-credentials.md "Hand-off runs").
-  val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredentialWith(
-    CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
+  // The platform key is read only for a run that may ask the platform; one that cannot be read
+  // refuses the run, like the organisation's own App.
+  var platform: Option[CloudAgents.RunnerBroker.PlatformAccess] = None
+  val strict = match tenantApp {
+    case Some(t) -> t.strictIsolation
+    case None -> false
+  }
+  if needsRepoCredential and not strict {
+    match CloudAgents.RunnerBroker.loadPlatformAccess(routeScope) {
+      case Ok(x) -> {
+        platform = x
+      }
+      case Err(msg) -> return Err(error = "Failed to read the organisation's platform key: " + msg)
+    }
+  }
+  val repoCredential = CloudAgents.RunnerBroker.resolveRepoCredentialFrom(
+    CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, platform, appConfig, requireApp, needsRepoCredential, repoUrl, extraRepos,
     CloudAgents.HandoffPush.runPermissionsJson(routeScope.userId), CloudAgents.Repository.nowMillisLong() / 1000.toLong()
   )
   var appTokenInUse = false
   var vaultRepoCredential = false
   match repoCredential {
     case RepoRefused(message) -> return Err(error = message)
-    case AppToken(token, expiresAt, _, _, _) -> {
+    case AppToken(token, expiresAt, _, _, _, _) -> {
       appTokenInUse = true
       envs = CloudAgents.RunnerEnv.withRepoToken(envs, token)
       envs = CloudAgents.RunnerEnv.withRepoTokenExpiry(envs, CloudAgents.RunnerCredentials.parseRfc3339Utc(expiresAt))
@@ -599,6 +623,12 @@ pub async func createRunnerContainer(
   if fullNetProblem.length > 0 {
     return Err(error = fullNetProblem)
   }
+  val npmProblem = CloudAgents.IngressRegistry.npmProxyOnlyProblem(
+    CloudAgents.IngressRegistry.npmProxyOnly(), CloudAgents.NetworkPolicy.effectivePolicy(policy)
+  )
+  if npmProblem.length > 0 {
+    return Err(error = npmProblem)
+  }
   val proxyEnv = CloudAgents.NetworkPolicy.proxyEnvForPolicy(policy)
   var pi = 0
   while pi < proxyEnv.length {
@@ -611,12 +641,14 @@ pub async func createRunnerContainer(
   // not a vault credential, so a profile's grants do not govern it, and it is recorded in the run's grant. A stored
   // key that cannot be read refuses the run: starting it without the proxy would quietly lose the protection the
   // tenant asked for. An observer runs no package manager and a `none` run cannot reach the proxy.
+  var registryProxied = false
   val ingressUrl = CloudAgents.IngressRegistry.configuredUrl()
   if ingressUrl.length > 0 and not isObserver and CloudAgents.NetworkPolicy.effectivePolicy(policy) != "none" {
     match CloudAgents.Repository.tenantIngressKey(routeScope) {
       case Ok(Some(ingressKey)) -> {
         if CloudAgents.IngressRegistry.isValidKey(ingressKey) {
           envs = CloudAgents.IngressRegistry.withRegistry(envs, ingressUrl, ingressKey)
+          registryProxied = true
           deliveredNames = deliveredNames.append(CloudAgents.IngressRegistry.keyEnvName)
         } else {
           return Err(error = "the organisation's ingress key is not usable, so the run was not started; set it again")
@@ -659,6 +691,35 @@ pub async func createRunnerContainer(
     case Ok(None) -> -1
     case Err(e) -> return Err(error = "could not determine the run's number, so its credential grant was not recorded and the run was not started: " + CloudAgents.Db.dbErrorMessage(e))
   }
+  // Name this run to the egress proxy (CloudAgents.EgressAuth), so its destinations are attributable.
+  val issuedAt = CloudAgents.Repository.nowMillisLong() / 1000i64
+  match CloudAgents.EgressAuth.credentialEnvs(
+    envs, CloudAgents.EgressAuth.configuredSecret(), CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), sessionId,
+    grantRunSeq, issuedAt,
+  ) {
+    case Ok(withRun) -> envs = withRun
+    case Err(msg) -> return Err(error = msg)
+  }
+  match recordEgressCredential(routeScope, harness, sessionId, grantRunSeq, CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), issuedAt) {
+    case Ok(_) -> ()
+    case Err(msg) -> return Err(error = msg)
+  }
+  // Remember the run, so what it connected to is reported however it ends (CloudAgents.EgressReports).
+  if grantRunSeq >= 0 and CloudAgents.EgressReports.destination() != None {
+    val effective = CloudAgents.NetworkPolicy.effectivePolicy(policy)
+    val otherPaths = orgPlan.applies or registryProxied or
+      Std.Environment.getVarOrDefault("CLOUD_AGENTS_EGRESS_NO_PROXY", "").length > 0
+    match CloudAgents.PgStore.Egress.recordRunStart(
+      routeScope,
+      CloudAgents.EgressReport.ReportRun(
+        sessionId = sessionId, runSeq = grantRunSeq, harness = harness, repoUrl = CloudAgents.EgressReport.withoutSecrets(repoUrl), policy = effective,
+        otherPaths = otherPaths, startedAt = "",
+      ),
+    ) {
+      case Ok(_) -> ()
+      case Err(e) -> return Err(error = "the run could not be recorded for egress reporting, so it was not started: " + CloudAgents.Db.dbErrorMessage(e))
+    }
+  }
   if orgPlan.applies {
     // Mint the per-run proxy token, then record the grant (model_source = org_proxy), in that order; a grant that cannot
     // be recorded revokes the token again and the run is not started. The token reaches the container only here, and
@@ -678,6 +739,15 @@ pub async func createRunnerContainer(
       case Ok(_) -> ()
       case Err(msg) -> return Err(error = msg)
     }
+  }
+  // How this run is started, for its provenance (testamur#375). Read from the final environment, so it matches
+  // what the container gets. Not a control: a failure only leaves those facts unknown.
+  if not isObserver {
+    recordRunPosture(
+      sessionId, grantRunSeq, routeScope.tenantId,
+      CloudAgents.RunPosture.recordedNetwork(CloudAgents.NetworkPolicy.effectivePolicy(policy), networkMode),
+      CloudAgents.RunPosture.oversightMode(harness, envs)
+    )
   }
   val createRes = await createContainerWithNetworkAndDns(client, image, envs, binds, networkMode, dnsServers)
   match createRes {
@@ -726,20 +796,6 @@ func dockerContainerId(raw: in String): Result[ContainerId, String] {
 /// parameter, seconds): SIGTERM, then SIGKILL after this long. The
 /// pre-0.7 `stopContainer` sent no `t`, so Docker applied this default.
 val stopGraceSec: Int = 10
-
-/// Seconds left until `deadlineMs` (epoch milliseconds), as a
-/// `waitContainer` client-side timeout: at least 1, and at most the 2147483s
-/// its contract allows.
-func waitTimeoutSec(deadlineMs: in Long): Int {
-  val remainingSec = (deadlineMs - CloudAgents.Repository.nowMillisLong()) / 1000.toLong()
-  if remainingSec < 1.toLong() {
-    return 1
-  }
-  if remainingSec > 2147483.toLong() {
-    return 2147483
-  }
-  return remainingSec.toInt()
-}
 
 /// Start the created runner container.
 pub async func startRunnerContainer(client: in DockerClient, containerId: in String): Result[Unit, String] {
@@ -859,7 +915,7 @@ async func waitForContainerAttempt(
   }
   // Each attempt's client-side timeout is the time left before the run's
   // wall-clock deadline, so a single `/wait` can't outlive the cap.
-  match await waitContainer(client, cid, waitTimeoutSec(deadlineMs)) {
+  match await waitContainer(client, cid, CloudAgents.RunnerEnv.waitTimeoutSec(deadlineMs, CloudAgents.Repository.nowMillisLong())) {
     case Ok(_) -> {
       return Ok(value = ())
     }
@@ -925,6 +981,22 @@ async func cleanupRunnerContainer(
     runScope(sessionId, userId),
     containerId
   )
+}
+
+// A credential that cannot be recorded could never be revoked, so the container is not started.
+func recordEgressCredential(
+  sc: in CloudAgents.Pg.TenantScope, harness: in String, sessionId: in String, runSeq: in Int, proxyUrl: in String,
+  issuedAt: in Long,
+): Result[Unit, String] {
+  return match CloudAgents.EgressAuth.issuedRef(CloudAgents.EgressAuth.configuredSecret(), proxyUrl, sessionId, runSeq, issuedAt) {
+    case None -> Ok(())
+    case Some(ref) -> match CloudAgents.PgStore.Egress.recordCredential(
+      sc, ref, harness, sessionId, runSeq, CloudAgents.EgressAuth.lifetimeSeconds
+    ) {
+      case Ok(_) -> Ok(())
+      case Err(e) -> Err("the run's egress credential could not be recorded, so it was not started: " + CloudAgents.Db.dbErrorMessage(e))
+    }
+  }
 }
 
 /// Retrieve output logs of the runner container.
@@ -1032,6 +1104,20 @@ func renewRunHeartbeat(sessionId: in String, userId: in String): Unit {
 /// The session's current container id ("" when unknown / not owned by the
 /// caller). Owner-scoped via getSession; runs on the request thread where the
 /// identity is stamped, matching getRunOutputFrom.
+// The container id as the run's own scope sees it: a job or observer run's
+// request identity is the owner's personal tenant, where an organisation
+// session has no row.
+func sessionContainerIdIn(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): String {
+  return match CloudAgents.SessionStore.getSession(sessionId, sc) {
+    case Ok(Some(s)) -> s.containerId
+    case Ok(None) -> ""
+    case Err(_) -> ""
+  }
+}
+
+// How many times a rule's cancel is tried before giving up.
+val maxCancelAttempts = 3
+
 func sessionContainerId(sessionId: in String): String {
   return match CloudAgents.SessionStore.getSession(sessionId, CloudAgents.Auth.requestScope()) {
     case Ok(Some(s)) -> s.containerId
@@ -1159,6 +1245,34 @@ func queueHandoffPush(
   CloudAgents.HandoffPushDrain.enqueueRun(sc, sessionId, repoUrl, branch, harness, profileId)
 }
 
+func recordRunPosture(sessionId: in String, runSeq: in Int, tenantId: in String, network: in String, mode: in String): Unit {
+  match CloudAgents.PgStore.RunPostures.record(sessionId, runSeq, tenantId, network, mode) {
+    case Ok(_) -> ()
+    case Err(e) -> println(
+      "WARNING: could not record how the run of session " + sessionId + " was started: " + CloudAgents.Db.dbErrorMessage(e)
+    )
+  }
+}
+
+// The finished run's `run` object, or None (no attestation of run facts) when they cannot be read.
+// `runSeq` is this run's own number, read while it was in progress (-1 if it could not be), so a
+// later run of the session can never lend this checkpoint its posture.
+func runObjectFor(
+  sessionId: in String, harness: in String, userId: in String, runSeq: in Int, toolUses: in Int
+): Option[JsonValue] {
+  if runSeq < 0 {
+    return None
+  }
+  val sc = runScope(sessionId, userId)
+  return match CloudAgents.PgStore.RunPostures.factsFor(sessionId, runSeq, sc, if harness == "" { "claude" } else { harness }) {
+    case Ok(facts) -> Some(value = CloudAgents.RunPosture.runObject(facts, toolUses))
+    case Err(e) -> {
+      println("WARNING: could not read the run facts of session " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      None
+    }
+  }
+}
+
 func emitRunnerCheckpoint(
   sessionId: in String,
   harness: in String,
@@ -1166,6 +1280,7 @@ func emitRunnerCheckpoint(
   model: in String,
   prompt: in String,
   rawNdjson: in String,
+  runSeq: in Int,
 ): Unit {
   // Opt-in only (#1020): no cost on the hot path unless provenance capture is on.
   if not captureCheckpointsEnabled() {
@@ -1242,7 +1357,12 @@ func emitRunnerCheckpoint(
       // destination configured" no-op live inside
       // CloudAgents.GraphIngestDrain.enqueueAndAttemptDelivery — see its doc
       // comment — so this call site no longer duplicates that logic.
-      match objectsToIngestJson(mapping.objects) {
+      // The reported `run` facts (testamur#375) go with a checkpoint only: there is nothing to attest without one.
+      val runFacts = match mapping.checkpointId {
+        case Some(_) -> runObjectFor(sessionId, harness, userId, runSeq, CloudAgents.RunPosture.toolUseCount(mapping.objects))
+        case None -> None
+      }
+      match objectsToIngestJsonWithRun(mapping.objects, runFacts) {
         case Err(se) -> println(
           "WARNING: checkpoint serialize failed for session " + sessionId + ": " + bridgeErrorMessage(se)
         )
@@ -1383,6 +1503,12 @@ pub func streamSessionMessage(
         CloudAgents.Db.dbErrorMessage(e)
     )
   }
+  // Behaviour rules over the run's own captured events (docs/sequence-detection.md).
+  val detector = CloudAgents.Detect.Monitor.begin(sessionId, pollScope, harness, prompt, runStartedAt, profileId)
+  // The run number a behaviour rule's cancel is aimed at, and the rule once it fired.
+  val detectRunSeq = runSeqOf(sessionId, pollScope)
+  var ruleCancel = ""
+  var cancelAttempts = 0
   var finished = false
   var clientGone = false
   var timedOut = false
@@ -1437,7 +1563,7 @@ pub func streamSessionMessage(
   // the WHOLE container log (Lyric.Docker's logs wrapper has no incremental
   // fetch), so a shorter interval just multiplies full-log refetches for a
   // long, chatty run without meaningfully improving perceived latency.
-  while not finished and not clientGone and not timedOut {
+  while not finished and not clientGone and not timedOut and ruleCancel.length == 0 {
     // Capture the interval this tick actually waited on BEFORE pollMs is
     // mutated below (reset to minPollMs on fresh output, or backed off via
     // nextPollMs on a quiet tick) — the heartbeat accumulator at the bottom
@@ -1464,6 +1590,7 @@ pub func streamSessionMessage(
       // on a write-failure retry). Best-effort: a persistence failure must never
       // break the live stream, the same posture as the callback events below.
       if rd.events.length.toInt() > 0 {
+        CloudAgents.Detect.Monitor.observe(detector, rd.events)
         match CloudAgents.Repository.appendSessionEventsRedacted(sessionId, pollScope, rd.events, rd.detections) {
           case Ok(_) -> ()
           // Best-effort: a persistence failure must never break the live stream.
@@ -1478,6 +1605,17 @@ pub func streamSessionMessage(
               ": " +
               CloudAgents.Db.dbErrorMessage(e)
           )
+        }
+      }
+      // Outside the events block, so a failed cancel is retried on quiet ticks too.
+      val wanted = CloudAgents.Detect.Monitor.wantsCancel(detector)
+      if not finished and wanted.length > 0 {
+        cancelAttempts = cancelAttempts + 1
+        if cancelForRule(sessionId, pollScope, detectRunSeq, containerId) {
+          ruleCancel = wanted
+          CloudAgents.Detect.Monitor.cancelDone(detector, true)
+        } else if cancelAttempts >= maxCancelAttempts {
+          CloudAgents.Detect.Monitor.cancelDone(detector, false)
         }
       }
       if rd.displayText.length > 0 {
@@ -1712,9 +1850,14 @@ pub func streamSessionMessage(
     if containerId.length == 0 {
       containerId = sessionContainerId(sessionId)
     }
+    if ruleCancel.length > 0 {
+      CloudAgents.Detect.Monitor.incomplete(detector, "cancelled by rule " + ruleCancel)
+      return Err(error = CloudAgents.RunCancel.ruleCancelPrefix() + ruleCancel)
+    }
     if containerId.length > 0 {
       val _ = terminateSessionContainer(containerId)
     }
+    CloudAgents.Detect.Monitor.incomplete(detector, if timedOut { "timed out" } else if sessionEnded { "session ended" } else { "client disconnected" })
     if timedOut {
       return Err(error = "Container run timed out after 30 minutes")
     }
@@ -1738,6 +1881,8 @@ pub func streamSessionMessage(
     // terminal `result` event (often newline-less) is captured and rendered,
     // not dropped — there is no later tick to re-read it (#973).
     val rd = CloudAgents.Capture.Render.renderLogDelta(finalLogs, offset, nextSeq, lastHash, true)
+    CloudAgents.Detect.Monitor.observe(detector, rd.events)
+    CloudAgents.Detect.Monitor.finish(detector)
     if rd.events.length.toInt() > 0 {
       match CloudAgents.Repository.appendSessionEventsRedacted(sessionId, runScope(sessionId, userId), rd.events, rd.detections) {
         case Ok(_) -> ()
@@ -1764,7 +1909,7 @@ pub func streamSessionMessage(
     // it starts with a fresh heartbeat (#1194).
     renewRunHeartbeat(sessionId, userId)
     writeBackClaudeLogin(sessionId, harness, userId)
-    emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs)
+    emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs, detectRunSeq)
     queueHandoffPush(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }
@@ -1775,7 +1920,50 @@ pub func streamSessionMessage(
   // streamed by the loop above (it writes each delta as it appears, independent of
   // the eventual success/failure). The caller (streamSendMessage) turns this Err
   // into a terminal `event: error` SSE frame.
+  CloudAgents.Detect.Monitor.incomplete(detector, "the run failed")
   return Err(error = cell.error)
+}
+
+// How often a run with no live client is checked mid-run, when it may be cancelled.
+val detectPollIntervalMs = 5000
+
+// The number of the run in progress, -1 when it cannot be read (then nothing is cancelled).
+func runSeqOf(sessionId: in String, sc: in CloudAgents.Pg.TenantScope): Int {
+  return match CloudAgents.SessionStore.currentRunSeq(sessionId, sc) {
+    case Ok(Some(n)) -> n
+    case _ -> -1
+  }
+}
+
+// A cancel a behaviour rule was pre-authorised to make: the user's cancel, step
+// for step (docs/sequence-detection.md). The marker names the run it was raised
+// for, so it never reaches a later one. True when the run was cancelled.
+func cancelForRule(sessionId: in String, sc: in CloudAgents.Pg.TenantScope, runSeq: in Int, containerId: in String): Bool {
+  if runSeq < 0 {
+    return false
+  }
+  match CloudAgents.SessionStore.requestCancelRun(sessionId, sc, runSeq) {
+    case Ok(true) -> ()
+    case Ok(false) -> return false
+    case Err(e) -> {
+      println("WARNING: a behaviour rule could not record a cancel for " + sessionId + ": " + CloudAgents.Db.dbErrorMessage(e))
+      return false
+    }
+  }
+  val runId = CloudAgents.RunCancel.beforeStop(sessionId, sc)
+  // Without the container there is nothing to show the run was stopped.
+  if containerId.length == 0 {
+    return false
+  }
+  match terminateSessionContainer(containerId) {
+      case Ok(_) -> ()
+      case Err(e) -> {
+        println("WARNING: a behaviour rule could not stop the container of " + sessionId + ": " + e)
+        return false
+      }
+  }
+  CloudAgents.RunCancel.afterStop(sessionId, sc, runId)
+  return true
 }
 
 // NOTE: all Result inspection below is match-based. The Std.Core convenience
@@ -1963,7 +2151,18 @@ pub func runSessionMessageBlocking(
   val runStartedAt = CloudAgents.Repository.nowMillis()
   var observerCheckMs = 0
   var heartbeatMs = 0
-  while not finished and not CloudAgents.DockerPolicy.hasExceededRunTimeout(CloudAgents.Repository.nowMillisLong(), startMs, runWallClockCapMs) {
+  val detectScope = runScope(sessionId, userId)
+  val detector = CloudAgents.Detect.Monitor.begin(sessionId, detectScope, harness, prompt, toString(startMs), profileId)
+  val detectRunSeq = runSeqOf(sessionId, detectScope)
+  // Only a profile that pre-authorises a cancel pays for reading the log mid-run.
+  val mayCancel = CloudAgents.Detect.Monitor.mayCancel(detector)
+  var ruleCancel = ""
+  var cancelAttempts = 0
+  var detectMs = 0
+  var detectOffset = 0
+  var detectSeq = 0.toLong()
+  var detectHash = ""
+  while not finished and ruleCancel.length == 0 and not CloudAgents.DockerPolicy.hasExceededRunTimeout(CloudAgents.Repository.nowMillisLong(), startMs, runWallClockCapMs) {
     finished = taskWaitMs(t, pollMs)
     heartbeatMs = heartbeatMs + pollMs
     if heartbeatMs >= CloudAgents.SessionStore.runHeartbeatIntervalMs {
@@ -1975,11 +2174,46 @@ pub func runSessionMessageBlocking(
       observerCheckMs = 0
       CloudAgents.Ledger.Observer.midRunTick(sessionId, runStartedAt)
     }
+    detectMs = detectMs + pollMs
+    if mayCancel and not finished and detectMs >= detectPollIntervalMs {
+      detectMs = 0
+      val containerId = sessionContainerIdIn(sessionId, detectScope)
+      if containerId.length > 0 {
+        val rd = CloudAgents.Capture.Render.renderLogDelta(partialContainerLogs(containerId), detectOffset, detectSeq, detectHash, false)
+        if rd.consumed > 0 {
+          detectOffset = detectOffset + rd.consumed
+          detectSeq = rd.nextSeq
+          detectHash = rd.lastHash
+          CloudAgents.Detect.Monitor.observe(detector, rd.events)
+        }
+        val wanted = CloudAgents.Detect.Monitor.wantsCancel(detector)
+        if wanted.length > 0 {
+          cancelAttempts = cancelAttempts + 1
+          if cancelForRule(sessionId, detectScope, detectRunSeq, containerId) {
+            ruleCancel = wanted
+            CloudAgents.Detect.Monitor.cancelDone(detector, true)
+          } else if cancelAttempts >= maxCancelAttempts {
+            CloudAgents.Detect.Monitor.cancelDone(detector, false)
+          }
+        }
+      }
+    }
+  }
+  if ruleCancel.length > 0 {
+    CloudAgents.Detect.Monitor.incomplete(detector, "cancelled by rule " + ruleCancel)
+    return Err(error = CloudAgents.RunCancel.ruleCancelPrefix() + ruleCancel)
   }
   if not finished {
-    val containerId = sessionContainerId(sessionId)
+    val containerId = sessionContainerIdIn(sessionId, detectScope)
+    val logs = if containerId.length > 0 { partialContainerLogs(containerId) } else { "" }
     if containerId.length > 0 {
       val _ = terminateSessionContainer(containerId)
+    }
+    if logs.length > 0 {
+      CloudAgents.Detect.Monitor.observe(detector, CloudAgents.Capture.parseStreamJson(logs, 0.toLong(), "").events)
+      CloudAgents.Detect.Monitor.incomplete(detector, "timed out")
+    } else {
+      CloudAgents.Detect.Monitor.unchecked(detector, "review", "timed out and its output could not be read")
     }
     return Err(error = "Container run timed out after 30 minutes")
   }
@@ -1989,11 +2223,15 @@ pub func runSessionMessageBlocking(
     // The end-of-run work below runs outside the poll loop; renew first so
     // it starts with a fresh heartbeat (#1194).
     renewRunHeartbeat(sessionId, userId)
+    // A run with no live client has no poll-loop capture: check it once, whole.
+    CloudAgents.Detect.Monitor.observe(detector, CloudAgents.Capture.parseStreamJson(finalLogs, 0.toLong(), "").events)
+    CloudAgents.Detect.Monitor.finish(detector)
     writeBackClaudeLogin(sessionId, harness, userId)
-    emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs)
+    emitRunnerCheckpoint(sessionId, harness, userId, model, prompt, finalLogs, detectRunSeq)
     queueHandoffPush(repoUrl, branch, sessionId, harness, profileId, userId)
     return Ok(value = CloudAgents.Capture.Render.renderFullLog(finalLogs))
   }
+  CloudAgents.Detect.Monitor.unchecked(detector, "info", "the run failed")
   return Err(error = cell.error)
 }
 
@@ -2117,6 +2355,22 @@ pub func runPushContainer(
     envs = envs.append(proxyEnv[pi])
     pi = pi + 1
   }
+  // A push is not a numbered run (-1); it still has to authenticate to the proxy.
+  val pushIssuedAt = CloudAgents.Repository.nowMillisLong() / 1000i64
+  match CloudAgents.EgressAuth.credentialEnvs(
+    envs, CloudAgents.EgressAuth.configuredSecret(), CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), sessionId,
+    -1, pushIssuedAt,
+  ) {
+    case Ok(withRun) -> envs = withRun
+    case Err(msg) -> return Err(error = msg)
+  }
+  // Labelled "push": it mounts no home volume, so no run can have kept it.
+  match recordEgressCredential(
+    runScope(sessionId, userId), "push", sessionId, -1, CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), pushIssuedAt
+  ) {
+    case Ok(_) -> ()
+    case Err(msg) -> return Err(error = msg)
+  }
   val dnsServers = CloudAgents.NetworkPolicy.runnerDnsServers(policy)
   val cell = ResultCell(isSuccess = false, output = "", error = "")
   val t = taskRun({ -> runPushContainerAsync(sessionId, harness, userId, envs, networkMode, dnsServers, cell) })
@@ -2132,12 +2386,27 @@ pub func runPushContainer(
     if cell.containerId.length > 0 {
       val _ = terminateSessionContainer(cell.containerId)
     }
+    revokePushCredential(sessionId, policy, pushIssuedAt)
     return Err(error = "Push container timed out after " + toString(pushWallClockCapMs / 1000) + " seconds")
   }
+  revokePushCredential(sessionId, policy, pushIssuedAt)
   if cell.isSuccess {
     return Ok(value = cell.output)
   }
   return Err(error = cell.error)
+}
+
+// Unrevoked, later reports of this session's user would say "partial" until it expires.
+func revokePushCredential(sessionId: in String, policy: in String, issuedAt: in Long): Unit {
+  match CloudAgents.EgressAuth.issuedRef(
+    CloudAgents.EgressAuth.configuredSecret(), CloudAgents.NetworkPolicy.proxyUrlForPolicy(policy), sessionId, -1, issuedAt
+  ) {
+    case Some(ref) -> match CloudAgents.PgStore.Egress.revokeCredential(ref) {
+      case Ok(_) -> ()
+      case Err(e) -> println("WARNING: push egress credential not revoked: " + CloudAgents.Db.dbErrorMessage(e))
+    }
+    case None -> ()
+  }
 }
 
 /// create, start, wait, logs, remove: the same chain and the same lyric-lang#6249 discipline as

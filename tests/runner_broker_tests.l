@@ -66,7 +66,7 @@ func resolve(lookup: in Int, mint: in Int, requireApp: in Bool, needsRepo: in Bo
 
 func label(c: in RepoCredential): String {
   return match c {
-    case AppToken(_, _, _, _, _) -> "app_token"
+    case AppToken(_, _, _, _, _, _) -> "app_token"
     case VaultFallback(_, _) -> "vault"
     case NoRepoCredential -> "none"
     case RepoRefused(_) -> "refused"
@@ -75,7 +75,7 @@ func label(c: in RepoCredential): String {
 
 func textOf(c: in RepoCredential): String {
   return match c {
-    case AppToken(_, _, _, _, _) -> ""
+    case AppToken(_, _, _, _, _, _) -> ""
     case VaultFallback(_, r) -> r
     case NoRepoCredential -> ""
     case RepoRefused(m) -> m
@@ -84,7 +84,7 @@ func textOf(c: in RepoCredential): String {
 
 test "a run that needs a repository credential gets an App token restricted to its repositories" {
   match resolve(200, 200, false, true, "https://github.com/acme/web", "https://github.com/acme/api|main") {
-    case AppToken(token, expiresAt, installationId, permissions, repos) -> {
+    case AppToken(token, expiresAt, installationId, permissions, repos, _) -> {
       assertEqual(token, secretToken, "the token")
       assertEqual(expiresAt, "2023-11-14T23:13:20Z", "its expiry")
       assertEqual(installationId, "4242", "the installation")
@@ -144,7 +144,7 @@ test "the source names the grant record uses" {
   assertEqual(sourceName(VaultFallback(kind = "not_configured", reason = "x")), "vault", "vault")
   assertEqual(sourceName(RepoRefused(message = "x")), "none", "a refused run records nothing delivered")
   val names: slice[String] = ["a/b"]
-  assertEqual(sourceName(AppToken(token = "t", expiresAt = "e", installationId = "1", permissions = "{}", repos = names)), "app_token", "app token")
+  assertEqual(sourceName(AppToken(token = "t", expiresAt = "e", installationId = "1", permissions = "{}", repos = names, source = "app_token")), "app_token", "app token")
 }
 
 // ─── Settings ────────────────────────────────────────────────────────────────

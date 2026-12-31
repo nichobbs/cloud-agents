@@ -14,7 +14,7 @@ the captured chain **durable**: a `session_events` table plus append/read
 Repository accessors, so a session's events survive the runner process and can
 be re-read (and re-verified) later.
 
-**In scope:** the `session_events` schema (migration `0030`), an idempotent
+**In scope:** the `session_events` schema (SQLite-era migration `0030`; since phase 11 it lives in the `0001_baseline` Postgres migration, and `0030` is `0030_tenant_ingress_keys`), an idempotent
 batch **append** of `CaptureEvent`s for a session, and a **read** of a session's
 events with `seq` strictly greater than a cursor (oldest first) — the shape the
 audit endpoint and the checkpoint bridge both consume.
@@ -25,7 +25,7 @@ HTTP endpoint (the other half of the WP4 acceptance — it needs the running
 wiring the Docker runner to write these rows (needs a Docker host + the real
 `claude` harness); and the graph handoff to the platform.
 
-## 2. Schema (migration `0030_session_events`)
+## 2. Schema (SQLite-era migration `0030_session_events`; now in `0001_baseline`)
 
 ```
 CREATE TABLE IF NOT EXISTS session_events (
@@ -115,7 +115,7 @@ apostrophes stores and round-trips verbatim.
 
 ## 5. Acceptance criteria
 
-1. Migration `0030` applies cleanly on a fresh DB (`initSchema`).
+1. The schema (baseline migration) applies cleanly on a fresh DB (`initSchema`).
 2. A captured batch appends and reads back verbatim, in seq order, and the
    read-back events `verifyChain` (live).
 3. `sessionEventsAfterSeq` honors the cursor (strictly greater, oldest first).

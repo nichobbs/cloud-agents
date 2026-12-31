@@ -25,6 +25,15 @@ const MID_RUN_OPTIONS: Array<[string, string]> = [
   ['60', 'Every 60 min'],
 ];
 
+/// The behaviour rules that may be allowed to cancel a run (docs/sequence-detection.md).
+const DETECT_RULES: [string, string][] = [
+  ['R1', 'Credential read, then an unclassified destination'],
+  ['R2', 'Denied, then retried another way'],
+  ['R3', 'Download and execute'],
+  ['R4', 'Internal scanning'],
+  ['R5', 'CI, auth or signing path edited without being asked'],
+];
+
 const DEFAULT_OBSERVER: ObserverSettings = {
   enabled: 'false',
   harness: 'claude',
@@ -97,10 +106,15 @@ export function Profiles() {
   const [tools, setTools] = useState<string[]>([]);
   const [setupScript, setSetupScript] = useState('');
   const [delegateAllow, setDelegateAllow] = useState('');
+  // Separate from the text, so unticking brings the previous allowlist back.
+  const [delegationOff, setDelegationOff] = useState(false);
   const editingIdRef = useRef<string | null>(null);
   const [observer, setObserver] = useState<ObserverSettings>(DEFAULT_OBSERVER);
   const [observerLoading, setObserverLoading] = useState(false);
   const [trustRepoMcp, setTrustRepoMcp] = useState(false);
+  const [cancelRules, setCancelRules] = useState<string[]>([]);
+  // The stored value, or null when it could not be read: then nothing is written back.
+  const [storedCancelRules, setStoredCancelRules] = useState<string | null>('');
   const [repoMcpDeployment, setRepoMcpDeployment] = useState('profile');
   const [enabledHarnessIds, setEnabledHarnessIds] = useState<Set<string> | null>(null);
 
@@ -158,10 +172,13 @@ export function Profiles() {
     setTools([]);
     setSetupScript('');
     setDelegateAllow('');
+    setDelegationOff(false);
     setObserver(DEFAULT_OBSERVER);
     setObserverLoading(false);
     setTrustRepoMcp(false);
     setRepoMcpDeployment('profile');
+    setCancelRules([]);
+    setStoredCancelRules('');
   };
 
   const startEdit = (p: Profile) => {
@@ -178,9 +195,23 @@ export function Profiles() {
     setToolMode(p.toolMode ?? 'all');
     setTools(p.tools ?? []);
     setSetupScript(p.setupScript ?? '');
-    setDelegateAllow(p.delegateAllow ?? '');
+    setDelegationOff(p.delegateAllow === 'none:');
+    setDelegateAllow(p.delegateAllow === 'none:' ? '' : (p.delegateAllow ?? ''));
     setObserver(DEFAULT_OBSERVER);
     setTrustRepoMcp(false);
+    setCancelRules([]);
+    setStoredCancelRules(null);
+    api
+      .getDetectCancel(p.id)
+      .then(c => {
+        if (editingIdRef.current === p.id) {
+          setStoredCancelRules(c.rules);
+          setCancelRules(c.rules ? c.rules.split(',') : []);
+        }
+      })
+      .catch(() => {
+        // Unreadable (or an older backend): leave whatever is stored alone.
+      });
     api
       .getRepoMcpTrust(p.id)
       .then(t => {
@@ -219,6 +250,7 @@ export function Profiles() {
   const toggleSubagent = toggleIn(setSubagentGrants);
   const toggleMcpServer = toggleIn(setMcpServerGrants);
   const toggleTool = toggleIn(setTools);
+  const toggleCancelRule = toggleIn(setCancelRules);
 
   const save = async () => {
     if (!name.trim() || saving || observerLoading) return;
@@ -243,7 +275,7 @@ export function Profiles() {
       toolMode,
       tools: toolMode === 'selected' ? tools : [],
       setupScript,
-      delegateAllow: delegateAllow.trim(),
+      delegateAllow: delegationOff ? 'none:' : delegateAllow.trim(),
     };
     try {
       let profileId = editingId;
@@ -271,6 +303,18 @@ export function Profiles() {
         await reload();
         setError(err instanceof Error ? err.message : 'Failed to save the repository MCP trust setting');
         return;
+      }
+      const rules = DETECT_RULES.map(([id]) => id).filter(id => cancelRules.includes(id)).join(',');
+      if (storedCancelRules !== null && rules !== storedCancelRules) {
+        try {
+          await api.setDetectCancel(profileId, rules);
+        } catch (err) {
+          editingIdRef.current = profileId;
+          setEditingId(profileId);
+          await reload();
+          setError(err instanceof Error ? err.message : 'Failed to save the cancel rules');
+          return;
+        }
       }
       clearForm();
       await reload();
@@ -515,13 +559,22 @@ export function Profiles() {
         </div>
 
         <div style={grantsBoxStyle}>
+          <label style={{ display: 'flex', alignItems: 'center', gap: '8px', ...labelStyle }}>
+            <input
+              type="checkbox"
+              checked={delegationOff}
+              onChange={e => setDelegationOff(e.target.checked)}
+            />
+            Turn delegation off
+          </label>
           <label style={fieldStyle}>
             <span style={labelStyle}>Delegation allowed to</span>
             <input
               style={selectStyle}
-              value={delegateAllow}
+              value={delegationOff ? '' : delegateAllow}
+              disabled={delegationOff}
               onChange={e => setDelegateAllow(e.target.value)}
-              placeholder="any harness and model"
+              placeholder={delegationOff ? 'delegation is off' : 'any harness and model'}
               spellCheck={false}
               aria-label="Delegation allowed to"
             />
@@ -552,6 +605,25 @@ export function Profiles() {
             {repoMcpDeployment === 'never' && ' This deployment does not allow it (CLOUD_AGENTS_REPO_MCP_TRUST=never).'}
             {repoMcpDeployment === 'always' &&
               ' This deployment trusts every repository regardless of this box (CLOUD_AGENTS_REPO_MCP_TRUST=always).'}
+          </div>
+        </div>
+
+        <div style={grantsBoxStyle}>
+          <span style={labelStyle}>Cancel a run when a behaviour rule fires</span>
+          {DETECT_RULES.map(([id, title]) => (
+            <label key={id} style={{ display: 'flex', alignItems: 'center', gap: '8px', ...labelStyle }}>
+              <input
+                type="checkbox"
+                checked={cancelRules.includes(id)}
+                disabled={storedCancelRules === null}
+                onChange={() => toggleCancelRule(id)}
+              />
+              {id}: {title}
+            </label>
+          ))}
+          <div style={hintStyle}>
+            Hits are always recorded in the session ledger. Ticked rules also stop the run. The rules are
+            detection only and can be wrong: check their hits before letting them cancel.
           </div>
         </div>
 
@@ -691,7 +763,7 @@ export function Profiles() {
               tools: {p.toolMode === 'selected' ? `${p.tools.length} selected` : 'all'}
             </span>
             {p.setupScript && <span style={badgeStyle}>setup script</span>}
-            {p.delegateAllow && <span style={badgeStyle}>delegate: {p.delegateAllow}</span>}
+            {p.delegateAllow && <span style={badgeStyle}>delegate: {p.delegateAllow === 'none:' ? 'off' : p.delegateAllow}</span>}
           </div>
           {p.credentialMode === 'selected' && p.credentials.length > 0 && (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '6px' }}>

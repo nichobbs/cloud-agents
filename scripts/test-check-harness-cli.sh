@@ -263,11 +263,11 @@ agy_tarball() {  # agy_tarball NAME [extra member]: a tarball whose one member i
 }
 agy_pin() {  # agy_pin FILE VERSION TARBALL-NAME [SHA-OVERRIDE]
   local sha; sha="${4:-$(sha512sum "$AGYW/dl/$3.tgz" | cut -d' ' -f1)}"
-  { echo "version $2"; for p in linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl; do echo "$p $sha file://$AGYW/dl/$3.tgz"; done; } > "$1"
+  { echo "version $2"; for p in linux_amd64 linux_arm64; do echo "$p $sha file://$AGYW/dl/$3.tgz"; done; } > "$1"
 }
 agy_manifest() {  # agy_manifest VERSION TARBALL-NAME [SHA-OVERRIDE]: the vendor manifests for every platform
   local sha; sha="${3:-$(sha512sum "$AGYW/dl/$2.tgz" | cut -d' ' -f1)}"
-  for p in linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl; do
+  for p in linux_amd64 linux_arm64; do
     jq -n --arg v "$1" --arg u "file://$AGYW/dl/$2.tgz" --arg s "$sha" '{version: $v, url: $u, sha512: $s}' > "$AGYW/mf/manifests/$p.json"
   done
 }
@@ -324,7 +324,7 @@ check "agy: a platform without a pin is refused"      reject "$AGYW/nopin.pin" "
 # the bump helper
 agy_manifest 1.5.29 good
 bump="$(AGY_MANIFEST_BASE_URL="file://$AGYW/mf" "$INSTALL" --print-pin antigravity)"
-check "agy: --print-pin prints a version line and four platforms" [ "$(grep -c . <<< "$bump")" -eq 5 ] && head -1 <<< "$bump" | grep -qx 'version 1.5.29'
+check "agy: --print-pin prints a version line and both platforms" [ "$(grep -c . <<< "$bump")" -eq 3 ] && head -1 <<< "$bump" | grep -qx 'version 1.5.29'
 printf '%s\n' "$bump" > "$AGYW/bump.pin"
 check "agy: --print-pin output installs"              agy_install "$AGYW/bump.pin" "$AGYW/p9"
 jq '.version = "1.5.30"' "$AGYW/mf/manifests/linux_arm64.json" > "$AGYW/x.json"; mv "$AGYW/x.json" "$AGYW/mf/manifests/linux_arm64.json"
@@ -333,29 +333,29 @@ check "agy: --print-pin refuses platforms that disagree" bash -c '! AGY_MANIFEST
 agy_manifest 1.5.29 good
 verify_pin() { AGY_PIN_FILE="$1" AGY_MANIFEST_BASE_URL="file://$AGYW/mf" PATH="/usr/bin:/bin" "$INSTALL" --verify-pin antigravity > "$AGYW/out" 2>&1; }
 check "agy: --verify-pin passes a good pin"           verify_pin "$AGYW/good.pin"
-check "agy: ...and checks all four platforms"         bash -c '[ "$(grep -c "download matches the pin" "$0")" -eq 4 ]' "$AGYW/out"
+check "agy: ...and checks both platforms"         bash -c '[ "$(grep -c "download matches the pin" "$0")" -eq 2 ]' "$AGYW/out"
 agy_manifest 1.6.0 good
 check "agy: --verify-pin passes when the vendor has moved on" verify_pin "$AGYW/good.pin"
 check "agy: ...and reports it"                        grep -q 'vendor manifest is at 1.6.0' "$AGYW/out"
 agy_pin "$AGYW/vp-bad.pin" 1.5.29 good
-sed -i 's/^linux_arm64_musl [0-9a-f]\{128\}/linux_arm64_musl '"$(printf 'd%.0s' $(seq 128))"'/' "$AGYW/vp-bad.pin"
+sed -i 's/^linux_arm64 [0-9a-f]\{128\}/linux_arm64 '"$(printf 'd%.0s' $(seq 128))"'/' "$AGYW/vp-bad.pin"
 vp_rejects() { ! verify_pin "$AGYW/vp-bad.pin"; }
-check "agy: --verify-pin fails when ONE musl hash is wrong" vp_rejects
-check "agy: ...naming the platform"                   grep -q 'linux_arm64_musl: SHA-512 MISMATCH' "$AGYW/out"
+check "agy: --verify-pin fails when ONE arm64 hash is wrong" vp_rejects
+check "agy: ...naming the platform"                   grep -q 'linux_arm64: SHA-512 MISMATCH' "$AGYW/out"
 agy_manifest 1.5.29 good "$(printf 'c%.0s' $(seq 128))"
 vp_manifest_rejects() { ! verify_pin "$AGYW/good.pin"; }
 check "agy: --verify-pin fails when the manifest disagrees at the pinned version" vp_manifest_rejects
 agy_manifest 1.5.29 good
-check "agy: the committed pin names a hash and URL for every platform" bash -c 'for p in linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl; do awk -v p="$p" "\$1==p && \$2 ~ /^[0-9a-f]{128}\$/ && \$3 ~ /^https:\\/\\/storage.googleapis.com\\/antigravity-public\\// {f=1} END{exit !f}" "$0" || exit 1; done' "$D/antigravity-cli.pin"
+check "agy: the committed pin names a hash and URL for every platform" bash -c 'for p in linux_amd64 linux_arm64; do awk -v p="$p" "\$1==p && \$2 ~ /^[0-9a-f]{128}\$/ && \$3 ~ /^https:\\/\\/storage.googleapis.com\\/antigravity-public\\// {f=1} END{exit !f}" "$0" || exit 1; done' "$D/antigravity-cli.pin"
 
 unset AGY_ALLOW_FILE_URLS
 # The committed pin file itself.
 PINF="$D/antigravity-cli.pin"
 check "pin file: has a version"                       grep -qE '^version [0-9]+\.[0-9]+\.[0-9]+$' "$PINF"
-for p in linux_amd64 linux_arm64 linux_amd64_musl linux_arm64_musl; do
+for p in linux_amd64 linux_arm64; do
   check "pin file: $p has a SHA-512 and a vendor URL" grep -qE "^$p [0-9a-f]{128} https://storage\.googleapis\.com/antigravity-public/antigravity-cli/[0-9.]+-[0-9]+/[a-z0-9-]+/[a-z0-9_]+\.tar\.gz$" "$PINF"
 done
-check "pin file: every URL carries the pinned version" bash -c 'v="$(awk "\$1 == \"version\" {print \$2}" "$0")"; [ "$(grep -c "antigravity-cli/$v-" "$0")" -ge 4 ]' "$PINF"
+check "pin file: every URL carries the pinned version" bash -c 'v="$(awk "\$1 == \"version\" {print \$2}" "$0")"; [ "$(grep -c "antigravity-cli/$v-" "$0")" -ge 2 ]' "$PINF"
 check "agy: a bad --print-pin target is a usage error" bash -c '"$0" --print-pin gemini 2>/dev/null; [ $? -eq 2 ]' "$INSTALL"
 
 # 5. Real CLIs, when provided.

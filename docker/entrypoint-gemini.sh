@@ -240,12 +240,14 @@ cloud_agents_gemini_quarantine_or_refuse /workspace || exit 70
 gemini_pid=""
 gemini_cleanup() { cloud_agents_gemini_restore /workspace || true; }
 # After a TERM or INT has been passed on, wait for the child to finish (bounded: KILL after
-# CLOUD_AGENTS_TERM_GRACE_SECONDS, default 10) before `exit` runs the EXIT handler, so the restore of the repository
-# config never races a CLI that is still writing .gemini/settings.json (#1484).
+# CLOUD_AGENTS_TERM_GRACE_SECONDS, default 5, under the 10s
+# stop grace the API gives the container, so the EXIT handler still runs before Docker's SIGKILL; #1495) before
+# `exit` runs the EXIT handler, so the restore of the repository config never races a CLI that is still writing
+# .gemini/settings.json (#1484).
 gemini_wait_after_term() {
     [ -n "$gemini_pid" ] || return 0
     local killer
-    ( sleep "${CLOUD_AGENTS_TERM_GRACE_SECONDS:-10}"; kill -KILL "$gemini_pid" 2>/dev/null ) >/dev/null 2>&1 &
+    ( sleep "${CLOUD_AGENTS_TERM_GRACE_SECONDS:-5}"; kill -KILL "$gemini_pid" 2>/dev/null ) >/dev/null 2>&1 &
     killer=$!
     wait "$gemini_pid" 2>/dev/null || true
     kill "$killer" 2>/dev/null || true
@@ -264,8 +266,12 @@ trap '[ -z "$gemini_pid" ] || kill -TERM "$gemini_pid" 2>/dev/null; gemini_wait_
 # docs/tool-installs.md). Neither can block the prompt run.
 # shellcheck source=user-tools.sh
 source /usr/local/bin/user-tools.sh
+cloud_agents_phase "entrypoint-gemini" prepared
+cloud_agents_timing_report "entrypoint-gemini"
 cloud_agents_user_tools_env
+cloud_agents_install_timing_env
 cloud_agents_run_setup_script "entrypoint-gemini"
+cloud_agents_phase "entrypoint-gemini" tools_ready
 
 # Register (or strip) the cloud-agents MCP callback shim in
 # .gemini/settings.json, reconciled every message — gives Gemini CLI the

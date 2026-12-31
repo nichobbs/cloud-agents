@@ -165,7 +165,7 @@ func entryLines(entries: in slice[LedgerEntry]): slice[String] {
   var i = start
   while i < entries.length.toInt() {
     val e = entries[i]
-    if e.source != "system" {
+    if e.source != "system" and e.source != "detected" {
       var line = "[seq " + e.transcriptSeq + "] " + e.kind
       if e.source == "observed" {
         line = line + " (observed)"

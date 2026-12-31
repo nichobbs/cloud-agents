@@ -263,6 +263,16 @@ pub func ingestBodyExceedsCap(bodyLength: in Int): Bool {
 }
 
 pub func objectsToIngestJson(objects: in List[ProvenanceObject]): Result[String, BridgeError] {
+  val none: Option[JsonValue] = None
+  return objectsToIngestJsonWithRun(objects, none)
+}
+
+/// `objectsToIngestJson` with the optional `run` object (testamur#375,
+/// `CloudAgents.RunPosture.runObject`); testamur signs it for the run's checkpoint,
+/// and a server that predates it ignores it.
+pub func objectsToIngestJsonWithRun(
+  objects: in List[ProvenanceObject], run: in Option[JsonValue]
+): Result[String, BridgeError] {
   val items: List[JsonValue] = newList()
   var i = 0
   while i < objects.count {
@@ -274,6 +284,10 @@ pub func objectsToIngestJson(objects: in List[ProvenanceObject]): Result[String,
   }
   val entries: List[JsonEntry] = newList()
   entries.add(JsonEntry(key = "objects", value = JArray(items = items)))
+  match run {
+    case Some(r) -> entries.add(JsonEntry(key = "run", value = r))
+    case None -> ()
+  }
   val body = encodeCanonical(JObject(entries = entries))
   if ingestBodyExceedsCap(body.length.toInt()) {
     return Err(error = MapFailed(detail = "ingest body of " + toString(body.length.toInt()) + " bytes exceeds the " + toString(maxIngestBodyBytes) + "-byte cap (#1024)"))

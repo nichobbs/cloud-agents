@@ -4,7 +4,7 @@
 # scripts/test-repo-agy-trust.sh (offline) and scripts/test-agy-repo-config.sh
 # (against a real agy).
 #
-# What agy reads from a cloned workspace (investigated on 1.5.29, see
+# What agy reads from a cloned workspace (investigated on 1.5.29, rechecked on 1.6.2, see
 # docs/org-model-credentials.md 2.11.3):
 #   - <root>/.agents/mcp_config.json            MCP servers: the command is spawned at
 #     start, with agy's environment (this run's proxy token and callback token), no prompt

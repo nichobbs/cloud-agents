@@ -276,7 +276,7 @@ func tryMint(permissions: in String): RepoCredential {
 
 test "the broker mints with the permissions it is given and reports them, restricted to the one repository" {
   match tryMint(pushPermissionsJson()) {
-    case AppToken(token, _, installationId, permissions, rs) -> {
+    case AppToken(token, _, installationId, permissions, rs, _) -> {
       assertEqual(token, secretToken, "the token")
       assertEqual(installationId, "4242", "installation")
       assertEqual(permissions, pushPermissionsJson(), "the recorded permissions are the requested ones")
@@ -286,7 +286,7 @@ test "the broker mints with the permissions it is given and reports them, restri
     case _ -> assertTrue(false, "an App token was expected")
   }
   match tryMint(readOnlyPermissionsJson()) {
-    case AppToken(_, _, _, permissions, _) -> assertEqual(permissions, readOnlyPermissionsJson(), "read-only reported as read-only")
+    case AppToken(_, _, _, permissions, _, _) -> assertEqual(permissions, readOnlyPermissionsJson(), "read-only reported as read-only")
     case _ -> assertTrue(false, "an App token was expected")
   }
 }
@@ -298,4 +298,9 @@ test "with App tokens required and none available, the broker refuses and never 
     case RepoRefused(m) -> assertFalse(m.contains(secretToken), "no token in the refusal")
     case _ -> assertTrue(false, "a refusal was expected")
   }
+}
+
+test "a hand-off run whose token the platform minted is pushed like an App-token run" {
+  assertTrue(decide(handoffOwner, goodBranch, "platform_token", "default", names(), repos()).allowed, "platform run")
+  assertFalse(decide(handoffOwner, goodBranch, "vault", "default", names(), repos()).allowed, "vault run")
 }

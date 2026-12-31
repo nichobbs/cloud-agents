@@ -23,7 +23,7 @@ import Std.Core
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 import CloudAgents.Capture
 import CloudAgents.Capture.Redact
@@ -46,7 +46,7 @@ func toEvent(r: in DbRow): CaptureEvent {
   // Constructed unqualified: package-qualified record construction is a
   // documented runtime trap (docs/lyric/gotchas.md).
   return CaptureEvent(
-    seq = CloudAgents.Repository.parseNatString(CloudAgents.PgStore.col(r, "seq")).toLong(),
+    seq = CloudAgents.Repository.Types.parseNatString(CloudAgents.PgStore.col(r, "seq")).toLong(),
     eventType = CloudAgents.PgStore.col(r, "event_type"),
     payload = CloudAgents.PgStore.col(r, "payload"),
     prevHash = CloudAgents.PgStore.col(r, "prev_hash"),
@@ -111,7 +111,7 @@ func appendWith(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   var i = 0
   while i < events.length.toInt() {
     val e = events[i]
@@ -187,12 +187,12 @@ pub func latestSessionEventSeq(
 /// highest stored seq and that event's hash, or (0, "") with no events.
 pub func latestSessionEventCursor(
   sessionId: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[CloudAgents.Repository.SessionEventCursor, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.SessionEventCursor, CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT seq::text AS seq, hash FROM session_events WHERE session_id = @p0 ORDER BY session_events.seq DESC LIMIT 1", [sessionId])?
   if rows.length == 0 {
     return Ok(value = SessionEventCursor())
   }
-  val latest = CloudAgents.Repository.parseNatString(CloudAgents.PgStore.col(rows[0], "seq")).toLong()
+  val latest = CloudAgents.Repository.Types.parseNatString(CloudAgents.PgStore.col(rows[0], "seq")).toLong()
   return Ok(
     value = SessionEventCursor(
       nextSeq = latest + 1.toLong(),

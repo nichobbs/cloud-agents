@@ -127,7 +127,7 @@ if [ -z "${PROMPT:-}" ]; then
     exit 64
 fi
 
-# agy reads GEMINI_API_KEY and nothing else (checked against 1.5.29: with only
+# agy reads GEMINI_API_KEY and nothing else (checked against 1.6.2: with only
 # GOOGLE_API_KEY it exits). No alias is accepted and no other binary is tried.
 if [ -z "${GEMINI_API_KEY:-}" ]; then
     echo "entrypoint-antigravity: GEMINI_API_KEY is required (GOOGLE_API_KEY and ANTIGRAVITY_API_KEY are not accepted by agy)" >&2
@@ -193,7 +193,7 @@ cd /workspace
 create-fallback-branch.sh "entrypoint-antigravity" "${HARNESS}" "${BRANCH}" "${SESSION_ID:-}"
 
 # The repository's own agy config can start MCP servers and run hooks with this
-# run's environment (checked against 1.5.29: .agents/mcp_config.json,
+# run's environment (checked against 1.6.2: .agents/mcp_config.json,
 # .agents/hooks.json, .agents/plugins/*). Set it aside for this run unless the
 # session trusts it (docker/repo-agy-trust.sh), and put it back when we exit. It
 # must come before the library injection, which writes its own files.
@@ -216,8 +216,12 @@ trap '[ -z "$agy_pid" ] || kill -TERM "$agy_pid" 2>/dev/null; exit 143' TERM INT
 # docs/tool-installs.md). Neither can block the prompt run.
 # shellcheck source=user-tools.sh
 source /usr/local/bin/user-tools.sh
+cloud_agents_phase "entrypoint-antigravity" prepared
+cloud_agents_timing_report "entrypoint-antigravity"
 cloud_agents_user_tools_env
+cloud_agents_install_timing_env
 cloud_agents_run_setup_script "entrypoint-antigravity"
+cloud_agents_phase "entrypoint-antigravity" tools_ready
 
 # Register (or strip) the cloud-agents MCP callback shim in
 # ~/.gemini/config/mcp_config.json, the file agy reads MCP servers from.
@@ -229,7 +233,7 @@ fi
 
 # --- launch ---------------------------------------------------------------
 # agy runs as a child (not exec'd) so the conversation id can be captured and
-# the repository config put back afterwards. Flags (checked against 1.5.29):
+# the repository config put back afterwards. Flags (checked against 1.6.2):
 #   --settings '{"modelProvider":"gemini"}'  API-key mode for this run only. Without
 #                       it agy starts an OAuth login. It is inline, never a file a
 #                       cloned repository could supply (agy reads settings only from
@@ -264,7 +268,7 @@ if [ -n "$conversation_id" ]; then
     agy_args+=(--conversation "${conversation_id}")
 fi
 
-# `--output-format json` is one object written when the run ends (checked against 1.5.29), so
+# `--output-format json` is one object written when the run ends (checked against 1.6.2), so
 # there is nothing to stream; agy's `stream-json` events are not the shape the capture layer parses
 # (docs/org-model-credentials.md 2.11.3, row 9). The output goes to a temp file so the conversation id
 # and status can be read from it, and is flushed to stdout and removed on EVERY exit path, so a
@@ -282,12 +286,14 @@ agy_cleanup() {
     cloud_agents_agy_restore /workspace || true
 }
 # After a TERM or INT has been passed on, wait for the child to finish (bounded: KILL after
-# CLOUD_AGENTS_TERM_GRACE_SECONDS, default 10) before `exit` runs the EXIT handler, so agy has written its last bytes
-# before the output file is flushed and the repository config is restored (#1484).
+# CLOUD_AGENTS_TERM_GRACE_SECONDS, default 5, under the 10s
+# stop grace the API gives the container, so the EXIT handler still runs before Docker's SIGKILL; #1495) before
+# `exit` runs the EXIT handler, so agy has written its last bytes before the output file is flushed and the
+# repository config is restored (#1484).
 agy_wait_after_term() {
     [ -n "$agy_pid" ] || return 0
     local killer
-    ( sleep "${CLOUD_AGENTS_TERM_GRACE_SECONDS:-10}"; kill -KILL "$agy_pid" 2>/dev/null ) >/dev/null 2>&1 &
+    ( sleep "${CLOUD_AGENTS_TERM_GRACE_SECONDS:-5}"; kill -KILL "$agy_pid" 2>/dev/null ) >/dev/null 2>&1 &
     killer=$!
     wait "$agy_pid" 2>/dev/null || true
     kill "$killer" 2>/dev/null || true

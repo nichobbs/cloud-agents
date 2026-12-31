@@ -485,6 +485,14 @@ logic behind an `ObserverRunner` interface (`CloudAgents.ObserverDocker` is the
 real one). The observer tools are not profile-grantable and stay out of the
 tool-name sync list.
 
+**Sequence detection** (`docs/sequence-detection.md`, testamur#374): `CloudAgents.Detect` (pure) judges one run's tool
+calls with deterministic rules R1 to R5; `CloudAgents.Detect.Claude` adapts stream-json, any other harness is
+`not_evaluated`. It is detection, not a control. `CloudAgents.Detect.Monitor` runs it on each run and writes hits as
+`source = detected` ledger entries (migration `0034`), kept out of the agent's ledger view.
+Cancel is opt-in per rule in the profile only (`profiles.detect_cancel_rules`); never add a way for a repository or an
+agent to set it, and never let a rule place a freeze. Every new rule or parser change needs a
+positive and a near-miss test in `tests/detect_tests.l`.
+
 **Claude session import** (`docs/claude-session-import.md`) brings the same
 review signal to Claude Code cloud sessions cloud-agents did not run, in any
 repo, old ones included. There is no supported sessions API, so an importer
@@ -506,8 +514,20 @@ The importer's guidance on what to report is the observer's own
 audit `ingress_key_set`/`_clear`, never returned or logged) gets `npm_config_registry` and the key; `docker/ingress-registry.sh`
 (`ingress-registry-setup`, every entrypoint) rewrites a managed `~/.npmrc` block on EVERY run (the home volume persists) and the
 entrypoint unsets the variable. The key is infrastructure like the callback token: recorded in the run's grant by name, not governed
-by a profile; a stored key that cannot be read refuses the run. `registry.npmjs.org` stays on the egress allowlist until the proxy is
-deployed, so until then the proxy is advisory. `CloudAgents.IngressRegistry` is pure; `scripts/test-ingress-registry.sh` is the offline test.
+by a profile; a stored key that cannot be read refuses the run. `registry.npmjs.org` stays on the allowlist; `CLOUD_AGENTS_NPM_PROXY_ONLY`
+(any value but blank and `0`; set once the proxy is deployed) makes the egress proxy deny the public registry
+(`deploy/egress/start.sh`) and the API refuse `full` runs. Unset, the proxy is advisory. `CloudAgents.IngressRegistry` is pure; `scripts/test-ingress-registry.sh` is the offline test.
+
+**Platform-minted runner tokens** (`docs/runner-credentials.md` "Platform-minted tokens", testamur ADR-0044; inert unless
+`CLOUD_AGENTS_PLATFORM_URL` is set and the tenant stored a key): a tenant stores a `mint`-scope platform key (`/api/orgs/{id}/platform-mint-key`, table `tenant_platform_mint_keys`,
+migration `0031`, encrypted, a `Reencrypt.targets` entry, audit `platform_mint_key_set`/`_clear`, never returned or logged) and
+`CLOUD_AGENTS_PLATFORM_URL` names the platform. `CloudAgents.PlatformMint` is the client: it decides the outcome by the reply body's
+`error` code (never the bare status), falls through only on `not_covered`/`unavailable`/a transport failure, refuses on anything else,
+checks a 2xx reply against the request and revokes a token it will not use. Its real port is a bounded synchronous `System.Net.Http`
+POST (the status and body of a non-2xx are needed, which `HttpWebRequest` hides); `scripts/test-platform-mint.sh` runs the real-port
+checks against `scripts/platform-mint-fake.py`. The broker order is tenant App, platform, own App, vault
+(`resolveRepoCredentialFrom`); a platform run's base grant is `platform_token` (migration `0032`), and a renewal never changes
+source. The key is decrypted only through `RunnerBroker.loadPlatformAccess` (run start, renewal, hand-off push).
 
 **Hand-off service token** (`docs/handoff-token.md`): an `rf_` organisation credential so Rangefinder can start and read
 sessions without a browser session or the operator token. Minted, listed and revoked by an org owner or admin (or the
@@ -599,7 +619,7 @@ Sequenced follow-ups:
   identical visible text to the old `--print` path) is the remaining manual
   end-to-end step, which needs a Docker host.
 - **Persistence — store AND endpoint built.** The `session_events` table
-  (migration `0030`) + `Repository` accessors (`appendSessionEvents` /
+  (created by the SQLite-era migration `0030`, now part of the `0001_baseline` Postgres schema; the live `0030` is `0030_tenant_ingress_keys`) + `Repository` accessors (`appendSessionEvents` /
   `sessionEventsAfterSeq`, over `CaptureEvent`, idempotent batch append and an
   exclusive after-seq cursor) are done and live-Postgres tested
   (`docs/session-events-store.md`, `tests/session_events_tests.l`). The
@@ -713,5 +733,9 @@ Sequenced follow-ups:
   contract), which supports only one session-level permission — teaching it a
   per-tool map is a change to the shared checkpoint-format contract and belongs
   upstream in testamur, not as a local fork (see the spec §"Attachment point").
+- **Run facts (testamur#375)**: `CloudAgents.RunPosture` (`src/capture/run_posture.l`, pure) builds the ingest's
+  `run` object from `CloudAgents.PgStore.RunPostures` (`run_postures`, migration 0035: network and oversight mode at
+  run start) plus the run's grants and permission/secret decisions (`docs/capture-runtime-handoff.md` §6.1). Never
+  claim more supervision than is held: unknown is `"unknown"`. testamur rejects the whole ingest on a malformed `run`.
 - **NuGet migration**: replace the vendored copy with a published
   `Testamur.CheckpointFormat` NuGet package.

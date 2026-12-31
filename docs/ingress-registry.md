@@ -11,7 +11,24 @@ the platform repository.
 The feature is off until the operator sets `CLOUD_AGENTS_INGRESS_URL` on the API, the registry proxy's base URL as
 a runner reaches it (`http://ingress:4873`). It must be an `http` or `https` URL with a host and no user-info,
 query or fragment; anything else is ignored with a startup warning (`CloudAgents.IngressRegistry.configProblem`).
-With it unset nothing below applies and a run is exactly as before.
+With it unset nothing below applies and a run is exactly as before. Both compose files pass it to the API.
+
+## Closing the public registry
+
+`CLOUD_AGENTS_NPM_PROXY_ONLY` is the operator's statement that the proxy is running and runners must not reach the
+public npm registry. Unset, blank or `0` is off (the default, so a deployment with no proxy is unaffected); any
+other value is on. Set it for the `api` and `egress-proxy` services (one `.env` line in the compose files) and
+recreate both. Then:
+
+- the egress proxy denies `.npmjs.org`, `.npmjs.com` and `.yarnpkg.com` whatever `allowed-domains.txt` lists
+  (`deploy/egress/start.sh` writes the rules `squid.conf` includes; without the script squid does not start);
+- a run whose network policy is `full` is refused, because it does not go through the egress proxy;
+- a run of an organisation with no ingress key still starts, but `npm install` fails in it;
+- with no usable `CLOUD_AGENTS_INGRESS_URL` no run can install npm packages (the API warns at startup).
+
+It does not cover npm packages fetched from somewhere else: a `git+https` or GitHub tarball dependency goes to the
+allowlisted GitHub hosts, and images already contain what they were built with. It also cannot bind a network the
+operator provisioned without this egress proxy.
 
 ## The tenant's key
 
@@ -54,13 +71,28 @@ an observer, and not to a `none`-network run, which could not use it.
 would quietly lose the protection the tenant asked for. A tenant with no key, or a deployment with no URL, is not
 affected.
 
+## Deploying it (operator steps)
+
+Only a deployment can do these; none has been done or checked by this repository.
+
+1. Run the platform's ingress (`testamur --ingress`) with `TESTAMUR_INGRESS_PUBLIC_URL=http://ingress:4873` (the
+   exact URL runners use, or tarball fetches leave the proxy), `TESTAMUR_INGRESS_UPSTREAM=https://registry.npmjs.org`,
+   its database, and `TESTAMUR_INGRESS_ENFORCEMENT=enforce`. Give it outbound access to the registry and to
+   `api.osv.dev`.
+2. Attach it to the restricted runner network with the name `ingress`:
+   `docker network connect --alias ingress cloud-agents-egress <ingress container>` (or declare that network
+   `external` in its compose file). It must not be published to the internet.
+3. In the tenant's ingress policy file, list the packages that need install scripts in `scriptAllowlist`
+   (for example `esbuild`): under `Enforce` any other package with one is denied, and a version younger than 7 days
+   is hidden.
+4. Mint a key with scope `ingress` for the tenant and store it: `POST /api/orgs/{id}/ingress-key`.
+5. Set `CLOUD_AGENTS_INGRESS_URL=http://ingress:4873`, recreate `api`, run a session that does `npm install`, and
+   check the decisions were recorded on the platform.
+6. Set `CLOUD_AGENTS_NPM_PROXY_ONLY=1`, recreate `api` and `egress-proxy`, and check from a runner that
+   `curl https://registry.npmjs.org/` is refused.
+
 ## What is not done here
 
-- **The egress allowlist.** `deploy/egress/allowed-domains.txt` still lists `registry.npmjs.org`; while it does, a
-  run can reach the public registry directly and the proxy is advisory. Removing it, and attaching the proxy to the
-  runner networks, is a deployment change that needs the proxy running; see the deployment notes in the platform
-  repository's `docs/specs/ingress-proxy-mvp.md`. A deployment that removes the line without running the proxy has
-  no working `npm install`.
 - Non-npm ecosystems (pip, cargo, Go): the proxy is an npm registry proxy.
 - Anything beyond the first-party tenant: the key is per organisation.
 
@@ -69,6 +101,6 @@ affected.
 `scripts/test-ingress-registry.sh` (offline) covers the managed block: written for a key, never duplicated,
 removed when the key is gone, the user's own lines kept, mode 600, a key with a newline or space refused.
 `tests/ingress_registry_tests.l` covers the URL and key rules and the environment; `tests/ingress_key_tests.l`
-(live Postgres) the store and the routes. The live check, on a Docker host with the proxy running, is: a package
-the feed marks malicious is refused by `npm install` in a runner, and with the allowlist line removed a runner
-cannot reach `registry.npmjs.org` directly.
+(live Postgres) the store and the routes. `scripts/check-egress.sh` (Docker; CI job
+`egress-proxy`) checks that the switch refuses the public registry. The live check, in a deployment with the proxy
+running, is steps 5 and 6 above plus: a package the feed marks malicious is refused by `npm install` in a runner.

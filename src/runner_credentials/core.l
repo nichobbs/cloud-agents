@@ -572,6 +572,17 @@ pub func tokenExpiryAcceptable(expiresAt: in String, nowSeconds: in Long): Bool 
 /// The grant row source of a renewal (one append-only row per token served).
 pub val renewalGrantSource = "app_token_renewal"
 
+/// The grant row source of a run whose token cloud-agents minted with an App key it holds.
+pub val appTokenSource = "app_token"
+
+/// The grant row source of a run whose token the platform minted (testamur `docs/specs/runner-tokens.md`).
+pub val platformTokenSource = "platform_token"
+
+/// Whether a run's base grant says it holds a per-run installation token, whoever minted it.
+pub func isAppTokenSource(source: in String): Bool {
+  return source == appTokenSource or source == platformTokenSource
+}
+
 /// The grant row source of the end-of-run push and draft pull request of a hand-off session
 /// (docs/runner-credentials.md "Hand-off runs"): one append-only row per push token minted.
 pub val pushGrantSource = "handoff_push"
@@ -626,7 +637,7 @@ pub func renewalDecision(
   renewalsSoFar: in Int,
   nowSeconds: in Long
 ): RenewalDecision {
-  if baseRepoSource != "app_token" {
+  if not isAppTokenSource(baseRepoSource) {
     return renewalRefused(
       409,
       "not_renewable",

@@ -31,7 +31,7 @@ import CloudAgents.GitHubApi
 import CloudAgents.LibrarySeed
 import CloudAgents.Repository
 import CloudAgents.PgStore.Orgs
-import CloudAgents.OrgSync
+import CloudAgents.OrgSync.Core
 import CloudAgents.Scope
 import CloudAgents.SecurityEvents
 import CloudAgents.SourceThrottle
@@ -53,11 +53,6 @@ pub record TokenGrant {
   pub token: String
   pub login: String
   pub userId: String
-}
-
-/// User-Agent for calls to GitHub — api.github.com rejects requests without one.
-pub func userAgent(): String {
-  return "cloud-agents"
 }
 
 /// Distinct failed validations tolerated per negative-cache window (1 min)
@@ -391,7 +386,7 @@ pub func completeSignIn(fetcher: in IdentityFetcher, body: in String, token: in 
       )
       // Reconcile GitHub organisation memberships with the fresh token
       // (docs/phase11-postgres-tenancy.md §6.2); best-effort.
-      CloudAgents.OrgSync.syncAtSignIn(userId, token)
+      CloudAgents.OrgSync.Core.syncAtSignIn(userId, token)
       // Prime the bearer-validation cache (best-effort — a cache write
       // failure must not fail a successful login).
       match CloudAgents.Repository.cacheGitHubToken(CloudAgents.Crypto.sha256Base64(token), userId, identity.login) {
@@ -475,6 +470,18 @@ pub func reconnectGitHubMessage(): String {
   return "Your GitHub connection has expired — please sign in with GitHub again."
 }
 
+/// The machine-readable code in the `detail` of a reconnect refusal. The frontend matches this, not the message, to
+/// tell a dead vaulted GitHub token (stay signed in) from an ended session (frontend/src/lib/api.ts).
+pub func reconnectGitHubCode(): String {
+  return "github_reconnect_required"
+}
+
+/// The 401 for a vaulted GitHub token that can no longer be used.
+pub func reconnectGitHubError(): Web.ApiError {
+  val base = Web.unauthorized(reconnectGitHubMessage())
+  return Web.ApiError(status = base.status, message = base.message, detail = [reconnectGitHubCode()])
+}
+
 func isTokenRefreshedByConcurrentRequest(userId: in String, sentRefreshToken: in String): Option[String] {
   val vault = CloudAgents.Scope.userScope(userId)
   match CloudAgents.Repository.githubOAuthRefreshStatus(vault) {
@@ -533,7 +540,7 @@ func doRefresh(userId: in String, refreshToken: in String): Result[String, Web.A
       case Ok(_) -> ()
       case Err(_) -> ()
     }
-    return Err(Web.unauthorized(reconnectGitHubMessage()))
+    return Err(reconnectGitHubError())
   }
   match CloudAgents.Repository.putCredential(vault, "GITHUB_TOKEN", newToken) {
     case Ok(_) -> ()
@@ -579,7 +586,7 @@ pub func ensureFreshGitHubToken(userId: in String): Result[String, Web.ApiError]
   match CloudAgents.Repository.githubOAuthRefreshStatus(vault) {
     case Ok(Some(status)) -> {
       if status.refreshTokenExpired {
-        return Err(Web.unauthorized(reconnectGitHubMessage()))
+        return Err(reconnectGitHubError())
       }
       if status.accessTokenExpired {
         return doRefresh(userId, status.refreshToken)
@@ -617,12 +624,12 @@ pub func refreshForSession(userId: in String): Result[String, Web.ApiError] {
   match CloudAgents.Repository.githubOAuthRefreshStatus(vault) {
     case Ok(Some(status)) -> {
       if status.refreshTokenExpired {
-        return Err(Web.unauthorized(reconnectGitHubMessage()))
+        return Err(reconnectGitHubError())
       }
       return doRefresh(userId, status.refreshToken)
     }
-    case Ok(None) -> return Err(Web.unauthorized(reconnectGitHubMessage()))
-    case Err(_) -> return Err(Web.unauthorized(reconnectGitHubMessage()))
+    case Ok(None) -> return Err(reconnectGitHubError())
+    case Err(_) -> return Err(reconnectGitHubError())
   }
 }
 

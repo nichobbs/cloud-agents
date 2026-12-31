@@ -29,17 +29,18 @@ command -v lyric >/dev/null || { echo "ci-test-shard: 'lyric' not on PATH" >&2; 
 cd "$REPO_ROOT"
 SHARD="lyric.shard.toml"
 
+echo "==> shard $index/$count runs:" >&2
 awk -v idx="$index" -v n="$count" '
-  /^\[/ { in_tests = ($0 == "[project.tests]") }
-  in_tests && /^"/ {
+  /^[[:space:]]*\[/ { in_tests = ($0 ~ /^[[:space:]]*\[project\.tests\][[:space:]]*(#.*)?$/); print; next }
+  # Every line that is not blank or a comment is a suite, however its key is
+  # written: matching only one key style would drop the others from all shards.
+  in_tests && !/^[[:space:]]*(#|$)/ {
     if (seen++ % n != idx) next
     kept++
+    print "    " $0 > "/dev/stderr"
   }
   { print }
   END { if (kept == 0) exit 3 }
 ' lyric.toml > "$SHARD" || { echo "ci-test-shard: shard $index/$count selected no suites" >&2; exit 1; }
-
-echo "==> shard $index/$count runs:"
-sed -n '/^\[project.tests\]/,/^\[/p' "$SHARD" | grep '^"' | sed 's/^/    /'
 
 lyric test --manifest "$SHARD"

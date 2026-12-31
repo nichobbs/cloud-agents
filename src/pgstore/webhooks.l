@@ -17,11 +17,11 @@ import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
-func toWebhook(r: in DbRow): CloudAgents.Repository.Webhook {
-  return CloudAgents.Repository.Webhook(
+func toWebhook(r: in DbRow): CloudAgents.Repository.Types.Webhook {
+  return CloudAgents.Repository.Types.Webhook(
     id = CloudAgents.PgStore.col(r, "id"),
     userId = CloudAgents.PgStore.col(r, "user_id"),
     url = CloudAgents.PgStore.col(r, "url"),
@@ -37,12 +37,12 @@ func webhookCols(): String {
 /// same URL is returned as is.
 pub func addWebhook(
   sc: in CloudAgents.Pg.TenantScope, url: in String
-): Result[CloudAgents.Repository.Webhook, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Webhook, CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
-  CloudAgents.PgStore.ex(u, "INSERT INTO webhooks (id, user_id, url, created_at) VALUES (@p0, @p1, @p2, " + CloudAgents.Pg.msIn(3) + ") " + "ON CONFLICT (tenant_id, user_id, url) DO NOTHING", [Std.Uuid.uuidToString(Std.Uuid.newUuid()), sc.userId, url, CloudAgents.Repository.nowMillis()])?
+  CloudAgents.PgStore.ex(u, "INSERT INTO webhooks (id, user_id, url, created_at) VALUES (@p0, @p1, @p2, " + CloudAgents.Pg.msIn(3) + ") " + "ON CONFLICT (tenant_id, user_id, url) DO NOTHING", [Std.Uuid.uuidToString(Std.Uuid.newUuid()), sc.userId, url, CloudAgents.Repository.Types.nowMillis()])?
   val rows = CloudAgents.PgStore.q(u, "SELECT " + webhookCols() + " FROM webhooks WHERE user_id = @p0 AND url = @p1", [sc.userId, url])?
   if rows.length == 0 {
     // Inserted or already present in this unit, so a row must be visible;
@@ -56,14 +56,14 @@ pub func addWebhook(
 /// The caller's webhooks, newest first.
 pub func listWebhooks(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Webhook], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Webhook], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT " + webhookCols() + " FROM webhooks WHERE user_id = @p0 ORDER BY created_at DESC, id COLLATE \"C\"", [sc.userId])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Webhook] = []
+  var acc: slice[CloudAgents.Repository.Types.Webhook] = []
   for r in rows {
     acc = acc.append(toWebhook(r))
   }
@@ -104,7 +104,7 @@ pub func enqueueWebhookEvent(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  CloudAgents.PgStore.ex(u, "INSERT INTO webhook_events (id, user_id, session_id, run_id, status, created_at) " + "SELECT @p0, @p1, @p2, @p3, @p4, " + CloudAgents.Pg.msIn(5) + " WHERE EXISTS (SELECT 1 FROM webhooks WHERE user_id = @p1)", [Std.Uuid.uuidToString(Std.Uuid.newUuid()), sc.userId, sessionId, runId, status, CloudAgents.Repository.nowMillis()])?
+  CloudAgents.PgStore.ex(u, "INSERT INTO webhook_events (id, user_id, session_id, run_id, status, created_at) " + "SELECT @p0, @p1, @p2, @p3, @p4, " + CloudAgents.Pg.msIn(5) + " WHERE EXISTS (SELECT 1 FROM webhooks WHERE user_id = @p1)", [Std.Uuid.uuidToString(Std.Uuid.newUuid()), sc.userId, sessionId, runId, status, CloudAgents.Repository.Types.nowMillis()])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = ())
 }
@@ -112,17 +112,17 @@ pub func enqueueWebhookEvent(
 /// The caller's undelivered events, oldest first.
 pub func listPendingWebhookEvents(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.WebhookEvent], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.WebhookEvent], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT id, user_id, session_id, run_id, status, " + CloudAgents.Pg.msOut("created_at") + " AS created_at " + "FROM webhook_events WHERE user_id = @p0 AND NOT delivered ORDER BY created_at, id COLLATE \"C\"", [sc.userId])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.WebhookEvent] = []
+  var acc: slice[CloudAgents.Repository.Types.WebhookEvent] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.WebhookEvent(
+      CloudAgents.Repository.Types.WebhookEvent(
         id = CloudAgents.PgStore.col(r, "id"),
         userId = CloudAgents.PgStore.col(r, "user_id"),
         sessionId = CloudAgents.PgStore.col(r, "session_id"),

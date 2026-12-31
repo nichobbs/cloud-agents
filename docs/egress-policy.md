@@ -47,6 +47,8 @@ with the other tenants' running sessions** until per-session networks exist (tra
 Both compose files (`deploy/docker-compose.yml`, `deploy/docker-compose.coolify.yml`)
 add:
 
+- `deploy/egress/start.sh`, the proxy's entrypoint: with `CLOUD_AGENTS_NPM_PROXY_ONLY` set it denies the public npm
+  registry ahead of the allowlist (docs/ingress-registry.md);
 - a network `agent_egress` with `internal: true` (Docker gives it no route out),
   **named explicitly** (`cloud-agents-egress`, override with
   `CLOUD_AGENTS_RESTRICTED_NETWORK`). Compose otherwise prefixes network names with the
@@ -182,8 +184,8 @@ entrypoint hands `/dev/stdout` to the unprivileged squid user), so
 is capped at 5 files of 10 MB:
 
 ```
-ts=2026-12-03T10:15:02Z decision=allow src=172.20.0.5 method=CONNECT host=api.github.com port=443 status=200 result=TCP_TUNNEL bytes=4812
-ts=2026-12-03T10:15:09Z decision=deny src=172.20.0.5 method=CONNECT host=example.com port=443 status=403 result=TCP_DENIED bytes=0
+ts=2026-12-03T10:15:02Z decision=allow src=172.20.0.5 run=- method=CONNECT host=api.github.com port=443 status=200 result=TCP_TUNNEL bytes=4812
+ts=2026-12-03T10:15:09Z decision=deny src=172.20.0.5 run=- method=CONNECT host=example.com port=443 status=403 result=TCP_DENIED bytes=0
 ```
 
 `decision` is `deny` exactly when an access rule refused the request (squid's
@@ -193,14 +195,92 @@ allowlist entry) is `invalid`. `src` is the container's address
 on the agent network. HTTPS destinations are the CONNECT target (the host and port,
 not the URL or the contents).
 
-**Mapping `src` to a session.** The API knows each session's container id
-(`sessions.container_id`). While a runner is alive,
-`docker network inspect cloud-agents-egress --format '{{range .Containers}}{{.IPv4Address}} {{.ID}} {{.Name}}{{"\n"}}{{end}}'`
-lists the address, container id and name of every member; join on the container id.
-The address is reused once the container is gone, so a later recorder should capture
-the pair at container start. This change does not add that to the API (it needs a
-container inspect call in the async Docker package, which the offline tests cannot
-exercise), so mapping is operational today.
+## Attribution
+
+With `CLOUD_AGENTS_EGRESS_AUTH_SECRET` set (32 to 256 printable characters, no spaces; for example
+`openssl rand -hex 32`), each restricted container's proxy URL carries a credential for that run, and `run=`
+in the log names it: `r1.<session id>.<run seq>.<expiry>` (`-1` for a hand-off push).
+
+```
+ts=2026-12-26T10:15:02Z decision=allow src=172.20.0.5 run=r1.<session>.3.1798365302 method=CONNECT host=api.github.com port=443 status=200 result=TCP_TUNNEL bytes=4812
+```
+
+- The password is `HMAC-SHA256(secret, "cloudagents-egress:v1:<user>")`. The API makes it
+  (`src/egress_auth.l`); the proxy checks it with `deploy/egress/run-auth.pl`. Neither needs the other or the
+  database, and a run cannot make another run's credential. It expires an hour after the run starts, or when
+  revoked ("Revocation" below).
+- A request without a valid credential is refused with 407, and that line always has `run=-`. `run=` is only
+  the note the helper sets on a credential it verified, so a rejected user name is never logged as a run, and an
+  origin's error status never removes one.
+- A run can read its own credential, and could keep it in the workspace or the user's home volume for a later
+  run to use. Hence revocation.
+- Off (unset): no authentication and `run=-`. A value that is set but unusable stops the proxy, and the API
+  refuses restricted runs, rather than running unattributed.
+- Checked on 2026-12-26 that each sends the credential from the proxy URL: curl, git, npm, pip, Node's fetch
+  with `NODE_USE_ENV_PROXY`, and the Claude Code, Codex, Gemini, OpenCode and Antigravity CLIs (their
+  newest versions then, against a proxy that demands it). Java tools ignore these variables altogether, with
+  or without authentication.
+
+Without the secret, `src` is the only link to a session: while a runner is alive,
+`docker network inspect cloud-agents-egress` lists each member's address and container id, to join on
+`sessions.container_id`.
+
+## Collection
+
+With the secret above and `CLOUD_AGENTS_EGRESS_COLLECTOR_TOKEN` set, what each run connected to is stored
+by the API:
+
+- squid writes a second copy of the lines of verified runs to the `egress_log` volume (at most five old files
+  of about 20 MB).
+- `egress-collector` (`deploy/egress-collector/`, standard-library Python) reads it and posts batches to
+  `POST /api/maintenance/egress-lines`, which takes only the collector's token and is never served by the
+  public listener. It is on an internal network with the API and nothing else.
+- Delivery is at least once and a batch is applied once per tenant. If log data is lost the collector says so.
+- The API stores counts per run, host, port and decision (`egress_contacts`, row-level security per tenant).
+  A host the platform would refuse is stored as `invalid-host.invalid`. Past 1000 refused destinations in a
+  run (5000 allowed) the rest are counted as `egress-overflow.invalid`.
+
+Limits: a tunnel is logged when it closes, so a warm container's open connection appears later; a proxy
+killed outright loses its open tunnels; a permitted request that failed (status 5xx) is counted apart.
+
+## Revocation
+
+Each credential is recorded (`egress_credentials`) before its container is created. A run's is revoked when the
+run is over (on the collector's next post), a hand-off push's when its container is done. The API answers each
+collector post with every revoked, unexpired credential; the collector writes them to the `egress_revoked` volume,
+where the proxy's helper reads them on every check (squid remembers an accepted one for a second). The next post
+says which list is on disk, and only if the proxy left its `proxy-enforces` marker there does the API count those
+as revoked. If the list or the marker goes, every confirmation is undone. A list the helper cannot read refuses
+everyone.
+
+A report is `complete` only if every other credential of the same user and harness was confirmed revoked before
+the run started. So a run is `partial` when another of that user's runs on the harness overlaps it, when it starts
+within about twenty seconds of one ending, and for up to an hour after a run whenever the collector is not running.
+
+`complete` does not cover runs working together while both are live: containers on the runner network can reach
+each other, so one can carry another's traffic with or without its credential.
+
+On the upgrade that adds revocation, rotate `CLOUD_AGENTS_EGRESS_AUTH_SECRET`: credentials issued before it are
+not recorded and stay valid for their hour.
+
+## Reporting
+
+With attribution on and `CLOUDAGENTS_GRAPH_INGEST_URL` ending `/api/ingest`, each run is recorded when it starts
+and queued for `/api/egress` beside it (delivered by `drain-graph-ingest`) once the session is no longer running it and the log has been read past that
+point (or 15 minutes have gone by, as `partial`). It uses the organisation's graph ingest token and the same outbox,
+retried the same way. Lines that arrive later cause the report to be sent again, replacing the earlier one.
+
+`coverage` is `none` for a `full` run, `complete` for a `none` run, and for a `restricted` run `complete` only when
+the log was read past the end with nothing lost, no model or registry proxy and no `CLOUD_AGENTS_EGRESS_NO_PROXY`
+host was available to it, every destination fits and at least one was seen; otherwise `partial`. Observer passes are not numbered runs and
+are not reported. The report names the principal `agent:<harness>` and the repository as workspace; `sessionId` is
+empty. Userinfo, query and fragment are removed from the repository URL.
+
+`complete` also needs the other credentials revoked ("Revocation" above). What it cannot see: a tunnel still open
+when the proxy is killed is never logged.
+
+Only the forward proxy is covered: the model proxy, the registry proxy, the callback gateway and
+`CLOUD_AGENTS_EGRESS_NO_PROXY` hosts do not pass through it, and `full` runs have no log.
 
 ## Upgrading
 

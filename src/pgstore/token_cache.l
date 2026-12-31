@@ -23,7 +23,7 @@ import Std.Core
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 func validTtlMillis(): String {
@@ -40,7 +40,7 @@ func graceMillis(): String {
 }
 
 func now(): String {
-  return CloudAgents.Repository.nowMillis()
+  return CloudAgents.Repository.Types.nowMillis()
 }
 
 func unscoped(sql: in String, params: in slice[String]): Result[slice[DbRow], CloudAgents.Db.DbError] {
@@ -85,7 +85,7 @@ pub func cacheOAuthCodeRejected(codeHash: in String): Result[Unit, CloudAgents.D
 
 func countActive(login: in String): Result[Int, CloudAgents.Db.DbError] {
   val rows = unscoped("SELECT count(*)::text AS n FROM github_token_cache WHERE user_id = '' AND login = @p0 AND expires_at > " + CloudAgents.Pg.msIn(1), [login, now()])?
-  return Ok(value = CloudAgents.Repository.parseNatString(CloudAgents.PgStore.col(rows[0], "n")))
+  return Ok(value = CloudAgents.Repository.Types.parseNatString(CloudAgents.PgStore.col(rows[0], "n")))
 }
 
 /// Unexpired denial rows (a rate-limit signal).
@@ -98,12 +98,12 @@ pub func activeRejectedOAuthCodes(): Result[Int, CloudAgents.Db.DbError] {
   return countActive("oauth-code")
 }
 
-func entry(rows: in slice[DbRow]): Option[CloudAgents.Repository.GitHubTokenCacheEntry] {
+func entry(rows: in slice[DbRow]): Option[CloudAgents.Repository.Types.GitHubTokenCacheEntry] {
   if rows.length == 0 {
     return None
   }
   return Some(
-    value = CloudAgents.Repository.GitHubTokenCacheEntry(
+    value = CloudAgents.Repository.Types.GitHubTokenCacheEntry(
       userId = CloudAgents.PgStore.col(rows[0], "user_id"),
       login = CloudAgents.PgStore.col(rows[0], "login")
     )
@@ -114,7 +114,7 @@ func entry(rows: in slice[DbRow]): Option[CloudAgents.Repository.GitHubTokenCach
 /// with empty user), or None.
 pub func cachedGitHubToken(
   tokenHash: in String
-): Result[Option[CloudAgents.Repository.GitHubTokenCacheEntry], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.GitHubTokenCacheEntry], CloudAgents.Db.DbError] {
   val rows = unscoped("SELECT user_id, login FROM github_token_cache WHERE token_hash = @p0 AND expires_at > " + CloudAgents.Pg.msIn(1), [tokenHash, now()])?
   return Ok(value = entry(rows))
 }
@@ -123,7 +123,7 @@ pub func cachedGitHubToken(
 /// (or has not expired), or None.
 pub func lookupHistoricalGitHubToken(
   tokenHash: in String
-): Result[Option[CloudAgents.Repository.GitHubTokenCacheEntry], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.GitHubTokenCacheEntry], CloudAgents.Db.DbError] {
   val rows = unscoped("SELECT user_id, login FROM github_token_cache WHERE token_hash = @p0 AND user_id <> '' AND expires_at >= " + CloudAgents.Pg.msIn(1) + " - @p2::bigint * interval '1 millisecond'", [tokenHash, now(), graceMillis()])?
   return Ok(value = entry(rows))
 }

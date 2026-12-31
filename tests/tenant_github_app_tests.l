@@ -150,6 +150,15 @@ func request(appId: in String, key: in String, requireTokens: in Bool): CloudAge
   return CloudAgents.Orgs.SetGithubAppRequest(appId = appId, privateKey = key, requireTokens = requireTokens, strictIsolation = false)
 }
 
+test "the request states both flags: a body that omits one is refused, never defaulted" {
+  val full = CloudAgents.Orgs.SetGithubAppRequest.fromJson("{\"appId\":\"1\",\"privateKey\":\"k\",\"requireTokens\":false,\"strictIsolation\":true}")
+  assertTrue(match full { case Ok(r) -> r.strictIsolation and not r.requireTokens; case Err(_) -> false }, "a complete body decodes")
+  val noStrict = CloudAgents.Orgs.SetGithubAppRequest.fromJson("{\"appId\":\"1\",\"privateKey\":\"k\",\"requireTokens\":false}")
+  assertTrue(match noStrict { case Ok(_) -> false; case Err(_) -> true }, "a missing strictIsolation is a decode error")
+  val noRequire = CloudAgents.Orgs.SetGithubAppRequest.fromJson("{\"appId\":\"1\",\"privateKey\":\"k\",\"strictIsolation\":false}")
+  assertTrue(match noRequire { case Ok(_) -> false; case Err(_) -> true }, "a missing requireTokens is a decode error")
+}
+
 test "the stored App round-trips with its key decrypted, and tenants are isolated" {
   if not live() {
     return

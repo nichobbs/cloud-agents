@@ -14,7 +14,7 @@ import Db
 import CloudAgents.Crypto
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 /// A stored App with its key decrypted: server-side use only.
@@ -37,12 +37,12 @@ func c(r: in DbRow, name: in String): String {
   return CloudAgents.PgStore.col(r, name)
 }
 
-func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Crypto(error = e)
+func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Crypto(error = e)
 }
 
-func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Db(error = e)
+func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Db(error = e)
 }
 
 func exec(sc: in CloudAgents.Pg.TenantScope, sqlText: in String, params: in slice[String]): Result[Int, CloudAgents.Db.DbError] {
@@ -58,7 +58,7 @@ func exec(sc: in CloudAgents.Pg.TenantScope, sqlText: in String, params: in slic
 /// Store (or replace) the tenant's App; the key is encrypted at rest.
 pub func putTenantGithubApp(
   appId: in String, keyPem: in String, requireTokens: in Bool, strictIsolation: in Bool, sc: in CloudAgents.Pg.TenantScope
-): Result[Unit, CloudAgents.Repository.CredentialError] {
+): Result[Unit, CloudAgents.Repository.Types.CredentialError] {
   val encrypted = match CloudAgents.Crypto.encrypt(keyPem) {
     case Ok(blob) -> blob
     case Err(e) -> return Err(error = cryptoErr(e))
@@ -110,7 +110,7 @@ pub func tenantGithubAppStatus(
 /// caller refuses the run, it never falls back).
 pub func tenantGithubApp(
   sc: in CloudAgents.Pg.TenantScope
-): Result[Option[TenantGithubApp], CloudAgents.Repository.CredentialError] {
+): Result[Option[TenantGithubApp], CloudAgents.Repository.Types.CredentialError] {
   val u = match CloudAgents.PgStore.open(sc) {
     case Ok(x) -> x
     case Err(e) -> return Err(error = dbErr(e))

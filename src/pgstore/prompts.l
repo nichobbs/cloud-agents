@@ -18,7 +18,7 @@ import Std.Uuid
 import Db
 import CloudAgents.Pg
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 func newId(): String {
@@ -35,8 +35,8 @@ func promptCols(prefix: in String): String {
     " AS updated_at"
 }
 
-func toPrompt(r: in DbRow, tags: in slice[String]): CloudAgents.Repository.Prompt {
-  return CloudAgents.Repository.Prompt(
+func toPrompt(r: in DbRow, tags: in slice[String]): CloudAgents.Repository.Types.Prompt {
+  return CloudAgents.Repository.Types.Prompt(
     id = CloudAgents.PgStore.col(r, "id"),
     userId = CloudAgents.PgStore.col(r, "user_id"),
     name = CloudAgents.PgStore.col(r, "name"),
@@ -64,12 +64,12 @@ func deleteTagsSql(): String {
 /// Every (prompt_id, tag) pair of the user, tag-ordered within each prompt.
 func tagPairs(
   u: in CloudAgents.PgStore.PgUnit, userId: in String
-): Result[slice[CloudAgents.Repository.PromptTag], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.PromptTag], CloudAgents.Db.DbError] {
   val rows = CloudAgents.PgStore.q(u, "SELECT prompt_id, tag FROM prompt_tags WHERE user_id = @p0 ORDER BY prompt_id COLLATE \"C\", tag COLLATE \"C\"", [userId])?
-  var acc: slice[CloudAgents.Repository.PromptTag] = []
+  var acc: slice[CloudAgents.Repository.Types.PromptTag] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.PromptTag(
+      CloudAgents.Repository.Types.PromptTag(
         promptId = CloudAgents.PgStore.col(r, "prompt_id"),
         tag = CloudAgents.PgStore.col(r, "tag")
       )
@@ -78,7 +78,7 @@ func tagPairs(
   return Ok(value = acc)
 }
 
-func tagsFor(pairs: in slice[CloudAgents.Repository.PromptTag], promptId: in String): slice[String] {
+func tagsFor(pairs: in slice[CloudAgents.Repository.Types.PromptTag], promptId: in String): slice[String] {
   var acc: slice[String] = []
   for p in pairs {
     if p.promptId == promptId {
@@ -90,7 +90,7 @@ func tagsFor(pairs: in slice[CloudAgents.Repository.PromptTag], promptId: in Str
 
 func listWith(
   sc: in CloudAgents.Pg.TenantScope, sql: in String, params: in slice[String]
-): Result[slice[CloudAgents.Repository.Prompt], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Prompt], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -98,7 +98,7 @@ func listWith(
   val rows = CloudAgents.PgStore.q(u, sql, params)?
   val pairs = tagPairs(u, sc.userId)?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.Prompt] = []
+  var acc: slice[CloudAgents.Repository.Types.Prompt] = []
   for r in rows {
     acc = acc.append(toPrompt(r, tagsFor(pairs, CloudAgents.PgStore.col(r, "id"))))
   }
@@ -121,7 +121,7 @@ pub func setPromptTags(
 
 pub func addPrompt(
   sc: in CloudAgents.Pg.TenantScope, name: in String, body: in String
-): Result[CloudAgents.Repository.Prompt, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Prompt, CloudAgents.Db.DbError] {
   val noTags: slice[String] = []
   return addPromptWithTags(sc, name, body, noTags)
 }
@@ -129,9 +129,9 @@ pub func addPrompt(
 /// Save a new prompt and its tag set in one transaction.
 pub func addPromptWithTags(
   sc: in CloudAgents.Pg.TenantScope, name: in String, body: in String, tags: in slice[String]
-): Result[CloudAgents.Repository.Prompt, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.Prompt, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -140,7 +140,7 @@ pub func addPromptWithTags(
   insertTags(u, id, sc.userId, tags)?
   CloudAgents.PgStore.commit(u)?
   return Ok(
-    value = CloudAgents.Repository.Prompt(
+    value = CloudAgents.Repository.Types.Prompt(
       id = id,
       userId = sc.userId,
       name = name,
@@ -156,7 +156,7 @@ pub func addPromptWithTags(
 /// All of the user's prompts, by name.
 pub func listPrompts(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Prompt], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Prompt], CloudAgents.Db.DbError] {
   return listWith(
     sc,
     "SELECT " + promptCols("") + " FROM prompts WHERE user_id = @p0 ORDER BY name COLLATE \"C\"",
@@ -167,7 +167,7 @@ pub func listPrompts(
 /// The user's prompts, most used first (ties by name).
 pub func listPromptsByUsage(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.Prompt], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Prompt], CloudAgents.Db.DbError] {
   return listWith(
     sc,
     "SELECT " + promptCols("") + " FROM prompts WHERE user_id = @p0 ORDER BY use_count DESC, name COLLATE \"C\"",
@@ -178,7 +178,7 @@ pub func listPromptsByUsage(
 /// The user's prompts carrying `tag`, by name, each with its full tag set.
 pub func listPromptsByTag(
   sc: in CloudAgents.Pg.TenantScope, tag: in String
-): Result[slice[CloudAgents.Repository.Prompt], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.Prompt], CloudAgents.Db.DbError] {
   return listWith(
     sc,
     "SELECT " + promptCols("p.") + " FROM prompts p JOIN prompt_tags pt " +
@@ -191,7 +191,7 @@ pub func listPromptsByTag(
 /// One of the user's prompts (with tags), or None.
 pub func getPrompt(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.Prompt], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.Prompt], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.open(sc)?
   defer {
     CloudAgents.PgStore.release(u)
@@ -223,7 +223,7 @@ pub func updatePrompt(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val n = CloudAgents.PgStore.ex(u, updateSql(), [id, sc.userId, name, body, CloudAgents.Repository.nowMillis()])?
+  val n = CloudAgents.PgStore.ex(u, updateSql(), [id, sc.userId, name, body, CloudAgents.Repository.Types.nowMillis()])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = n)
 }
@@ -242,7 +242,7 @@ pub func updatePromptWithTags(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val n = CloudAgents.PgStore.ex(u, updateSql(), [id, sc.userId, name, body, CloudAgents.Repository.nowMillis()])?
+  val n = CloudAgents.PgStore.ex(u, updateSql(), [id, sc.userId, name, body, CloudAgents.Repository.Types.nowMillis()])?
   if n > 0 {
     CloudAgents.PgStore.ex(u, deleteTagsSql(), [id, sc.userId])?
     insertTags(u, id, sc.userId, tags)?
@@ -257,7 +257,7 @@ pub func markPromptUsed(id: in String, sc: in CloudAgents.Pg.TenantScope): Resul
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val n = CloudAgents.PgStore.ex(u, "UPDATE prompts SET use_count = use_count + 1, updated_at = " + CloudAgents.Pg.msIn(2) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, CloudAgents.Repository.nowMillis()])?
+  val n = CloudAgents.PgStore.ex(u, "UPDATE prompts SET use_count = use_count + 1, updated_at = " + CloudAgents.Pg.msIn(2) + " WHERE id = @p0 AND user_id = @p1", [id, sc.userId, CloudAgents.Repository.Types.nowMillis()])?
   CloudAgents.PgStore.commit(u)?
   return Ok(value = n)
 }

@@ -8,6 +8,8 @@ import CloudAgents.Callbacks
 import CloudAgents.Credentials
 import CloudAgents.Crypto
 import CloudAgents.Docker
+import CloudAgents.EgressCollectorHandlers
+import CloudAgents.EgressReports
 import CloudAgents.GraphIngestDrain
 import CloudAgents.Groups
 import CloudAgents.Spaces
@@ -40,6 +42,7 @@ import CloudAgents.OrgSync
 import CloudAgents.Audit
 import CloudAgents.SecurityEvents
 import CloudAgents.SourceThrottle
+import CloudAgents.IngressRegistry
 import CloudAgents.NetworkPolicy
 import CloudAgents.RunnerEnv
 import CloudAgents.RunnerBroker
@@ -279,6 +282,12 @@ pub func admitRequestFull(
   // /api/maintenance/* is the operator control plane the maintenance poller
   // calls: it has its own scoped credential and never admits an OAuth
   // identity or open mode (CloudAgents.Auth.authorizeMaintenance).
+  // The egress log collector's own endpoint: it takes only the collector's token, which its
+  // handler checks. Under /api/maintenance/ so the public listener never serves it.
+  if path == CloudAgents.EgressCollectorHandlers.route {
+    CloudAgents.Auth.setCurrentUserId(CloudAgents.Auth.operatorUserId())
+    return None
+  }
   if CloudAgents.Auth.isMaintenanceRoute(path) {
     var maintToken = Env.GetEnvironmentVariable("CLOUD_AGENTS_MAINTENANCE_TOKEN")
     if DotNetString.IsNullOrEmpty(maintToken) {
@@ -1653,6 +1662,37 @@ impl Web.Handler for RouteClearIngressKey {
   }
 }
 
+record RouteGetPlatformMintKey {
+}
+
+impl Web.Handler for RouteGetPlatformMintKey {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.getPlatformMintKeyHandler(pparam(req, "oid")))
+  }
+}
+
+record RouteSetPlatformMintKey {
+}
+
+impl Web.Handler for RouteSetPlatformMintKey {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match CloudAgents.Orgs.SetPlatformMintKeyRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return jsonStringResp(CloudAgents.Orgs.setPlatformMintKeyHandler(pparam(req, "oid"), decoded))
+  }
+}
+
+record RouteClearPlatformMintKey {
+}
+
+impl Web.Handler for RouteClearPlatformMintKey {
+  func handle(req: in Web.Request): Web.Response {
+    return jsonStringResp(CloudAgents.Orgs.clearPlatformMintKeyHandler(pparam(req, "oid")))
+  }
+}
+
 record RouteGetGraphIngestToken {
 }
 
@@ -1852,6 +1892,34 @@ impl Web.Handler for RouteUpdateProfile {
         CloudAgents.Profiles.bodyHasField(req.body, "delegateAllow")
       )
     )
+  }
+}
+
+record RouteGetDetectCancel {
+}
+
+impl Web.Handler for RouteGetDetectCancel {
+  func handle(req: in Web.Request): Web.Response {
+    return match CloudAgents.Profiles.getDetectCancel(pparam(req, "pid")) {
+      case Ok(body) -> jsonResp(200, body)
+      case Err(e) -> Web.errorResponse(e)
+    }
+  }
+}
+
+record RouteSetDetectCancel {
+}
+
+impl Web.Handler for RouteSetDetectCancel {
+  func handle(req: in Web.Request): Web.Response {
+    val decoded = match DetectCancelRequest.fromJson(req.body) {
+      case Ok(d) -> d
+      case Err(_) -> return badBody()
+    }
+    return match CloudAgents.Profiles.setDetectCancel(pparam(req, "pid"), decoded) {
+      case Ok(body) -> jsonResp(200, body)
+      case Err(e) -> Web.errorResponse(e)
+    }
   }
 }
 
@@ -2910,6 +2978,10 @@ record RouteDrainGraphIngestOutbox {
 
 impl Web.Handler for RouteDrainGraphIngestOutbox {
   func handle(req: in Web.Request): Web.Response {
+    // Queue the egress reports that are due, so this poll delivers them too.
+    if CloudAgents.Auth.currentUserId() == CloudAgents.Auth.operatorUserId() {
+      CloudAgents.EgressReports.flush()
+    }
     return jsonStringResp(CloudAgents.GraphIngestDrain.drainGraphIngestHandler())
   }
 }
@@ -2920,6 +2992,16 @@ record RouteDrainHandoffPush {
 impl Web.Handler for RouteDrainHandoffPush {
   func handle(req: in Web.Request): Web.Response {
     return jsonStringResp(CloudAgents.HandoffPushDocker.drainHandler())
+  }
+}
+
+record RouteEgressLines {
+}
+
+impl Web.Handler for RouteEgressLines {
+  func handle(req: in Web.Request): Web.Response {
+    val auth = match Web.header(req, "Authorization") { case Some(h) -> h; case None -> "" }
+    return CloudAgents.EgressCollectorHandlers.handle(auth, req.body)
   }
 }
 
@@ -3536,6 +3618,16 @@ pub func main(): Unit {
   println(CloudAgents.WebSessionHandlers.cookieModeBanner())
   println(CloudAgents.NetworkPolicy.dockerTransportBannerNow())
   println(CloudAgents.NetworkPolicy.fullNetworkBanner())
+  val ingressProblem = CloudAgents.IngressRegistry.configProblem()
+  if ingressProblem.length > 0 {
+    println("WARNING: " + ingressProblem)
+  }
+  val npmBanner = CloudAgents.IngressRegistry.npmProxyOnlyBannerFor(
+    CloudAgents.IngressRegistry.npmProxyOnly(), CloudAgents.IngressRegistry.configuredUrl()
+  )
+  if npmBanner.length > 0 {
+    println(npmBanner)
+  }
   println(CloudAgents.RunnerEnv.repoMcpTrustBannerNow())
   for line in CloudAgents.OrgProxyStart.modelProxyBannersNow() {
     println(line)
@@ -3708,6 +3800,9 @@ pub func main(): Unit {
   router = Web.addGet(router, "/api/orgs/{oid}/ingress-key", RouteGetIngressKey())
   router = Web.addPost(router, "/api/orgs/{oid}/ingress-key", RouteSetIngressKey())
   router = Web.addDelete(router, "/api/orgs/{oid}/ingress-key", RouteClearIngressKey())
+  router = Web.addGet(router, "/api/orgs/{oid}/platform-mint-key", RouteGetPlatformMintKey())
+  router = Web.addPost(router, "/api/orgs/{oid}/platform-mint-key", RouteSetPlatformMintKey())
+  router = Web.addDelete(router, "/api/orgs/{oid}/platform-mint-key", RouteClearPlatformMintKey())
   router = Web.addGet(router, "/api/orgs/{oid}/github-app", RouteGetGithubApp())
   router = Web.addPost(router, "/api/orgs/{oid}/github-app", RouteSetGithubApp())
   router = Web.addDelete(router, "/api/orgs/{oid}/github-app", RouteClearGithubApp())
@@ -3729,6 +3824,8 @@ pub func main(): Unit {
   router = Web.addDelete(router, "/api/profiles/{pid}", RouteDeleteProfile())
   router = Web.addGet(router, "/api/profiles/{pid}/repo-mcp-trust", RouteGetRepoMcpTrust())
   router = Web.addPost(router, "/api/profiles/{pid}/repo-mcp-trust", RouteSetRepoMcpTrust())
+  router = Web.addGet(router, "/api/profiles/{pid}/detect-cancel", RouteGetDetectCancel())
+  router = Web.addPost(router, "/api/profiles/{pid}/detect-cancel", RouteSetDetectCancel())
   router = Web.addGet(router, "/api/profiles/{pid}/observer", RouteGetObserverSettings())
   router = Web.addPost(router, "/api/profiles/{pid}/observer", RouteSaveObserverSettings())
 
@@ -3804,6 +3901,7 @@ pub func main(): Unit {
   router = Web.addDelete(router, "/api/jobs/{jid}", RouteDeleteJob())
   router = Web.addPost(router, "/api/maintenance/trigger-jobs", RouteTriggerDueJobs())
   router = Web.addPost(router, "/api/maintenance/drain-graph-ingest", RouteDrainGraphIngestOutbox())
+  router = Web.addPost(router, "/api/maintenance/egress-lines", RouteEgressLines())
   // The queued end-of-run push of hand-off sessions (docs/runner-credentials.md "The push is queued").
   router = Web.addPost(router, "/api/maintenance/drain-handoff-push", RouteDrainHandoffPush())
   router = Web.addPost(router, "/api/sessions/{id}/callbacks/jobs", RouteScheduleJobCallback())

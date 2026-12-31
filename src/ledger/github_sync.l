@@ -70,17 +70,31 @@ pub record LabelPlan {
   pub remove: slice[String]
 }
 
+// GitHub treats label names as case-insensitive, so a repo's existing
+// "Agent:Blocked" is our "agent:blocked". `label` is one of ours (lower case).
+func hasLabel(labels: in slice[String], label: in String): Bool {
+  var i = 0
+  while i < labels.length.toInt() {
+    if asciiLower(labels[i]) == label {
+      return true
+    }
+    i = i + 1
+  }
+  return false
+}
+
 pub func planLabels(current: in slice[String], state: in String): LabelPlan {
   val want = labelForState(state)
   var add: slice[String] = []
   var remove: slice[String] = []
-  if want.length.toInt() > 0 and not containsString(current, want) {
+  if want.length.toInt() > 0 and not hasLabel(current, want) {
     add = add.append(want)
   }
   val managed = agentLabels()
   var i = 0
   while i < current.length.toInt() {
-    if containsString(managed, current[i]) and current[i] != want and not containsString(remove, current[i]) {
+    val name = asciiLower(current[i])
+    if containsString(managed, name) and name != want and not containsString(remove, current[i]) {
       remove = remove.append(current[i])
     }
     i = i + 1
@@ -297,13 +311,13 @@ pub func inboundChange(
     val stuckLabel = labelForState(item.state)
     match own {
       case Some(facts) -> {
-        if syncedLabel == stuckLabel and not containsString(facts.labels, stuckLabel) {
+        if syncedLabel == stuckLabel and not hasLabel(facts.labels, stuckLabel) {
           return InboundChange(to = "queued", actor = "human", reason = stuckLabel + " label removed on GitHub")
         }
         // Only an agent:queued the ledger didn't put there itself: before
         // the outbound pass swaps labels, a just-blocked item's issue still
         // carries the agent:queued the ledger applied earlier.
-        if containsString(facts.labels, "agent:queued") and syncedLabel != "agent:queued" {
+        if hasLabel(facts.labels, "agent:queued") and syncedLabel != "agent:queued" {
           return InboundChange(to = "queued", actor = "human", reason = "agent:queued label added on GitHub")
         }
       }

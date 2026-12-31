@@ -126,7 +126,7 @@ test "touching and remaining time" {
   assertEqualInt(remainingSeconds(1000.toLong(), 5000.toLong()), 4, "four seconds")
   assertEqualInt(remainingSeconds(5000.toLong(), 5000.toLong()), 0, "none left")
   assertEqualInt(remainingSeconds(9000.toLong(), 5000.toLong()), 0, "never negative")
-  assertEqualInt(remainingSeconds(0.toLong(), 99999999999.toLong()), 604800, "capped to a week")
+  assertEqualInt(remainingSeconds(0.toLong(), 99999999999), 604800, "capped to a week")
 }
 
 // ─── The cookie ──────────────────────────────────────────────────────────────

@@ -118,6 +118,19 @@ pub func withCredentialEnvs(envs: in slice[String], names: in slice[String], val
   return result
 }
 
+/// Seconds from `nowMs` to `deadlineMs` (epoch milliseconds) as a `waitContainer`
+/// client-side timeout: at least 1, and at most the 2147483s its contract allows.
+pub func waitTimeoutSec(deadlineMs: in Long, nowMs: in Long): Int {
+  val remainingSec = (deadlineMs - nowMs) / 1000.toLong()
+  if remainingSec < 1.toLong() {
+    return 1
+  }
+  if remainingSec > 2147483.toLong() {
+    return 2147483
+  }
+  return remainingSec.toInt()
+}
+
 /// The COMPLETE env list for a workspace-inspect container
 /// (CloudAgents.Docker.runInspectContainer): only CLOUD_AGENTS_INSPECT_MODE
 /// plus, for file mode, CLOUD_AGENTS_INSPECT_PATH — never the base runner

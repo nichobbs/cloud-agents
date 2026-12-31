@@ -14,6 +14,7 @@ import CloudAgents.Audit
 import CloudAgents.SecurityEvents
 import CloudAgents.Harnesses
 import CloudAgents.Repository
+import CloudAgents.Detect
 import CloudAgents.Db
 import CloudAgents.RunnerEnv
 
@@ -218,11 +219,23 @@ pub func isValidToolName(name: in String): Bool {
   return false
 }
 
-/// A delegation allowlist: "" (no limit), or comma-separated entries, each a
+/// The stored form of the delegation allowlist: trimmed, with "none" spelled
+/// "none:" (delegation off), the value delegate-task matches nothing against and
+/// CloudAgents.RunPosture reads as "delegation limited to nothing".
+pub func normalizedDelegateAllow(list: in String): String {
+  val t = list.trim()
+  return if t == "none" or t == "none:" then "none:" else t
+}
+
+/// A delegation allowlist: "" (no limit), "none" or "none:" alone (delegation
+/// off), or comma-separated entries, each a
 /// worker harness alone or HARNESS:GLOB where GLOB is letters, digits and
 /// . _ - / * ?. Mirrors what docker/delegate-task.sh's `allowed` matches, so
 /// a typo is rejected here instead of silently allowing nothing.
 pub func isValidDelegateAllow(list: in String): Bool {
+  if normalizedDelegateAllow(list) == "none:" {
+    return true
+  }
   if list.length > maxDelegateAllowLen {
     return false
   }
@@ -345,7 +358,7 @@ func validateSaveProfile(req: in SaveProfileRequest): Option[Web.ApiError] {
     return Some(value = Web.badRequest("setupScript is too long (max 24576 characters)"))
   }
   if not isValidDelegateAllow(req.delegateAllow) {
-    return Some(value = Web.badRequest("delegateAllow must be comma-separated entries of opencode, claude, codex or gemini, optionally followed by :MODEL-GLOB (letters, digits, . _ - / * ?), at most 2000 characters"))
+    return Some(value = Web.badRequest("delegateAllow must be none, or comma-separated entries of opencode, claude, codex or gemini, optionally followed by :MODEL-GLOB (letters, digits, . _ - / * ?), at most 2000 characters"))
   }
   // In 'selected' mode, every granted name must be a valid env-var name, and
   // no name may repeat: profileCredentialStatements inserts one row per
@@ -475,7 +488,7 @@ pub func addProfileHandler(req: in SaveProfileRequest): Result[Profile, Web.ApiE
     normalizedToolMode(req.toolMode),
     toolsFor(req),
     req.setupScript,
-    req.delegateAllow.trim(),
+    normalizedDelegateAllow(req.delegateAllow),
   ) {
     case Ok(p) -> return Ok(p)
     case Err(e) -> {
@@ -532,7 +545,7 @@ pub func updateProfileHandlerWith(
     case Err(e) -> return Err(dbError(e))
   }
   var setupScript = req.setupScript
-  var delegateAllow = req.delegateAllow.trim()
+  var delegateAllow = normalizedDelegateAllow(req.delegateAllow)
   if not hasSetupScript or not hasDelegateAllow {
     match getProfile(pid, sc) {
       case Ok(Some(existing)) -> {
@@ -598,6 +611,47 @@ pub func deleteProfileHandler(pid: in String): Result[Unit, Web.ApiError] {
     return Err(Web.notFound("profile not found"))
   }
   return Ok(())
+}
+
+// ─── Behaviour rule cancel (docs/sequence-detection.md) ──────────────────────
+/// `rules` is "R1,R3"; "" turns cancel off.
+@generate(Json)
+pub record DetectCancelRequest {
+  pub rules: String
+}
+
+func detectCancelJson(rules: in String): String {
+  return "{\"rules\":\"" + rules + "\"}"
+}
+
+pub func getDetectCancel(pid: in String): Result[String, Web.ApiError] {
+  match CloudAgents.Repository.detectCancelRules(CloudAgents.Auth.requestScope(), pid) {
+    case Ok(Some(stored)) -> return Ok(value = detectCancelJson(stored))
+    case Ok(None) -> return Err(Web.notFound("profile not found"))
+    case Err(e) -> return Err(dbError(e))
+  }
+}
+
+pub func setDetectCancel(pid: in String, req: in DetectCancelRequest): Result[String, Web.ApiError] {
+  val rules = match CloudAgents.Detect.parseRuleList(req.rules) {
+    case Some(xs) -> xs
+    case None -> return Err(Web.badRequest("rules must be a comma separated list of R1, R2, R3, R4 or R5"))
+  }
+  var joined = ""
+  var i = 0
+  while i < rules.length.toInt() {
+    joined = if i == 0 { rules[i] } else { joined + "," + rules[i] }
+    i = i + 1
+  }
+  match CloudAgents.Repository.setDetectCancelRules(CloudAgents.Auth.requestScope(), pid, joined) {
+    case Ok(n) -> {
+      if n == 0 {
+        return Err(Web.notFound("profile not found"))
+      }
+      return Ok(value = detectCancelJson(joined))
+    }
+    case Err(e) -> return Err(dbError(e))
+  }
 }
 
 // ─── Repository MCP trust (docs/runner-isolation.md) ─────────────────────────

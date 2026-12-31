@@ -28,6 +28,7 @@ services:
       # run a token limited to the session's repositories; REQUIRE_APP_TOKENS=1 (exactly) closes
       # the fallback to the user's own token; LEGACY_CREDENTIAL_INJECTION=1 (exactly) restores
       # "every vault credential for a run with no profile" while you migrate.
+      - CLOUD_AGENTS_PLATFORM_URL=${CLOUD_AGENTS_PLATFORM_URL:-}
       - CLOUD_AGENTS_GITHUB_APP_ID=${CLOUD_AGENTS_GITHUB_APP_ID:-}
       - CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY=${CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY:-}
       - CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY_B64=${CLOUD_AGENTS_GITHUB_APP_PRIVATE_KEY_B64:-}
@@ -73,8 +74,18 @@ services:
       # with the allowlisting proxy as its only way out; "full" must be chosen per
       # profile. An unrecognised value fails closed to restricted.
       - CLOUD_AGENTS_DEFAULT_NETWORK_POLICY=${CLOUD_AGENTS_DEFAULT_NETWORK_POLICY:-restricted}
+      # The registry proxy for runners (docs/ingress-registry.md): optional. NPM_PROXY_ONLY
+      # also reaches the egress-proxy service below; set it once the proxy is deployed.
+      - CLOUD_AGENTS_INGRESS_URL=${CLOUD_AGENTS_INGRESS_URL:-}
+      - CLOUD_AGENTS_NPM_PROXY_ONLY=${CLOUD_AGENTS_NPM_PROXY_ONLY:-}
       # Extra hosts restricted containers reach directly instead of through the proxy.
       - CLOUD_AGENTS_EGRESS_NO_PROXY=${CLOUD_AGENTS_EGRESS_NO_PROXY:-}
+      # The token the egress log collector presents (docs/egress-policy.md "Collection"); at least 32
+      # characters. Unset, the API refuses the collector and nothing is recorded.
+      - CLOUD_AGENTS_EGRESS_COLLECTOR_TOKEN=${CLOUD_AGENTS_EGRESS_COLLECTOR_TOKEN:-}
+      # Per-run egress proxy credential (docs/egress-policy.md "Attribution"): optional, shared
+      # with egress-proxy below. 32 to 256 characters.
+      - CLOUD_AGENTS_EGRESS_AUTH_SECRET=${CLOUD_AGENTS_EGRESS_AUTH_SECRET:-}
       # Where the runner containers (on the internal network) reach the API for the MCP
       # callbacks: the callback-only gateway below, NOT the API itself (which is not on
       # that network). It also goes into the containers' NO_PROXY.
@@ -169,6 +180,7 @@ services:
     networks:
       - default
       - docker_control
+      - egress_collect
     depends_on:
       migrate:
         condition: service_completed_successfully
@@ -356,16 +368,44 @@ services:
   # used because it is a stock image (no custom build), supports CONNECT
   # allowlisting by domain, and writes the per-request access log required for
   # egress recording. The image is pinned by tag AND digest (the tag is a beta, and tags are mutable): bump both together, re-run scripts/check-egress.sh, and see deploy/RUNBOOK.md "Egress proxy rollback".
+  # Ships the proxy's log of verified runs to the API (docs/egress-policy.md "Collection"). It reads
+  # the log volume and talks to the API only: no agent network, no database, no Docker socket.
+  egress-collector:
+    build:
+      context: ./egress-collector
+    environment:
+      - CLOUD_AGENTS_EGRESS_COLLECTOR_TOKEN=${CLOUD_AGENTS_EGRESS_COLLECTOR_TOKEN:-}
+      - EGRESS_API_URL=http://api:8080/api/maintenance/egress-lines
+    volumes:
+      - egress_log:/var/log/egress:ro
+      - egress_collector_state:/var/lib/egress-collector
+      - egress_revoked:/var/lib/egress-revoked
+    networks:
+      - egress_collect
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 128m
+    restart: unless-stopped
+
   egress-proxy:
     # The tag@digest is pinned here; scripts/check-egress.sh reads the default from this file.
     image: ${CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-ubuntu/squid:6.6-24.04_beta@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029}
-    # squid drops to the unprivileged `proxy` user, which cannot open the container's
-    # stdout pipe: hand the pipe to it first, then run squid in the foreground. The
-    # access log goes to stdout (docker compose logs egress-proxy).
-    entrypoint: ["sh", "-c", "chown proxy /dev/stdout && exec squid -N -f /etc/squid/squid.conf"]
+    # start.sh writes the npm deny list and runs squid in the foreground; the access log
+    # goes to stdout (docker compose logs egress-proxy).
+    entrypoint: ["sh", "/etc/squid/start.sh"]
+    environment:
+      - CLOUD_AGENTS_NPM_PROXY_ONLY=${CLOUD_AGENTS_NPM_PROXY_ONLY:-}
+      - CLOUD_AGENTS_EGRESS_AUTH_SECRET=${CLOUD_AGENTS_EGRESS_AUTH_SECRET:-}
     volumes:
+      - ./egress/start.sh:/etc/squid/start.sh:ro
+      - ./egress/run-auth.pl:/etc/squid/run-auth.pl:ro
       - ./egress/squid.conf:/etc/squid/squid.conf:ro
       - ./egress/allowed-domains.txt:/etc/squid/allowed-domains.txt:ro
+      - egress_log:/var/log/egress
+      - egress_revoked:/var/lib/egress-revoked
     networks:
       - agent_egress
       - egress_out
@@ -490,6 +530,9 @@ services:
     restart: unless-stopped
 
 networks:
+  # INTERNAL: the egress log collector and the API, nothing else.
+  egress_collect:
+    internal: true
   # INTERNAL: no route to the internet. Agent containers with the restricted
   # policy join it (the API names it in CLOUD_AGENTS_RESTRICTED_NETWORK); the egress proxy,
   # the callback gateway and the model proxy are the only other members. The name is pinned because Docker
@@ -518,6 +561,9 @@ networks:
     internal: true
 
 volumes:
+  egress_log:
+  egress_collector_state:
+  egress_revoked:
   user_data:
   pg_data:
   caddy_data:

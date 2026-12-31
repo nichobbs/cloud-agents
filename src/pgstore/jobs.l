@@ -27,7 +27,7 @@ import Db
 import CloudAgents.Pg
 import CloudAgents.Scope.{TenantScope}
 import CloudAgents.PgStore
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Db
 
 func newId(): String {
@@ -81,8 +81,8 @@ func jobCols(): String {
     ms("created_at")
 }
 
-func toJob(r: in DbRow): CloudAgents.Repository.ScheduledJob {
-  return CloudAgents.Repository.ScheduledJob(
+func toJob(r: in DbRow): CloudAgents.Repository.Types.ScheduledJob {
+  return CloudAgents.Repository.Types.ScheduledJob(
     id = c(r, "id"),
     userId = c(r, "user_id"),
     name = c(r, "name"),
@@ -126,7 +126,7 @@ pub func createScheduledJob(
   model: in String,
   runAt: in String,
   intervalSeconds: in String,
-): Result[CloudAgents.Repository.ScheduledJob, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.ScheduledJob, CloudAgents.Db.DbError] {
   return insertJob(sc, name, prompt, profileId, repoUrl, branch, harness, model, runAt, intervalSeconds, "")
 }
 
@@ -139,7 +139,7 @@ pub func createScheduledJobWithSession(
   runAt: in String,
   intervalSeconds: in String,
   sessionId: in String,
-): Result[CloudAgents.Repository.ScheduledJob, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.ScheduledJob, CloudAgents.Db.DbError] {
   return insertJob(sc, name, prompt, "", "", "", "", "", runAt, intervalSeconds, sessionId)
 }
 
@@ -155,13 +155,13 @@ func insertJob(
   runAt: in String,
   intervalSeconds: in String,
   sessionId: in String,
-): Result[CloudAgents.Repository.ScheduledJob, CloudAgents.Db.DbError] {
+): Result[CloudAgents.Repository.Types.ScheduledJob, CloudAgents.Db.DbError] {
   val id = newId()
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val nextRunAt = if runAt.length > 0 { runAt } else { ts }
   exec(sc, insertSql(), [id, sc.userId, name, prompt, profileId, repoUrl, branch, harness, model, runAt, intervalSeconds, nextRunAt, sessionId, ts])?
   return Ok(
-    value = CloudAgents.Repository.ScheduledJob(
+    value = CloudAgents.Repository.Types.ScheduledJob(
       id = id,
       userId = sc.userId,
       name = name,
@@ -185,7 +185,7 @@ func insertJob(
 /// One of the caller's jobs, or None (unknown id or foreign owner).
 pub func getScheduledJob(
   id: in String, sc: in CloudAgents.Pg.TenantScope
-): Result[Option[CloudAgents.Repository.ScheduledJob], CloudAgents.Db.DbError] {
+): Result[Option[CloudAgents.Repository.Types.ScheduledJob], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + jobCols() + " FROM scheduled_jobs WHERE id = @p0 AND user_id = @p1", [id, sc.userId])?
   if rows.length == 0 {
     return Ok(value = None)
@@ -196,9 +196,9 @@ pub func getScheduledJob(
 /// All of the caller's jobs, newest first.
 pub func listScheduledJobs(
   sc: in CloudAgents.Pg.TenantScope
-): Result[slice[CloudAgents.Repository.ScheduledJob], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.ScheduledJob], CloudAgents.Db.DbError] {
   val rows = query(sc, "SELECT " + jobCols() + " FROM scheduled_jobs WHERE user_id = @p0 " + "ORDER BY scheduled_jobs.created_at DESC, scheduled_jobs.id COLLATE \"C\"", [sc.userId])?
-  var acc: slice[CloudAgents.Repository.ScheduledJob] = []
+  var acc: slice[CloudAgents.Repository.Types.ScheduledJob] = []
   for r in rows {
     acc = acc.append(toJob(r))
   }
@@ -208,21 +208,21 @@ pub func listScheduledJobs(
 /// Claim up to `limit` due jobs across every tenant, earliest-due first, via
 /// `claim_scheduled_jobs` (§5.3a). Each claimed job is returned with its
 /// owner's scope in its tenant and the row as it was before the claim.
-pub func claimDueScheduledJobs(limit: in Int): Result[slice[CloudAgents.Repository.ClaimedJob], CloudAgents.Db.DbError] {
+pub func claimDueScheduledJobs(limit: in Int): Result[slice[CloudAgents.Repository.Types.ClaimedJob], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUnscoped()?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val keys = CloudAgents.PgStore.q(u, "SELECT tenant_id, id, user_id, " + ms("due_at") + ", " + ms("previous_last_run_at") + " FROM public.claim_scheduled_jobs(@p0::integer)", [toString(limit)])?
   CloudAgents.PgStore.commit(u)?
-  var acc: slice[CloudAgents.Repository.ClaimedJob] = []
+  var acc: slice[CloudAgents.Repository.Types.ClaimedJob] = []
   for k in keys {
     val sc = CloudAgents.Scope.TenantScope(tenantId = c(k, "tenant_id"), userId = c(k, "user_id"))
     // The claim has committed: a failure reading the job back loses this one
     // firing (its slot is already advanced), never fires it twice.
     match getScheduledJob(c(k, "id"), sc) {
       case Ok(Some(claimed)) -> {
-        val before = CloudAgents.Repository.ScheduledJob(
+        val before = CloudAgents.Repository.Types.ScheduledJob(
           id = claimed.id,
           userId = claimed.userId,
           name = claimed.name,
@@ -241,7 +241,7 @@ pub func claimDueScheduledJobs(limit: in Int): Result[slice[CloudAgents.Reposito
           createdAt = claimed.createdAt
         )
         acc = acc.append(
-          CloudAgents.Repository.ClaimedJob(
+          CloudAgents.Repository.Types.ClaimedJob(
             tenantScope = sc,
             job = before,
             claimedAt = claimed.lastRunAt,
@@ -262,7 +262,7 @@ pub func claimDueScheduledJobs(limit: in Int): Result[slice[CloudAgents.Reposito
 
 /// Undo a claim whose run was skipped (its session was busy), so the slot is
 /// retried on the next poll. A no-op if the row changed since the claim.
-pub func releaseScheduledJobClaim(c0: in CloudAgents.Repository.ClaimedJob): Result[Unit, CloudAgents.Db.DbError] {
+pub func releaseScheduledJobClaim(c0: in CloudAgents.Repository.Types.ClaimedJob): Result[Unit, CloudAgents.Db.DbError] {
   exec(c0.tenantScope, "UPDATE scheduled_jobs SET next_run_at = " + msOpt(2) + ", last_run_at = " + msOpt(3) + ", status = 'active' " + "WHERE id = @p0 AND user_id = @p1 AND last_run_at = " + msOpt(4) + " AND next_run_at IS NOT DISTINCT FROM " + msOpt(5) + " AND status = @p6", [c0.job.id, c0.tenantScope.userId, c0.job.nextRunAt, c0.job.lastRunAt, c0.claimedAt, c0.claimedNextRunAt, c0.claimedStatus])?
   return Ok(value = ())
 }

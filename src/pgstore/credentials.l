@@ -29,7 +29,7 @@ import CloudAgents.Crypto
 import CloudAgents.Pg
 import CloudAgents.PgStore
 import CloudAgents.PgStore.Library
-import CloudAgents.Repository
+import CloudAgents.Repository.Types
 import CloudAgents.Scope
 import CloudAgents.Db
 
@@ -37,12 +37,12 @@ func newId(): String {
   return Std.Uuid.uuidToString(Std.Uuid.newUuid())
 }
 
-func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Db(error = e)
+func dbErr(e: in CloudAgents.Db.DbError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Db(error = e)
 }
 
-func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.CredentialError {
-  return CloudAgents.Repository.Crypto(error = e)
+func cryptoErr(e: in CloudAgents.Crypto.CryptoError): CloudAgents.Repository.Types.CredentialError {
+  return CloudAgents.Repository.Types.Crypto(error = e)
 }
 
 /// The leading integer of `s`: optional leading spaces and sign, then the
@@ -95,7 +95,7 @@ pub func sqliteIntPrefix(s: in String): String {
 /// Store (or replace) a credential, encrypting the value at rest.
 pub func putCredential(
   sc: in CloudAgents.Pg.UserScope, name: in String, value: in String
-): Result[Unit, CloudAgents.Repository.CredentialError] {
+): Result[Unit, CloudAgents.Repository.Types.CredentialError] {
   val encrypted = match CloudAgents.Crypto.encrypt(value) {
     case Ok(blob) -> blob
     case Err(e) -> return Err(error = cryptoErr(e))
@@ -104,7 +104,7 @@ pub func putCredential(
   defer {
     CloudAgents.PgStore.release(u)
   }
-  val ts = CloudAgents.Repository.nowMillis()
+  val ts = CloudAgents.Repository.Types.nowMillis()
   val sql = "INSERT INTO credentials (user_id, id, name, value_encrypted, created_at, updated_at) VALUES (@p0, @p1, @p2, @p3, " +
     CloudAgents.Pg.msIn(4) +
     ", " +
@@ -123,16 +123,16 @@ pub func putCredential(
 /// The user's credential names and last-update times (never values).
 pub func listCredentialNames(
   sc: in CloudAgents.Pg.UserScope
-): Result[slice[CloudAgents.Repository.CredentialName], CloudAgents.Db.DbError] {
+): Result[slice[CloudAgents.Repository.Types.CredentialName], CloudAgents.Db.DbError] {
   val u = CloudAgents.PgStore.openUser(sc)?
   defer {
     CloudAgents.PgStore.release(u)
   }
   val rows = CloudAgents.PgStore.q(u, "SELECT name, " + CloudAgents.Pg.msOut("updated_at") + " AS updated_at FROM credentials " + "WHERE user_id = @p0 ORDER BY name COLLATE \"C\"", [sc.userId])?
-  var acc: slice[CloudAgents.Repository.CredentialName] = []
+  var acc: slice[CloudAgents.Repository.Types.CredentialName] = []
   for r in rows {
     acc = acc.append(
-      CloudAgents.Repository.CredentialName(
+      CloudAgents.Repository.Types.CredentialName(
         name = CloudAgents.PgStore.col(r, "name"),
         updatedAt = CloudAgents.PgStore.col(r, "updated_at")
       )
@@ -157,7 +157,7 @@ pub func deleteCredential(sc: in CloudAgents.Pg.UserScope, name: in String): Res
       case Ok(_) -> ()
       case Err(e) -> println(
         "NOTE: could not drop GitHub OAuth refresh metadata after deleting GITHUB_TOKEN: " +
-          CloudAgents.Repository.credentialErrorMessage(e)
+          CloudAgents.Repository.Types.credentialErrorMessage(e)
       )
     }
   }
@@ -190,7 +190,7 @@ func encryptedRows(sc: in CloudAgents.Pg.UserScope): Result[slice[DbRow], CloudA
 /// undecryptable value with a warning.
 func decryptRows(
   rows: in slice[DbRow], all: in Bool, only: in slice[String]
-): slice[CloudAgents.Repository.CredentialValue] {
+): slice[CloudAgents.Repository.Types.CredentialValue] {
   val none: slice[String] = []
   return decryptRowsWithout(rows, all, only, none)
 }
@@ -198,8 +198,8 @@ func decryptRows(
 /// `decryptRows` that never decrypts a row whose name is in `skip` (checked before any decryption).
 func decryptRowsWithout(
   rows: in slice[DbRow], all: in Bool, only: in slice[String], skip: in slice[String]
-): slice[CloudAgents.Repository.CredentialValue] {
-  var acc: slice[CloudAgents.Repository.CredentialValue] = []
+): slice[CloudAgents.Repository.Types.CredentialValue] {
+  var acc: slice[CloudAgents.Repository.Types.CredentialValue] = []
   for r in rows {
     val name = CloudAgents.PgStore.col(r, "name")
     var skipped = false
@@ -219,7 +219,7 @@ func decryptRowsWithout(
     if wanted {
       match CloudAgents.Crypto.decrypt(CloudAgents.PgStore.col(r, "value_encrypted")) {
         case Ok(p) -> {
-          acc = acc.append(CloudAgents.Repository.CredentialValue(name = name, value = p))
+          acc = acc.append(CloudAgents.Repository.Types.CredentialValue(name = name, value = p))
         }
         case Err(e) -> {
           println("WARNING: skipping undecryptable credential '" + name + "': " + CloudAgents.Crypto.cryptoErrorMessage(e))
@@ -234,7 +234,7 @@ func decryptRowsWithout(
 /// undecryptable row is skipped with a warning; a read failure is fatal.
 pub func decryptedCredentials(
   sc: in CloudAgents.Pg.UserScope
-): Result[slice[CloudAgents.Repository.CredentialValue], CloudAgents.Repository.CredentialError] {
+): Result[slice[CloudAgents.Repository.Types.CredentialValue], CloudAgents.Repository.Types.CredentialError] {
   val rows = match encryptedRows(sc) { case Ok(r) -> r; case Err(e) -> return Err(error = dbErr(e)) }
   val none: slice[String] = []
   return Ok(value = decryptRows(rows, true, none))
@@ -245,7 +245,7 @@ pub func decryptedCredentials(
 /// error, not a skip.
 pub func decryptedCredentialValue(
   sc: in CloudAgents.Pg.UserScope, name: in String
-): Result[Option[String], CloudAgents.Repository.CredentialError] {
+): Result[Option[String], CloudAgents.Repository.Types.CredentialError] {
   val u = match CloudAgents.PgStore.openUser(sc) { case Ok(x) -> x; case Err(e) -> return Err(error = dbErr(e)) }
   defer {
     CloudAgents.PgStore.release(u)
@@ -282,7 +282,7 @@ pub val claudeLoginCredentialName = "CLAUDE_CREDENTIALS_JSON"
 /// write). Returns Ok(true) only when the vault changed.
 pub func refreshClaudeLogin(
   sc: in CloudAgents.Pg.UserScope, fresh: in String
-): Result[Bool, CloudAgents.Repository.CredentialError] {
+): Result[Bool, CloudAgents.Repository.Types.CredentialError] {
   val u = match CloudAgents.PgStore.openUser(sc) { case Ok(x) -> x; case Err(e) -> return Err(error = dbErr(e)) }
   defer {
     CloudAgents.PgStore.release(u)
@@ -308,7 +308,7 @@ pub func refreshClaudeLogin(
   }
   val sql = "UPDATE credentials SET value_encrypted = @p2, updated_at = " + CloudAgents.Pg.msIn(3) +
     " WHERE user_id = @p0 AND name = @p1 AND value_encrypted = @p4"
-  val n = match CloudAgents.PgStore.ex(u, sql, [sc.userId, claudeLoginCredentialName, newBlob, CloudAgents.Repository.nowMillis(), oldBlob]) {
+  val n = match CloudAgents.PgStore.ex(u, sql, [sc.userId, claudeLoginCredentialName, newBlob, CloudAgents.Repository.Types.nowMillis(), oldBlob]) {
     case Ok(x) -> x
     case Err(e) -> return Err(error = dbErr(e))
   }
@@ -324,7 +324,7 @@ pub func refreshClaudeLogin(
 /// granted credentials are decrypted (#267).
 pub func decryptedCredentialsForProfile(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
-): Result[slice[CloudAgents.Repository.CredentialValue], CloudAgents.Repository.CredentialError] {
+): Result[slice[CloudAgents.Repository.Types.CredentialValue], CloudAgents.Repository.Types.CredentialError] {
   val none: slice[String] = []
   return decryptedCredentialsForProfileWithout(sc, profileId, none)
 }
@@ -335,7 +335,7 @@ pub func decryptedCredentialsForProfile(
 /// afterwards and must not be decrypted for nothing.
 pub func decryptedCredentialsForProfileWithout(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String, skip: in slice[String]
-): Result[slice[CloudAgents.Repository.CredentialValue], CloudAgents.Repository.CredentialError] {
+): Result[slice[CloudAgents.Repository.Types.CredentialValue], CloudAgents.Repository.Types.CredentialError] {
   val user = CloudAgents.Scope.userScope(sc.userId)
   if profileId.length == 0 {
     return decryptedCredentialsWithout(user, skip)
@@ -346,7 +346,7 @@ pub func decryptedCredentialsForProfileWithout(
   }
   match profile {
     case None -> {
-      val empty: slice[CloudAgents.Repository.CredentialValue] = []
+      val empty: slice[CloudAgents.Repository.Types.CredentialValue] = []
       return Ok(value = empty)
     }
     case Some(p) -> {
@@ -361,28 +361,28 @@ pub func decryptedCredentialsForProfileWithout(
 
 func decryptedCredentialsWithout(
   sc: in CloudAgents.Pg.UserScope, skip: in slice[String]
-): Result[slice[CloudAgents.Repository.CredentialValue], CloudAgents.Repository.CredentialError] {
+): Result[slice[CloudAgents.Repository.Types.CredentialValue], CloudAgents.Repository.Types.CredentialError] {
   val rows = match encryptedRows(sc) { case Ok(r) -> r; case Err(e) -> return Err(error = dbErr(e)) }
   val none: slice[String] = []
   return Ok(value = decryptRowsWithout(rows, true, none, skip))
 }
 
-/// What a profile says about credentials (see `CloudAgents.Repository.ProfileCredentialInfo`).
+/// What a profile says about credentials (see `CloudAgents.Repository.Types.ProfileCredentialInfo`).
 pub func profileCredentialInfo(
   sc: in CloudAgents.Pg.TenantScope, profileId: in String
-): Result[CloudAgents.Repository.ProfileCredentialInfo, CloudAgents.Repository.CredentialError] {
+): Result[CloudAgents.Repository.Types.ProfileCredentialInfo, CloudAgents.Repository.Types.CredentialError] {
   val none: slice[String] = []
   if profileId.length == 0 {
-    return Ok(value = CloudAgents.Repository.ProfileCredentialInfo(found = false, mode = "", grants = none))
+    return Ok(value = CloudAgents.Repository.Types.ProfileCredentialInfo(found = false, mode = "", grants = none))
   }
   val profile = match CloudAgents.PgStore.Library.getProfile(profileId, sc) {
     case Ok(p) -> p
     case Err(e) -> return Err(error = dbErr(e))
   }
   return match profile {
-    case None -> Ok(value = CloudAgents.Repository.ProfileCredentialInfo(found = false, mode = "", grants = none))
+    case None -> Ok(value = CloudAgents.Repository.Types.ProfileCredentialInfo(found = false, mode = "", grants = none))
     case Some(p) -> Ok(
-      value = CloudAgents.Repository.ProfileCredentialInfo(
+      value = CloudAgents.Repository.Types.ProfileCredentialInfo(
         found = true, mode = p.credentialMode, grants = if p.credentialMode == "selected" { p.credentials } else { none }
       )
     )
@@ -392,7 +392,7 @@ pub func profileCredentialInfo(
 /// Decrypt only the named credentials of the user.
 pub func decryptedCredentialsByName(
   sc: in CloudAgents.Pg.UserScope, names: in slice[String]
-): Result[slice[CloudAgents.Repository.CredentialValue], CloudAgents.Repository.CredentialError] {
+): Result[slice[CloudAgents.Repository.Types.CredentialValue], CloudAgents.Repository.Types.CredentialError] {
   val rows = match encryptedRows(sc) { case Ok(r) -> r; case Err(e) -> return Err(error = dbErr(e)) }
   return Ok(value = decryptRows(rows, false, names))
 }
@@ -406,7 +406,7 @@ pub func upsertGitHubOAuthRefresh(
   refreshToken: in String,
   accessExpiresInSeconds: in String,
   refreshExpiresInSeconds: in String,
-): Result[Unit, CloudAgents.Repository.CredentialError] {
+): Result[Unit, CloudAgents.Repository.Types.CredentialError] {
   val encrypted = match CloudAgents.Crypto.encrypt(refreshToken) {
     case Ok(blob) -> blob
     case Err(e) -> return Err(error = cryptoErr(e))
@@ -429,7 +429,7 @@ pub func upsertGitHubOAuthRefresh(
   val params: slice[String] = [
     sc.userId,
     encrypted,
-    CloudAgents.Repository.nowMillis(),
+    CloudAgents.Repository.Types.nowMillis(),
     sqliteIntPrefix(accessExpiresInSeconds),
     sqliteIntPrefix(refreshExpiresInSeconds)
   ]
@@ -447,7 +447,7 @@ pub func upsertGitHubOAuthRefresh(
 /// The access token counts as expired five minutes early.
 pub func githubOAuthRefreshStatus(
   sc: in CloudAgents.Pg.UserScope
-): Result[Option[CloudAgents.Repository.GitHubOAuthRefreshStatus], CloudAgents.Repository.CredentialError] {
+): Result[Option[CloudAgents.Repository.Types.GitHubOAuthRefreshStatus], CloudAgents.Repository.Types.CredentialError] {
   val u = match CloudAgents.PgStore.openUser(sc) { case Ok(x) -> x; case Err(e) -> return Err(error = dbErr(e)) }
   defer {
     CloudAgents.PgStore.release(u)
@@ -459,7 +459,7 @@ pub func githubOAuthRefreshStatus(
     now +
     " THEN '1' ELSE '0' END AS refresh_expired " +
     "FROM github_oauth_refresh WHERE user_id = @p0"
-  val rows = match CloudAgents.PgStore.q(u, sql, [sc.userId, CloudAgents.Repository.nowMillis()]) {
+  val rows = match CloudAgents.PgStore.q(u, sql, [sc.userId, CloudAgents.Repository.Types.nowMillis()]) {
     case Ok(r) -> r
     case Err(e) -> return Err(error = dbErr(e))
   }
@@ -474,7 +474,7 @@ pub func githubOAuthRefreshStatus(
   return match CloudAgents.Crypto.decrypt(CloudAgents.PgStore.col(r0, "refresh_token")) {
     case Ok(token) -> Ok(
       value = Some(
-        value = CloudAgents.Repository.GitHubOAuthRefreshStatus(
+        value = CloudAgents.Repository.Types.GitHubOAuthRefreshStatus(
           refreshToken = token,
           accessTokenExpired = CloudAgents.PgStore.col(r0, "access_expired") ==
             "1",
@@ -488,7 +488,7 @@ pub func githubOAuthRefreshStatus(
 }
 
 /// Drop the user's refresh-token metadata.
-pub func deleteGitHubOAuthRefresh(sc: in CloudAgents.Pg.UserScope): Result[Unit, CloudAgents.Repository.CredentialError] {
+pub func deleteGitHubOAuthRefresh(sc: in CloudAgents.Pg.UserScope): Result[Unit, CloudAgents.Repository.Types.CredentialError] {
   val u = match CloudAgents.PgStore.openUser(sc) { case Ok(x) -> x; case Err(e) -> return Err(error = dbErr(e)) }
   defer {
     CloudAgents.PgStore.release(u)
@@ -519,7 +519,7 @@ pub func cachedModelListing(
   }
   val sql = "SELECT body FROM model_listing_cache WHERE user_id = @p0 AND provider = @p1 AND " + CloudAgents.Pg.msIn(2) +
     " - fetched_at < @p3::bigint * interval '1 millisecond'"
-  val rows = CloudAgents.PgStore.q(u, sql, [sc.userId, provider, CloudAgents.Repository.nowMillis(), modelListingTtlMillis()])?
+  val rows = CloudAgents.PgStore.q(u, sql, [sc.userId, provider, CloudAgents.Repository.Types.nowMillis(), modelListingTtlMillis()])?
   CloudAgents.PgStore.commit(u)?
   if rows.length == 0 {
     return Ok(value = None)
@@ -553,7 +553,7 @@ func sweepExpiredModelListings(sc: in CloudAgents.Pg.UserScope, now: in String):
 pub func cacheModelListing(
   sc: in CloudAgents.Pg.UserScope, provider: in String, body: in String
 ): Result[Unit, CloudAgents.Db.DbError] {
-  val now = CloudAgents.Repository.nowMillis()
+  val now = CloudAgents.Repository.Types.nowMillis()
   sweepExpiredModelListings(sc, now)
   val u = CloudAgents.PgStore.openUser(sc)?
   defer {

@@ -458,6 +458,11 @@ rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && CLOUD_AGENTS_DELEGATE_
 check "allow: opencode glob applies"            [ "$(field '.attempts[0].outcome')" = not_allowed ]
 rc=0; out="$(cd "$repo" && CLOUD_AGENTS_DELEGATE_ALLOW="opencode" "$SCRIPT" -m stub/edit "x")" || rc=$?
 check "allow: bare harness allows any model"    [ "$(field .status)" = ok ]
+# The value the API sends when the profile or its delegate list cannot be read (src/docker_manager.l,
+# CloudAgents.RunnerEnv.withDelegateAllow(envs, "none:")): it must deny every entry (#1300).
+rc=0; out="$(cd "$repo" && git checkout -q -- calc.txt && CLOUD_AGENTS_DELEGATE_ALLOW="none:" "$SCRIPT" -m stub/edit,claude:sonnet,codex:gpt-5.5,gemini:x "x")" || rc=$?
+check "allow: none: denies every harness"       [ "$(field '[.attempts[].outcome] | unique | join(",")')" = not_allowed ]
+check "allow: none: fails the run"              [ "$rc" -ne 0 ]
 
 # 13. A CLI the image lacks is installed on first use, at the newest release,
 # into a managed prefix, and refreshed when old.

@@ -477,6 +477,14 @@ test "labels are planned so exactly the state's agent label remains" {
   assertEqual(planLabels(none, "pr_open").add[0], "agent:pr-open", "label spelling")
 }
 
+test "label names match whatever their case on GitHub" {
+  val current: slice[String] = ["Agent:Blocked", "Agent:Queued", "Bug"]
+  val plan = planLabels(current, "blocked")
+  assertEqualInt(plan.add.length.toInt(), 0, "Agent:Blocked already is agent:blocked")
+  assertEqualInt(plan.remove.length.toInt(), 1, "one stale agent label")
+  assertEqual(plan.remove[0], "Agent:Queued", "removed under the name GitHub uses")
+}
+
 test "refs map to GitHub issues and pull requests" {
   match issueRefOf("gh:acme/shop#12") {
     case Some(r) -> {

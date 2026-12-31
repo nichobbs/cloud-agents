@@ -147,10 +147,8 @@ func unit(r: in Result[Unit, CloudAgents.Db.DbError]): Unit {
 func ids(sc: in CloudAgents.Pg.TenantScope): String {
   val arr = match Store.getSessions(sc) { case Ok(v) -> v; case Err(e) -> panic(dbErrorMessage(e)) }
   var acc = ""
-  var i = 0
-  while i < getSessionArrayLength(arr) {
-    acc = acc + getSessionArrayValue(arr, i).sessionId + ","
-    i = i + 1
+  for s in arr {
+    acc = acc + s.sessionId + ","
   }
   return acc
 }

@@ -256,7 +256,7 @@ test "recordRunGrant writes the row and a runner_credentials event naming names 
   val s = "s-" + uid()
   val names: slice[String] = ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"]
   val repos: slice[String] = ["acme/web"]
-  val repo = AppToken(token = "ghs_MUSTNEVERBESTORED", expiresAt = "2026-12-03T10:00:00Z", installationId = "42", permissions = permissionsJson(), repos = repos)
+  val repo = AppToken(token = "ghs_MUSTNEVERBESTORED", expiresAt = "2026-12-03T10:00:00Z", installationId = "42", permissions = permissionsJson(), repos = repos, source = "app_token")
   match recordRunGrant(s, 3, t, u, "claude", "default", names, repo) {
     case Ok(_) -> ()
     case Err(m) -> panic(m)
@@ -378,7 +378,7 @@ test "the migrations that create and change run_credential_grants grant the serv
       assertFalse(upper.contains("ENABLE ROW LEVEL"), m.version + ": a global table, like security_events")
     }
   }
-  assertEqual(toString(seen), "6", "migrations 0010, 0011, 0016, 0022, 0026 and 0028 (two partial indexes)")
+  assertEqual(toString(seen), "7", "migrations 0010, 0011, 0016, 0022, 0026, 0028 (two partial indexes) and 0032")
   var creates = ""
   for m in CloudAgents.Pg.Schema.migrations() {
     if m.version == "0010_run_credential_grants" {

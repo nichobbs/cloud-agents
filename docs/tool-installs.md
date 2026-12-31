@@ -109,12 +109,38 @@ harness user. Options, roughly in order of effort:
    back `docker/Dockerfile.rust` / `Dockerfile.data`, which nothing currently
    builds or selects).
 
+## Start-up and install timing
+
+Evidence for deciding whether a warm-start or cache change is worth building.
+All of it is in `docker/user-tools.sh`, wired into the five entrypoints, and
+off with `CLOUD_AGENTS_TIMING=0`.
+
+- **Phases.** Each start logs `entrypoint: phase=prepared ...` (clone,
+  repository reconcile and config done) and `phase=tools_ready` (after the
+  setup script) with `since_start` (age of PID 1, whole seconds) and
+  `since_prev`. A long `prepared` is the platform (clone and prep); a long
+  `tools_ready` is the setup script.
+- **Installs.** `cloud_agents_install_timing_env` puts thin wrappers for
+  npm, pnpm, yarn, bun, pip, uv, poetry, mvn, gradle, dotnet, cargo, go and
+  similar first on `PATH`. A wrapper runs the real tool unchanged (arguments,
+  stdin, exit status) and, for install-like subcommands only, appends
+  `install tool=npm sub=ci dur_ms=... rc=... dir=<basename>` to
+  `/workspace/.claude/timing.log`. Arguments are never logged. Agent installs
+  happen after the entrypoint has handed over to the harness, so the next
+  message's start prints them: `previous run: install tool=...` lines and a
+  `previous run: installs=N total_dur_ms=...` total.
+- **Reading it.** `docker logs` of a runner (or the run output) carries the
+  lines. Compare `since_start` at `tools_ready` with the install total to see
+  where a session's time goes before changing the volume layout.
+
 ## Tests
 
 - `scripts/test-user-tools.sh` (CI) covers the environment, `PATH` precedence,
   run-once, re-run on change, the lock between concurrent sessions, retry
   backoff after failure, timeout, bad input, and that every entrypoint and image
-  wires the helper in.
+  wires the helper in. It also covers the timing wrappers (exit status kept,
+  arguments never logged), the once-only report, the phase lines and the
+  `CLOUD_AGENTS_TIMING=0` switch.
 - `tests/profile_tests.l` covers the request decode with and without
   `setupScript`, the length limit, and storing, returning, preserving and
   clearing the script. `tests/runner_env_tests.l` covers the env entry.

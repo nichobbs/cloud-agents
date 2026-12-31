@@ -815,3 +815,53 @@ test "agent state view points at waiting feedback" {
   assertEqualInt(v.reviewedSinceRecorded.length.toInt(), 1, "rejected shortcut surfaced")
   assertTrue(v.instruction.contains("ledger_check_feedback"), v.instruction)
 }
+
+test "a rule level typo is rejected, not read as a rule with no conditions" {
+  match parseRepoPolicy("{\"rules\":[{\"mach\":{\"kind\":\"note\"},\"minSeverity\":\"blocking\"}]}") {
+    case Ok(_) -> assertTrue(false, "unknown rule key rejected")
+    case Err(msg) -> assertTrue(msg.contains("rules[0] has unknown key \"mach\""), msg)
+  }
+}
+
+test "glob work saturates, and rules ruled out by other conditions do not use the budget" {
+  match parseRepoPolicy(
+    "{\"rules\":[{\"match\":{\"kind\":\"deviation\",\"filesGlob\":" + globsJson(20, 200) +
+      "},\"minSeverity\":\"blocking\"},{\"match\":{\"filesGlob\":[\"infra/**\"]},\"minSeverity\":\"review\"}]}"
+  ) {
+    case Ok(rules) -> {
+      var longPath = "src/"
+      var k = 0
+      while k < 490 {
+        longPath = longPath + "x"
+        k = k + 1
+      }
+      var files: slice[String] = []
+      var i = 0
+      while i < 100 {
+        files = files.append(longPath + toString(i))
+        i = i + 1
+      }
+      assertTrue(globWork(rules, files) > globWorkBudget, "over budget if every rule counted")
+      assertEqual(
+        effectiveSeverity("", facts("note", "", noRefs(), files), rules),
+        "info",
+        "the deviation rule cannot apply to a note, so its globs cost nothing"
+      )
+      // 4000 x 100 files x 490 characters is past what an Int product can hold.
+      var many: slice[PolicyRule] = []
+      var n = 0
+      while n < 40 {
+        many = many.append(rules[0])
+        n = n + 1
+      }
+      var lots: slice[String] = []
+      var f = 0
+      while f < 500 {
+        lots = lots.append(longPath)
+        f = f + 1
+      }
+      assertTrue(globWork(many, lots) > globWorkBudget, "saturates rather than wrapping negative")
+    }
+    case Err(msg) -> assertTrue(false, "valid policy rejected: " + msg)
+  }
+}

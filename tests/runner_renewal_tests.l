@@ -26,11 +26,13 @@ import CloudAgents.PgStore
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.Tenancy
+import CloudAgents.PlatformMint
 import CloudAgents.Repository
 import CloudAgents.RunnerBroker
 import CloudAgents.RunnerCredentials
 import CloudAgents.SessionStore
 import Web
+import extern System.Environment as Env
 import extern System.Threading.Thread as DotNetThread
 
 val testKey: String = generateKeyPem()
@@ -202,13 +204,14 @@ func setSessionColumns(owner: in String, sessionId: in String, assignments: in S
 }
 
 func baseGrant(w: in World, runSeq: in Int, source: in String, expiresAt: in String): CloudAgents.RunnerCredentials.GrantRecord {
-  val repos: slice[String] = if source == "app_token" { ["acme/web", "acme/lib"] } else { [] }
-  val names: slice[String] = if source == "app_token" { ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"] } else { ["ANTHROPIC_API_KEY"] }
+  val tokenRun = isAppTokenSource(source)
+  val repos: slice[String] = if tokenRun { ["acme/web", "acme/lib"] } else { [] }
+  val names: slice[String] = if tokenRun { ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"] } else { ["ANTHROPIC_API_KEY"] }
   return CloudAgents.RunnerCredentials.GrantRecord(
     sessionId = w.sessionId, runSeq = runSeq, tenantId = w.sc.tenantId, userId = w.userId, harness = "claude", mode = "default",
     credentialNames = names, repoSource = source, appRepos = repos,
-    appPermissions = if source == "app_token" { permissionsJson() } else { "" },
-    appTokenExpiresAt = expiresAt, installationId = if source == "app_token" { "4242" } else { "" }, appFallback = "", modelSource = ""
+    appPermissions = if tokenRun { permissionsJson() } else { "" },
+    appTokenExpiresAt = expiresAt, installationId = if tokenRun { "4242" } else { "" }, appFallback = "", modelSource = ""
   )
 }
 
@@ -777,4 +780,127 @@ test "strict isolation: a renewal never tries the platform App, a non-strict ten
   val openRes = renewRunTokenWith(FakePort(), openApp, app(), w2.sessionId, w2.sc, nearExpiry)
   assertEqual(refusedCode(openRes), "mint_failed", "the platform App no longer covers it either")
   assertEqualInt(portLog.read("posts").length.toInt(), 2, "the tenant App, then the platform App")
+}
+
+// ─── A run whose token the platform minted ───────────────────────────────────
+val platformRenewalReply =
+  "{\"token\":\"ghs_PLATFORM_2\",\"expiresAt\":\"2023-11-15T00:03:20Z\",\"installationId\":\"77\",\"repos\":[\"acme/web\",\"acme/lib\"]}"
+
+record FakePlatformPort {
+  status: Int
+  body: String
+}
+
+impl PlatformPort for FakePlatformPort {
+  func post(url: in String, key: in String, body: in String): PlatformReply {
+    return PlatformReply(status = self.status, body = self.body)
+  }
+}
+
+func platformAccess(status: in Int, body: in String): Option[PlatformAccess] {
+  return Some(value = PlatformAccess(
+    port = FakePlatformPort(status = status, body = body),
+    source = PlatformSource(baseUrl = "https://platform.example", key = "tmk_x")
+  ))
+}
+
+func renewPlatform(w: in World, platform: in Option[PlatformAccess]): RenewOutcome {
+  return renewRunTokenFrom(FakePort(), noTenantApp(), platform, app(), w.sessionId, w.sc, nearExpiry)
+}
+
+test "a platform run renews through the platform, never through an App" {
+  if not live() {
+    return
+  }
+  val w = world("platform_token", true)
+  match renewPlatform(w, platformAccess(200, platformRenewalReply)) {
+    case Renewed(token, _) -> assertEqual(token, "ghs_PLATFORM_2", "the platform's token")
+    case RenewRefused(status, code, message, _) -> panic("expected a renewal, got " + toString(status) + " " + code + " " + message)
+  }
+  assertEqualInt(mintCount(), 0, "no App was asked")
+  val rows = grants(w)
+  assertEqual(rows[0].repoSource, "platform_token", "the base grant")
+  assertEqual(rows[1].repoSource, "app_token_renewal", "the renewal row")
+  assertEqual(rows[1].installationId, "77", "the platform's installation")
+}
+
+test "a platform run that cannot reach the platform is not renewed from anywhere else" {
+  if not live() {
+    return
+  }
+  val w = world("platform_token", true)
+  assertEqual(refusedCode(renewPlatform(w, platformAccess(0, ""))), "mint_failed", "unreachable")
+  assertEqual(refusedCode(renewPlatform(w, platformAccess(404, "{\"error\":\"not_covered\"}"))), "mint_failed", "not covered")
+  val none: Option[PlatformAccess] = None
+  assertEqual(refusedCode(renewPlatform(w, none)), "app_not_configured", "key removed")
+  assertEqualInt(mintCount(), 0, "no App fallback")
+  assertEqualInt(grants(w).length.toInt(), 1, "nothing recorded")
+}
+
+test "an App run never renews through the platform" {
+  if not live() {
+    return
+  }
+  val w = world("app_token", true)
+  match renewPlatform(w, platformAccess(200, platformRenewalReply)) {
+    case Renewed(token, _) -> assertEqual(token, "ghs_RENEWED_1", "the App's token")
+    case RenewRefused(_, code, _, _) -> panic("expected a renewal, got " + code)
+  }
+}
+
+test "a run that fell back because the platform was down can be recorded" {
+  if not live() {
+    return
+  }
+  val w = world("vault", true)
+  val base = baseGrant(w, 4, "vault", "")
+  recordGrant(GrantRecord(
+    sessionId = base.sessionId, runSeq = base.runSeq, tenantId = base.tenantId, userId = base.userId, harness = base.harness,
+    mode = base.mode, credentialNames = base.credentialNames, repoSource = base.repoSource, appRepos = base.appRepos,
+    appPermissions = "", appTokenExpiresAt = "", installationId = "", appFallback = "platform_unavailable", modelSource = ""
+  ))
+}
+
+func isUnreadable(sc: in CloudAgents.Pg.TenantScope): Bool {
+  return match loadPlatformAccess(sc) {
+    case Ok(_) -> false
+    case Err(_) -> true
+  }
+}
+
+func corruptPlatformKey(owner: in String): Unit {
+  val u = match CloudAgents.PgStore.open(CloudAgents.Pg.personalScope(owner)) {
+    case Ok(x) -> x
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  defer {
+    CloudAgents.PgStore.release(u)
+  }
+  val none: slice[String] = []
+  match CloudAgents.PgStore.ex(u, "UPDATE tenant_platform_mint_keys SET value_encrypted = 'not-a-ciphertext'", none) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+  match CloudAgents.PgStore.commit(u) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Db.dbErrorMessage(e))
+  }
+}
+
+test "an unreadable platform key does not stop the renewal answers of runs that never used the platform" {
+  if not live() {
+    return
+  }
+  Env.SetEnvironmentVariable("ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
+  val w = world("vault", true)
+  match CloudAgents.Repository.putTenantPlatformMintKey("tmk_test_key", w.sc) {
+    case Ok(_) -> ()
+    case Err(e) -> panic(CloudAgents.Repository.credentialErrorMessage(e))
+  }
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_PLATFORM_URL", "https://platform.example")
+  corruptPlatformKey(w.userId)
+  assertTrue(isUnreadable(w.sc), "precondition: the stored key cannot be read")
+  val outcome = renewRunToken(w.sessionId, w.sc)
+  Env.SetEnvironmentVariable("CLOUD_AGENTS_PLATFORM_URL", "")
+  assertEqual(refusedCode(outcome), "not_renewable", "a vault run is told it cannot renew, not 500")
 }

@@ -25,7 +25,7 @@ export interface LedgerEntry {
   reversible: string;
   files: string[];
   tags: string[];
-  source: 'declared' | 'observed' | 'system';
+  source: 'declared' | 'observed' | 'system' | 'detected';
   undeclared: string;
   matchedEntryId: string;
   /** First transcript event seq an observed entry was seen at; "" when declared. */

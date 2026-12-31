@@ -4,7 +4,7 @@
 //!
 //! Every column that holds ciphertext, and only those, is listed in `targets()`:
 //! `credentials.value_encrypted` and `github_oauth_refresh.refresh_token` (user-owned),
-//! `tenant_graph_ingest_tokens.value_encrypted`, `tenant_ingress_keys.value_encrypted`, `tenant_github_apps.key_encrypted` and
+//! `tenant_graph_ingest_tokens.value_encrypted`, `tenant_ingress_keys.value_encrypted`, `tenant_platform_mint_keys.value_encrypted`, `tenant_github_apps.key_encrypted` and
 //! `tenant_model_credentials.value_encrypted` (tenant-owned, the last with several rows a tenant, keyed by `name`) and
 //! `web_sessions.github_token_encrypted` (global). A test enumerates the schema and fails when
 //! a new `*_encrypted` column is not listed here.
@@ -56,6 +56,10 @@ pub func targets(): slice[Target] {
     Target(
       name = "tenant_ingress_keys", table = "tenant_ingress_keys", kind = "tenant", ownerCol = "tenant_id", keyCol = "",
       valueCol = "value_encrypted"
+    ),
+    Target(
+      name = "tenant_platform_mint_keys", table = "tenant_platform_mint_keys", kind = "tenant", ownerCol = "tenant_id",
+      keyCol = "", valueCol = "value_encrypted"
     ),
     Target(
       name = "tenant_github_apps", table = "tenant_github_apps", kind = "tenant", ownerCol = "tenant_id", keyCol = "",

@@ -19,6 +19,7 @@ import CloudAgents.KeyCache
 import CloudAgents.PgStore.CredentialGrants
 import CloudAgents.PgStore.Freezes
 import CloudAgents.PgStore.Sessions
+import CloudAgents.PlatformMint
 import CloudAgents.Pg
 import CloudAgents.Repository
 import CloudAgents.RunnerCredentials
@@ -49,7 +50,9 @@ pub func requireAppTokens(): Bool {
 /// How a run's repository credential was decided.
 pub union RepoCredential {
   // A token restricted to `repos` (owner/name), with `permissions` (JSON), valid until `expiresAt`.
-  case AppToken(token: String, expiresAt: String, installationId: String, permissions: String, repos: slice[String])
+  case AppToken(
+    token: String, expiresAt: String, installationId: String, permissions: String, repos: slice[String], source: String
+  )
   // No App token: use the user's vault GITHUB_TOKEN exactly as before. `reason` is for the log.
   case VaultFallback(kind: String, reason: String)
   // This run needs no repository credential (an observer, or a profile that grants none).
@@ -68,13 +71,14 @@ pub record TenantApp {
   pub strictIsolation: Bool
 }
 
-/// Decide the repository credential. `needsRepo`: whether the run gets one at all
-/// (`needsRepoCredential`, and not an observer). Apps are tried in order: the tenant's own
-/// App, then the platform App (`app`). Only a coverage failure (`no_installation`,
-/// `not_covered`) moves on to the next App; any other failure of an App stops there and, like
-/// today, refuses the run, so a tenant that chose its own App never silently gets a broader
-/// credential. `requireApp` (the deployment switch) and the tenant's own flag both forbid the
-/// vault fallback.
+/// The platform as a token source for one tenant: where to ask, with the tenant's stored `mint` key,
+/// and the port that asks.
+pub record PlatformAccess {
+  pub port: CloudAgents.PlatformMint.PlatformPort
+  pub source: CloudAgents.PlatformMint.PlatformSource
+}
+
+/// `resolveRepoCredentialWith` with an ordinary run's permissions.
 pub func resolveRepoCredential(
   port: in CloudAgents.GitHubApp.GitHubPort,
   tenantApp: in Option[TenantApp],
@@ -104,15 +108,80 @@ pub func resolveRepoCredentialWith(
   permissions: in String,
   nowSeconds: in Long
 ): RepoCredential {
+  val noPlatform: Option[PlatformAccess] = None
+  return resolveRepoCredentialFrom(
+    port, tenantApp, noPlatform, app, requireApp, needsRepo, repoUrl, extraRepos, permissions, nowSeconds
+  )
+}
+
+/// Why an App did not cover the session's repositories.
+record AppMiss {
+  kind: String
+  message: String
+}
+
+/// Ask one App. `Ok` ends the search (a token, or a hard failure that refuses the run); `Err` is a
+/// coverage miss, so the next source may be asked.
+func tryApp(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  cfg: in CloudAgents.GitHubApp.AppConfig,
+  plan: in CloudAgents.RunnerCredentials.RepoPlan,
+  permissions: in String,
+  nowSeconds: in Long
+): Result[RepoCredential, AppMiss] {
+  return match CloudAgents.GitHubApp.mintForReposWith(port, cfg, plan, permissions, nowSeconds) {
+    case Minted(token, expiresAt, installationId) -> Ok(value = AppToken(
+      token = token, expiresAt = expiresAt, installationId = installationId,
+      permissions = permissions, repos = plan.refs, source = CloudAgents.RunnerCredentials.appTokenSource
+    ))
+    case MintFailed(kind, message) -> if kind == "no_installation" or kind == "not_covered" {
+      Err(error = AppMiss(kind = kind, message = message))
+    } else {
+      // A hard failure of this App ends the search: the next source is not a substitute.
+      Ok(value = RepoRefused(message = "no GitHub App token for this run (" + message + "), so it was not started"))
+    }
+  }
+}
+
+/// The platform's profile name for a permission object, "" when it serves none for it.
+func platformProfile(permissions: in String): String {
+  return CloudAgents.PlatformMint.profileOf(
+    permissions, CloudAgents.RunnerCredentials.permissionsJson(), CloudAgents.HandoffPush.readOnlyPermissionsJson(),
+    CloudAgents.HandoffPush.pushPermissionsJson()
+  )
+}
+
+/// The most repositories the platform's route accepts in one request.
+val platformMaxRepos = 10
+
+/// Decide the repository credential. `needsRepo`: whether the run gets one at all
+/// (`needsRepoCredential`, and not an observer). Sources are tried in order: the tenant's own App,
+/// the platform (`platform`), then cloud-agents' own App (`app`). Only a coverage failure
+/// (`no_installation`, `not_covered`) or an unreachable platform moves on; any other failure stops
+/// there and refuses the run, so a tenant never silently gets a broader credential. `requireApp`
+/// (the deployment switch) and the tenant's own flag both forbid the vault fallback, and a tenant
+/// with `strictIsolation` asks only its own App.
+pub func resolveRepoCredentialFrom(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  tenantApp: in Option[TenantApp],
+  platform: in Option[PlatformAccess],
+  app: in Option[CloudAgents.GitHubApp.AppConfig],
+  requireApp: in Bool,
+  needsRepo: in Bool,
+  repoUrl: in String,
+  extraRepos: in String,
+  permissions: in String,
+  nowSeconds: in Long
+): RepoCredential {
   if not needsRepo {
     return NoRepoCredential
   }
-  var cands: slice[CloudAgents.GitHubApp.AppConfig] = []
   var require = requireApp
   var strict = false
+  var sources = 0
   match tenantApp {
     case Some(t) -> {
-      cands = cands.append(t.cfg)
+      sources = sources + 1
       if t.requireTokens {
         require = true
       }
@@ -120,15 +189,28 @@ pub func resolveRepoCredentialWith(
     }
     case None -> ()
   }
-  if not strict {
-    match app {
-      case Some(c) -> {
-        cands = cands.append(c)
-      }
-      case None -> ()
+  val profile = platformProfile(permissions)
+  var usePlatform = false
+  match platform {
+    case Some(_) -> {
+      usePlatform = not strict and profile.length.toInt() > 0
     }
+    case None -> ()
   }
-  if cands.length == 0 {
+  if usePlatform {
+    sources = sources + 1
+  }
+  var useOwnApp = false
+  match app {
+    case Some(_) -> {
+      useOwnApp = not strict
+    }
+    case None -> ()
+  }
+  if useOwnApp {
+    sources = sources + 1
+  }
+  if sources == 0 {
     if require {
       return RepoRefused(
         message = "GitHub App tokens are required for this run (by the deployment's CLOUD_AGENTS_REQUIRE_APP_TOKENS setting or by the organisation's GitHub App setting) but no GitHub App is available to it: the user's own GitHub token is never given to a runner, so this run was not started"
@@ -145,25 +227,58 @@ pub func resolveRepoCredentialWith(
   }
   var lastKind = "no_installation"
   var lastMessage = ""
-  var i = 0
-  while i < cands.length {
-    match CloudAgents.GitHubApp.mintForReposWith(port, cands[i], plan, permissions, nowSeconds) {
-      case Minted(token, expiresAt, installationId) -> {
-        return AppToken(
-          token = token, expiresAt = expiresAt, installationId = installationId,
-          permissions = permissions, repos = plan.refs
-        )
-      }
-      case MintFailed(kind, message) -> {
-        lastKind = kind
-        lastMessage = message
-        if kind != "no_installation" and kind != "not_covered" {
-          // A hard failure of this App ends the search: the next App is not a substitute.
-          return RepoRefused(message = "no GitHub App token for this run (" + message + "), so it was not started")
-        }
+  var platformDown = false
+  match tenantApp {
+    case Some(t) -> match tryApp(port, t.cfg, plan, permissions, nowSeconds) {
+      case Ok(c) -> return c
+      case Err(miss) -> {
+        lastKind = miss.kind
+        lastMessage = miss.message
       }
     }
-    i = i + 1
+    case None -> ()
+  }
+  if usePlatform and plan.refs.length > platformMaxRepos {
+    lastKind = "not_covered"
+    lastMessage = "the session names more repositories than the platform serves in one token"
+  } else if usePlatform {
+    match platform {
+      case Some(p) -> match CloudAgents.PlatformMint.mint(p.port, port, p.source, plan.refs, profile, permissions, nowSeconds) {
+        case PlatformMinted(token, expiresAt, installationId, granted, repos) -> return AppToken(
+          token = token, expiresAt = expiresAt, installationId = installationId, permissions = granted, repos = repos,
+          source = CloudAgents.RunnerCredentials.platformTokenSource
+        )
+        case PlatformNotCovered -> {
+          lastKind = "not_covered"
+          lastMessage = "the platform's runner App does not cover the session's repositories"
+        }
+        case PlatformUnavailable(reason) -> {
+          platformDown = true
+          lastMessage = reason
+        }
+        case PlatformRefused(message) -> return RepoRefused(
+          message = "no GitHub App token for this run (" + message + "), so it was not started"
+        )
+      }
+      case None -> ()
+    }
+  }
+  if useOwnApp {
+    match app {
+      case Some(c) -> match tryApp(port, c, plan, permissions, nowSeconds) {
+        case Ok(cred) -> return cred
+        case Err(miss) -> {
+          lastKind = miss.kind
+          lastMessage = miss.message
+        }
+      }
+      case None -> ()
+    }
+  }
+  // An unreachable platform is recorded as such even if a later App also missed: it is the reason
+  // the run may end up with the broader vault token.
+  if platformDown and not require {
+    return VaultFallback(kind = "platform_unavailable", reason = lastMessage)
   }
   if CloudAgents.RunnerCredentials.mayFallBack(lastKind, require) {
     return VaultFallback(kind = if lastKind == "no_installation" { "no_installation" } else { "repos_not_covered" }, reason = lastMessage)
@@ -171,11 +286,31 @@ pub func resolveRepoCredentialWith(
   return RepoRefused(message = "no GitHub App token for this run (" + lastMessage + "), so it was not started")
 }
 
+/// The platform as a token source for `sc`: the deployment's `CLOUD_AGENTS_PLATFORM_URL` and the
+/// tenant's stored `mint` key. `None` when either is absent. Err when the stored key cannot be read:
+/// the caller refuses rather than move to another source.
+pub func loadPlatformAccess(sc: in CloudAgents.Pg.TenantScope): Result[Option[PlatformAccess], String] {
+  val url = CloudAgents.PlatformMint.configuredUrl()
+  if url.length.toInt() == 0 {
+    return Ok(value = None)
+  }
+  val key = match CloudAgents.Repository.tenantPlatformMintKey(sc) {
+    case Ok(v) -> v
+    case Err(_) -> return Err(error = "the organisation's platform key could not be read")
+  }
+  return match key {
+    case Some(k) -> Ok(value = Some(value = PlatformAccess(
+      port = CloudAgents.PlatformMint.RealPlatformPort(), source = CloudAgents.PlatformMint.PlatformSource(baseUrl = url, key = k)
+    )))
+    case None -> Ok(value = None)
+  }
+}
+
 /// Short text of how the repository credential was sourced, for the grant record:
 /// `app_token`, `vault` or `none`.
 pub func sourceName(c: in RepoCredential): String {
   return match c {
-    case AppToken(_, _, _, _, _) -> "app_token"
+    case AppToken(_, _, _, _, _, source) -> source
     case VaultFallback(_, _) -> "vault"
     case NoRepoCredential -> "none"
     case RepoRefused(_) -> "none"
@@ -226,6 +361,15 @@ pub func startupBanners(): slice[String] {
   val looseText = "falls back to the vault GITHUB_TOKEN where the App is not installed"
   val refusedText = "runs needing a repository credential will be REFUSED (CLOUD_AGENTS_REQUIRE_APP_TOKENS=1)"
   val vaultText = "runs fall back to the vault GITHUB_TOKEN"
+  val platformOn = CloudAgents.PlatformMint.configuredUrl().length.toInt() > 0
+  if platformOn {
+    val policy = if require { strictText } else { looseText.replace("the App is not installed", "no source covers the repositories, or the platform cannot be reached,") }
+    lines = lines.append(
+      "Platform-minted tokens: ENABLED for organisations with a stored platform key (after their own App, before cloud-agents' App); " + policy
+    )
+  } else if CloudAgents.PlatformMint.urlSettingInvalid() {
+    lines = lines.append("WARNING: CLOUD_AGENTS_PLATFORM_URL is set but unusable (an https URL is needed; http only for loopback), so no run asks the platform")
+  }
   match CloudAgents.GitHubApp.configFromEnv() {
     case Ok(Some(cfg)) -> {
       match CloudAgents.GitHubApp.selfCheck(cfg) {
@@ -242,7 +386,9 @@ pub func startupBanners(): slice[String] {
       }
     }
     case Ok(None) -> {
-      if require {
+      if platformOn {
+        lines = lines.append("GitHub App tokens: cloud-agents has no App of its own configured")
+      } else if require {
         lines = lines.append("WARNING: GitHub App tokens: not configured and CLOUD_AGENTS_REQUIRE_APP_TOKENS=1, so " + refusedText)
       } else {
         lines = lines.append(
@@ -297,7 +443,7 @@ pub func recordRunGrantFrom(
   var installationId = ""
   var fallback = ""
   match repo {
-    case AppToken(_, exp, inst, perms, rs) -> {
+    case AppToken(_, exp, inst, perms, rs, _) -> {
       repos = rs
       permissions = perms
       expiresAt = exp
@@ -580,7 +726,7 @@ pub func secretRequestRefusal(sessionId: in String, tenantId: in String, name: i
     case Some(g) -> {
       mode = g.mode
       delivered = CloudAgents.RunnerCredentials.namesFromJsonArray(g.credentialNames)
-      appToken = g.repoSource == "app_token"
+      appToken = CloudAgents.RunnerCredentials.isAppTokenSource(g.repoSource)
     }
     case None -> ()
   }
@@ -679,11 +825,102 @@ func recordRenewalEvent(
   return ()
 }
 
+/// What a renewal's mint came to.
+union RenewalMint {
+  case RenewalMinted(token: String, expiresAt: String, installationId: String)
+  case RenewalFailed(message: String)
+  case RenewalUnconfigured
+}
+
+func renewFromPlatform(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  tenantApp: in Option[TenantApp],
+  platform: in Option[PlatformAccess],
+  refs: in slice[String],
+  permissions: in String,
+  nowSeconds: in Long
+): RenewalMint {
+  match tenantApp {
+    case Some(t) -> {
+      if t.strictIsolation {
+        return RenewalUnconfigured
+      }
+    }
+    case None -> ()
+  }
+  val profile = platformProfile(permissions)
+  if profile.length.toInt() == 0 {
+    return RenewalUnconfigured
+  }
+  return match platform {
+    case Some(p) -> match CloudAgents.PlatformMint.mint(p.port, port, p.source, refs, profile, permissions, nowSeconds) {
+      case PlatformMinted(token, expiresAt, installationId, _, _) -> RenewalMinted(
+        token = token, expiresAt = expiresAt, installationId = installationId
+      )
+      case PlatformNotCovered -> RenewalFailed(message = "the platform's runner App no longer covers the run's repositories")
+      case PlatformUnavailable(reason) -> RenewalFailed(message = reason)
+      case PlatformRefused(message) -> RenewalFailed(message = message)
+    }
+    case None -> RenewalUnconfigured
+  }
+}
+
+/// The same Apps, in the same order, as the start of the run: the organisation's own App, then
+/// cloud-agents' own. Only a coverage failure moves on; any other failure stops there.
+func renewFromApps(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  tenantApp: in Option[TenantApp],
+  app: in Option[CloudAgents.GitHubApp.AppConfig],
+  refs: in slice[String],
+  permissions: in String,
+  nowSeconds: in Long
+): RenewalMint {
+  var cands: slice[CloudAgents.GitHubApp.AppConfig] = []
+  var strict = false
+  match tenantApp {
+    case Some(t) -> {
+      cands = cands.append(t.cfg)
+      strict = t.strictIsolation
+    }
+    case None -> ()
+  }
+  if not strict {
+    match app {
+      case Some(c) -> {
+        cands = cands.append(c)
+      }
+      case None -> ()
+    }
+  }
+  if cands.length == 0 {
+    return RenewalUnconfigured
+  }
+  val plan = CloudAgents.RunnerCredentials.planFromRefs(refs)
+  var last = ""
+  var i = 0
+  while i < cands.length {
+    match CloudAgents.GitHubApp.mintForReposWith(port, cands[i], plan, permissions, nowSeconds) {
+      case Minted(token, expiresAt, installationId) -> return RenewalMinted(
+        token = token, expiresAt = expiresAt, installationId = installationId
+      )
+      case MintFailed(kind, message) -> {
+        last = message
+        if kind != "no_installation" and kind != "not_covered" {
+          return RenewalFailed(message = message)
+        }
+      }
+    }
+    i = i + 1
+  }
+  return RenewalFailed(message = last)
+}
+
 /// The body of a renewal, run while holding the session's renewal lease (`leaseToken`): every
 /// read of the run's grant rows, the decision, the mint and the recording happen under it.
 func renewHeld(
   port: in CloudAgents.GitHubApp.GitHubPort,
   tenantApp: in Option[TenantApp],
+  platform: in Option[PlatformAccess],
   app: in Option[CloudAgents.GitHubApp.AppConfig],
   sessionId: in String,
   sc: in CloudAgents.Pg.TenantScope,
@@ -744,56 +981,24 @@ func renewHeld(
     }
     return RenewRefused(status = decision.status, code = decision.code, message = decision.message, retryAfter = decision.retryAfterSeconds)
   }
-  // The same candidates, in the same order, as the start of the run: the organisation's own App,
-  // then the platform App. Only a coverage failure moves on; any other failure stops there.
-  var cands: slice[CloudAgents.GitHubApp.AppConfig] = []
-  var strict = false
-  match tenantApp {
-    case Some(t) -> {
-      cands = cands.append(t.cfg)
-      strict = t.strictIsolation
-    }
-    case None -> ()
-  }
-  if not strict {
-    match app {
-      case Some(c) -> {
-        cands = cands.append(c)
-      }
-      case None -> ()
-    }
-  }
-  if cands.length == 0 {
-    return refusedRenewal(409, "app_not_configured", "no GitHub App is configured for this run, so its token cannot be renewed")
-  }
   val refs = CloudAgents.RunnerCredentials.namesFromJsonArray(grant.appRepos)
-  val plan = CloudAgents.RunnerCredentials.planFromRefs(refs)
   // The renewed token has the permissions the run's own token was minted with, never more: a
   // hand-off run's read-only token is renewed read-only (CloudAgents.HandoffPush).
   val renewPermissions = CloudAgents.HandoffPush.renewalPermissionsJson(grant.appPermissions)
-  var minted = CloudAgents.GitHubApp.mintForReposWith(port, cands[0], plan, renewPermissions, nowSeconds)
-  var ci = 1
-  while ci < cands.length {
-    match minted {
-      case MintFailed(kind, _) -> {
-        if kind == "no_installation" or kind == "not_covered" {
-          minted = CloudAgents.GitHubApp.mintForReposWith(port, cands[ci], plan, renewPermissions, nowSeconds)
-        } else {
-          ci = cands.length
-        }
-      }
-      case _ -> {
-        ci = cands.length
-      }
-    }
-    ci = ci + 1
+  // A platform run renews only through the platform, and an App run only through an App: a renewal
+  // never changes where a run's credential comes from.
+  val minted = if grant.repoSource == CloudAgents.RunnerCredentials.platformTokenSource {
+    renewFromPlatform(port, tenantApp, platform, refs, renewPermissions, nowSeconds)
+  } else {
+    renewFromApps(port, tenantApp, app, refs, renewPermissions, nowSeconds)
   }
   match minted {
-    case MintFailed(_, message) -> {
+    case RenewalUnconfigured -> return refusedRenewal(409, "app_not_configured", "no GitHub App is configured for this run, so its token cannot be renewed")
+    case RenewalFailed(message) -> {
       recordRenewalEvent(sc.tenantId, sc.userId, sessionId, runSeq, "mint_failed", CloudAgents.Audit.OutFailure, CloudAgents.Audit.RsNone)
       return refusedRenewal(502, "mint_failed", "could not mint a new GitHub token: " + message)
     }
-    case Minted(token, expiresAt, installationId) -> {
+    case RenewalMinted(token, expiresAt, installationId) -> {
       val names: slice[String] = [CloudAgents.RunnerCredentials.repoCredentialName]
       val g = CloudAgents.RunnerCredentials.GrantRecord(
         sessionId = sessionId, runSeq = runSeq, tenantId = sc.tenantId, userId = sc.userId, harness = grant.harness,
@@ -874,6 +1079,20 @@ pub func renewRunTokenWith(
   sc: in CloudAgents.Pg.TenantScope,
   nowSeconds: in Long
 ): RenewOutcome {
+  val noPlatform: Option[PlatformAccess] = None
+  return renewRunTokenFrom(port, tenantApp, noPlatform, app, sessionId, sc, nowSeconds)
+}
+
+/// `renewRunTokenWith` with the platform, for a run whose token came from it.
+pub func renewRunTokenFrom(
+  port: in CloudAgents.GitHubApp.GitHubPort,
+  tenantApp: in Option[TenantApp],
+  platform: in Option[PlatformAccess],
+  app: in Option[CloudAgents.GitHubApp.AppConfig],
+  sessionId: in String,
+  sc: in CloudAgents.Pg.TenantScope,
+  nowSeconds: in Long
+): RenewOutcome {
   // Cheap refusal first, so a frozen tenant never takes the lease; renewHeld asks again under it.
   val early = CloudAgents.PgStore.Freezes.startRefusal(sessionId, sc)
   if early.length > 0 {
@@ -893,7 +1112,7 @@ pub func renewRunTokenWith(
       retryAfter = renewalInProgressRetrySeconds
     )
   }
-  val outcome = renewHeld(port, tenantApp, app, sessionId, sc, nowSeconds, token)
+  val outcome = renewHeld(port, tenantApp, platform, app, sessionId, sc, nowSeconds, token)
   // Already consumed on a recorded renewal (then a no-op); otherwise freed now so the next
   // legitimate renewal is not blocked until the lease expires. A failure here only delays that.
   match CloudAgents.PgStore.CredentialGrants.releaseRenewalLease(sessionId, sc, token) {
@@ -925,7 +1144,26 @@ pub func renewRunToken(sessionId: in String, sc: in CloudAgents.Pg.TenantScope):
     ))
     case None -> None
   }
-  return renewRunTokenWith(
-    CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, app, sessionId, sc, CloudAgents.Repository.nowMillisLong() / 1000.toLong()
+  // The platform key is decrypted only when the run's own token came from the platform, so a key
+  // that cannot be read does not change the answer any other run gets.
+  val current = match currentRunGrant(sessionId, sc.tenantId) {
+    case Ok(c) -> c
+    case Err(_) -> return refusedRenewal(500, "unavailable", "the run's credential grant could not be read")
+  }
+  val platformRun = match current {
+    case Some(g) -> g.repoSource == CloudAgents.RunnerCredentials.platformTokenSource
+    case None -> false
+  }
+  var platform: Option[PlatformAccess] = None
+  if platformRun {
+    match loadPlatformAccess(sc) {
+      case Ok(p) -> {
+        platform = p
+      }
+      case Err(msg) -> return refusedRenewal(500, "unavailable", msg)
+    }
+  }
+  return renewRunTokenFrom(
+    CloudAgents.GitHubApp.RealGitHubPort(), tenantApp, platform, app, sessionId, sc, CloudAgents.Repository.nowMillisLong() / 1000.toLong()
   )
 }
