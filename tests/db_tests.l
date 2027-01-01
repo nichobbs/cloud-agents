@@ -163,3 +163,20 @@ test "attentionFor derives all four states with the right priority" {
   assertEqual(attentionFor("IDLE", zero, zero, zero), "idle", "fresh -> idle")
   assertEqual(attentionFor("CREATED", zero, zero, zero), "idle", "fresh CREATED -> idle")
 }
+
+test "A hand-off owner's volume names carry no colon" {
+  // `handoff:<token id>` in a volume name made the bind string three fields, and docker-proxy refused it.
+  assertEqual(volumeOwnerSegment("handoff:abc-1"), "handoff-abc-1", "prefix colon becomes a hyphen")
+  assertEqual(volumeOwnerSegment("gh-123"), "gh-123", "an OAuth owner is unchanged")
+  assertEqual(volumeOwnerSegment("default"), "default", "the operator is unchanged")
+  assertEqual(
+    workspaceVolumeBindFor("handoff:abc-1", "s1"),
+    "session-handoff-abc-1-s1-workspace:/workspace",
+    "hand-off workspace bind has exactly one colon"
+  )
+  assertEqual(
+    homeVolumeBindFor("handoff:abc-1", "claude"),
+    "user-handoff-abc-1-claude-home:/home/claude-user",
+    "hand-off home bind has exactly one colon"
+  )
+}

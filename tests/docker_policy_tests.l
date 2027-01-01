@@ -106,5 +106,10 @@ test "workspace volume names are built only from safe ids" {
     k = k + 1
   }
   assertTrue(isNoneName(workspaceVolumeName("u1", long)), "129 chars refused")
+  assertEqual(
+    nameOr(workspaceVolumeName("handoff:abc-1", "s1"), ""),
+    "session-handoff-abc-1-s1-workspace",
+    "a hand-off owner's volume is named without the colon, as CloudAgents.Db names it"
+  )
   assertEqual(volumeRmArgs("session-s1-workspace"), "volume rm -- session-s1-workspace", "name after --")
 }

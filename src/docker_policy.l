@@ -121,10 +121,13 @@ pub func workspaceVolumeName(userId: in String, sessionId: in String): Option[St
   if userId.length == 0 or userId == "default" {
     return Some(value = "session-" + sessionId + "-workspace")
   }
-  if not isSafeVolumeIdPart(userId) {
+  // A hand-off owner is `handoff:<token id>`; its volume name carries `handoff-` instead, the same rule as
+  // CloudAgents.Db.volumeOwnerSegment (a colon is not allowed in a volume name or a bind string).
+  val owner = if userId.startsWith("handoff:") then "handoff-" + userId.substring(8, userId.length - 8) else userId
+  if not isSafeVolumeIdPart(owner) {
     return None
   }
-  return Some(value = "session-" + userId + "-" + sessionId + "-workspace")
+  return Some(value = "session-" + owner + "-" + sessionId + "-workspace")
 }
 
 /// The arguments of `docker volume rm` for `name`: the name follows `--`, so it can never be an option.
