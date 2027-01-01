@@ -131,7 +131,10 @@ svcs = cfg["services"]
 members = sorted(n for n, sv in svcs.items() if "agent_egress" in (sv.get("networks") or {}))
 if members != ["callback-gateway", "egress-proxy", "model-proxy"]:
     print(f"BAD ({label}): agent_egress members are {members}, want [callback-gateway, egress-proxy, model-proxy]", file=sys.stderr); sys.exit(1)
-print(f"ok ({label}): agent_egress members {members}; proxy image {svcs['egress-proxy']['image']}")
+sq = svcs['egress-proxy']
+# The Coolify file bakes the config into a build whose base image is the pinned one (build arg), the other uses it directly.
+sq_image = sq.get('image') or (sq.get('build') or {}).get('args', {}).get('EGRESS_PROXY_IMAGE')
+print(f"ok ({label}): agent_egress members {members}; proxy image {sq_image}")
 PYEOF
   then FAIL=1; fi
 done
@@ -265,7 +268,7 @@ echo "== model proxy topology =="
 for entry in "docker-compose.yml:$json_std" "docker-compose.coolify.yml:$json_coolify"; do
   label="${entry%%:*}"; json="${entry#*:}"
   if ! python3 - "$label" "$json" <<'PYEOF'
-import json, sys
+import json, os, sys
 label, cfg = sys.argv[1], json.loads(sys.argv[2])
 svcs, nets = cfg["services"], cfg["networks"]
 def bad(msg):
@@ -293,8 +296,17 @@ for name, sv in (("model-proxy", mp), ("model-auth", ma)):
         bad("%s must not publish ports" % name)
     if "ALL" not in (sv.get("cap_drop") or []) or "no-new-privileges:true" not in (sv.get("security_opt") or []):
         bad("%s must drop all capabilities and set no-new-privileges" % name)
-if mp.get("image") != "caddy:2":
-    bad("model-proxy must be the stock caddy:2 image, got %r" % mp.get("image"))
+# Stock caddy:2, used directly or (the Coolify file, which cannot bind-mount repository files) as the
+# base of a build that only COPYs the Caddyfile in.
+mp_image = mp.get("image")
+if mp_image is None and isinstance(mp.get("build"), dict):
+    df = os.path.join(mp["build"]["context"], mp["build"].get("dockerfile", "Dockerfile"))
+    lines = [l.split() for l in open(df).read().splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    mp_image = lines[0][1] if lines and lines[0][0].upper() == "FROM" else None
+    if any(w[0].upper() not in ("FROM", "COPY") for w in lines):
+        bad("the model-proxy Dockerfile may only FROM and COPY, found %r" % [w[0] for w in lines])
+if mp_image != "caddy:2":
+    bad("model-proxy must be the stock caddy:2 image, got %r" % mp_image)
 if any("docker.sock" in str(v) for v in (mp.get("volumes") or []) + (ma.get("volumes") or [])):
     bad("the model proxy services must not mount the Docker socket")
 if str(ma.get("user", "")).split(":")[0] in ("", "0", "root"):
