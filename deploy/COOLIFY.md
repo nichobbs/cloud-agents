@@ -186,6 +186,17 @@ Set `CLOUD_AGENTS_DOCKER_GID` in the environment variables tab to the host's doc
 (`stat -c %g /var/run/docker.sock`; the default 999 is common on Debian and Ubuntu). Tune the
 per-runner limits (they apply to each runner container, not to the proxy) with `DOCKER_PROXY_MEMORY` (default 4g), `DOCKER_PROXY_CPUS` (2) and `DOCKER_PROXY_PIDS` (512).
 
+### Coolify file mounts
+
+Coolify registers every single-file bind mount of a compose file as a directory storage record
+(read-only in the API and UI), creates a directory at that host path and the container then fails
+to start ("not a directory", seen on `egress-proxy` and `squid.conf`). So the services that need
+config files take a DIRECTORY mount instead: `caddy`, `callback-gateway` and `model-proxy` run
+`caddy run --config /etc/caddy-conf/<file>`, and `egress-proxy` copies `squid.conf` and
+`allowed-domains.txt` from `/etc/squid-conf` into `/etc/squid` before starting squid. Do not
+reintroduce a single-file bind mount in `docker-compose.coolify.yml`. The Docker socket on
+`docker-proxy` is the one file mount left (see below).
+
 Coolify has had bugs where a file-path bind mount lands as a directory instead of the real
 file/socket. After the first deploy, confirm it worked on the **proxy**:
 
