@@ -188,14 +188,15 @@ per-runner limits (they apply to each runner container, not to the proxy) with `
 
 ### Coolify file mounts
 
-Coolify registers every single-file bind mount of a compose file as a directory storage record
-(read-only in the API and UI), creates a directory at that host path and the container then fails
-to start ("not a directory", seen on `egress-proxy` and `squid.conf`). So the services that need
-config files take a DIRECTORY mount instead: `caddy`, `callback-gateway` and `model-proxy` run
-`caddy run --config /etc/caddy-conf/<file>`, and `egress-proxy` copies `squid.conf` and
-`allowed-domains.txt` from `/etc/squid-conf` into `/etc/squid` before starting squid. Do not
-reintroduce a single-file bind mount in `docker-compose.coolify.yml`. The Docker socket on
-`docker-proxy` is the one file mount left (see below).
+Coolify never puts the repository's files at the host path of a bind mount: it registers every
+single-file bind mount as a read-only "directory" storage record and makes an EMPTY directory there (so a
+mounted `squid.conf` fails with "not a directory", and a directory mount of a repository folder holds only
+empty directories where the files should be). Build contexts come from the clean clone and are fine. So
+`docker-compose.coolify.yml` takes all its config through small images in `deploy/coolify/` (`caddy`,
+`callback-gateway`, `model-proxy` and `egress-proxy` each `COPY` their config in), not bind mounts. Do not
+add a bind mount of a repository file or directory to that file. The Docker socket and
+`/var/lib/cloud-agents` are host paths outside the checkout and stay. Storage records left by an earlier
+deploy cannot be deleted through the API and are harmless once nothing mounts them.
 
 Coolify has had bugs where a file-path bind mount lands as a directory instead of the real
 file/socket. After the first deploy, confirm it worked on the **proxy**:

@@ -469,18 +469,18 @@ services:
     exclude_from_hc: true
 
   caddy:
-    image: caddy:2
     environment:
       # Bare reference (no value) — Coolify detects this and manages the
       # domain assignment for it in the resource's Environment Variables UI.
       # The _80 suffix pins the target to caddy:2's port 80 (the image also
       # exposes 443 and 2019, which would otherwise be ambiguous).
       - SERVICE_FQDN_CADDY_80
-    # Directory mount + explicit --config: Coolify registers a single-file bind mount as a
-    # directory and the container then fails to start (deploy/COOLIFY.md "Coolify file mounts").
-    command: ["caddy", "run", "--config", "/etc/caddy-conf/Caddyfile.coolify", "--adapter", "caddyfile"]
+    # The Caddyfile is baked into the image: Coolify never puts repository files at a bind mount's host
+    # path (deploy/COOLIFY.md "Coolify file mounts").
+    build:
+      context: ./deploy
+      dockerfile: coolify/caddy.Dockerfile
     volumes:
-      - ./deploy:/etc/caddy-conf:ro
       # No caddy_data volume here (unlike docker-compose.yml) — this caddy
       # serves plain HTTP only and never obtains its own ACME/TLS cert, so
       # there's nothing under /data worth persisting across restarts.
@@ -521,17 +521,20 @@ services:
 
   egress-proxy:
     # The tag@digest is pinned here; scripts/check-egress.sh reads the default from this file.
-    image: ${CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-ubuntu/squid:6.6-24.04_beta@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029}
-    # start.sh writes the npm deny list and runs squid in the foreground; the access log
-    # goes to stdout (docker compose logs egress-proxy).
-    # The config comes in as a DIRECTORY mount and is copied into place first: Coolify registers a
-    # single-file bind mount as a directory (deploy/COOLIFY.md "Coolify file mounts").
-    entrypoint: ["sh", "-c", "cp /etc/squid-conf/start.sh /etc/squid-conf/run-auth.pl /etc/squid-conf/squid.conf /etc/squid-conf/allowed-domains.txt /etc/squid/ && exec sh /etc/squid/start.sh"]
+    # The config is baked into the image (deploy/coolify/egress-proxy.Dockerfile): Coolify never puts repository
+    # files at a bind mount's host path (deploy/COOLIFY.md "Coolify file mounts"). start.sh writes the npm deny
+    # list and runs squid in the foreground; the access log goes to stdout (docker compose logs egress-proxy).
+    build:
+      context: ./deploy
+      dockerfile: coolify/egress-proxy.Dockerfile
+      args:
+        # The tag@digest is pinned here; scripts/check-egress.sh reads the default from this file.
+        EGRESS_PROXY_IMAGE: ${CLOUD_AGENTS_EGRESS_PROXY_IMAGE:-ubuntu/squid:6.6-24.04_beta@sha256:6a097f68bae708cedbabd6188d68c7e2e7a38cedd05a176e1cc0ba29e3bbe029}
+    entrypoint: ["sh", "/etc/squid/start.sh"]
     environment:
       - CLOUD_AGENTS_NPM_PROXY_ONLY=${CLOUD_AGENTS_NPM_PROXY_ONLY:-}
       - CLOUD_AGENTS_EGRESS_AUTH_SECRET=${CLOUD_AGENTS_EGRESS_AUTH_SECRET:-}
     volumes:
-      - ./deploy/egress:/etc/squid-conf:ro
       - egress_log:/var/log/egress
       - egress_revoked:/var/lib/egress-revoked
     networks:
@@ -558,10 +561,9 @@ services:
   # network (restricted or full) and the default one: agents cannot reach the API directly, postgres, the
   # frontend or anything else in the stack.
   callback-gateway:
-    image: caddy:2
-    command: ["caddy", "run", "--config", "/etc/caddy-conf/callback-gateway.Caddyfile", "--adapter", "caddyfile"]
-    volumes:
-      - ./deploy/egress:/etc/caddy-conf:ro
+    build:
+      context: ./deploy
+      dockerfile: coolify/callback-gateway.Dockerfile
     networks:
       - default
       - agent_egress
@@ -578,10 +580,9 @@ services:
   # but the front secret. INERT until the start path mints tokens (PR 6): with no token minted every request is refused as
   # an unknown token, and unless CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET is set `model-auth` refuses everything.
   model-proxy:
-    image: caddy:2
-    command: ["caddy", "run", "--config", "/etc/caddy-conf/Caddyfile", "--adapter", "caddyfile"]
-    volumes:
-      - ./deploy/model-proxy:/etc/caddy-conf:ro
+    build:
+      context: ./deploy
+      dockerfile: coolify/model-proxy.Dockerfile
     environment:
       - CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET=${CLOUD_AGENTS_MODEL_PROXY_FRONT_SECRET:-}
       - MODEL_PROXY_MAX_REQUEST_BYTES=${MODEL_PROXY_MAX_REQUEST_BYTES:-33554432}
