@@ -87,6 +87,18 @@ pub func homeVolumeBindForHarness(harness: in String): String {
   return "claude-home-default:" + homeMountPathForHarness(harness)
 }
 
+/// The owner segment of a volume name. A hand-off session's owner is `handoff:<token id>`, and a colon in a
+/// volume name splits the `volume:/path` bind string into three fields, which docker-proxy reads as a mount
+/// option and refuses ("a bind option other than ro or rw is not allowed"). Its name pattern also has no
+/// colon. So the prefix's colon becomes a hyphen; every other owner (`gh-<digits>`, `default`) is unchanged.
+/// CloudAgents.DockerPolicy.workspaceVolumeName applies the same rule (a test pins them together).
+pub func volumeOwnerSegment(userId: in String): String {
+  if userId.startsWith("handoff:") {
+    return "handoff-" + userId.substring(8, userId.length - 8)
+  }
+  return userId
+}
+
 /// Home-volume bind (volume:containerPath) keyed by tenant. The operator
 /// identity ("default" — see CloudAgents.Auth.operatorUserId; empty is
 /// treated the same defensively) keeps the legacy per-harness shared volumes
@@ -106,7 +118,7 @@ pub func homeVolumeBindFor(userId: in String, harness: in String): String {
   // (isKnownHarness rejects unknown harnesses upstream), but a divergent
   // name here would silently split a tenant's claude state in two (#437).
   val harnessName = if CloudAgents.Harnesses.isSupportedHarness(harness) then harness else "claude"
-  return "user-" + userId + "-" + harnessName + "-home:" + homeMountPathForHarness(harness)
+  return "user-" + volumeOwnerSegment(userId) + "-" + harnessName + "-home:" + homeMountPathForHarness(harness)
 }
 
 /// Workspace-volume bind (volume:/workspace) keyed by tenant. The operator
@@ -119,7 +131,7 @@ pub func workspaceVolumeBindFor(userId: in String, sessionId: in String): String
   if userId == "" or userId == "default" {
     return "session-" + sessionId + "-workspace:/workspace"
   }
-  return "session-" + userId + "-" + sessionId + "-workspace:/workspace"
+  return "session-" + volumeOwnerSegment(userId) + "-" + sessionId + "-workspace:/workspace"
 }
 
 /// A read-only bind of `sessionId`'s workspace volume at /workspace/observed:
