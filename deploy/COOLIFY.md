@@ -198,6 +198,27 @@ add a bind mount of a repository file or directory to that file. The Docker sock
 `/var/lib/cloud-agents` are host paths outside the checkout and stay. Storage records left by an earlier
 deploy cannot be deleted through the API and are harmless once nothing mounts them.
 
+### Coolify networks: leave "Connect to Predefined Network" off
+
+The application's "Connect to Predefined Network" setting (`connect_to_docker_network`) must stay **off**.
+On, Coolify also attaches every container of the stack to the server-wide `coolify` network, where
+Traefik, Coolify's own database (`coolify-db`, alias `postgres`) and every other application live. Docker's
+DNS then answers the short service names this stack uses (`postgres`, `api`, `frontend`) with containers
+from both networks. Seen on a live deploy: the API connected to `coolify-db` some of the time and got
+`28P01: password authentication failed for user "cloudagents_app"` from a server that never logged it, so
+the failures were intermittent, audit rows were lost (`store="store_failed"`) and a hand-off push row could
+not be read.
+
+With the setting off (the default) the stack runs on its own network and Coolify attaches only the proxy to
+it, which is all Traefik needs. To check a running deploy, from the API container:
+
+```sh
+docker exec $(docker ps --format '{{.Names}}' | grep '^api-') getent ahosts postgres | sort -u
+```
+
+One address (plus its IPv6 form) is right. Two different addresses mean the stack shares a network with
+another `postgres`. Do not "fix" a routing problem by turning the setting on.
+
 Coolify has had bugs where a file-path bind mount lands as a directory instead of the real
 file/socket. After the first deploy, confirm it worked on the **proxy**:
 
